@@ -123,6 +123,11 @@ export const resolvePath = (typed: string, cwd: string, home: string | undefined
   return normalise(p)
 }
 
+// Files that are never text, known by name so they are not read at all; anything else
+// is read and called binary when its start holds a NUL character, as `grep` and `git` do.
+const BINARY_EXT = /\.(png|jpe?g|gif|webp|bmp|ico|tiff?|heic|psd|pdf|zip|gz|tgz|bz2|xz|7z|rar|tar|jar|mp3|mp4|m4a|mov|avi|mkv|wav|flac|ogg|woff2?|ttf|otf|exe|dll|dylib|so|o|a|class|wasm|pyc|sqlite|db)$/i
+export const looksBinary = (text: string) => text.slice(0, 8000).includes('\u0000')
+
 // Whether resolving needs the session's folder or the home folder at all.
 const isRelative = (typed: string) => !/^@?['"]?\//.test(typed.trim())
 const isHomeRelative = (typed: string) => /^@?['"]?~(\/|['"]?$)/.test(typed.trim())
@@ -190,12 +195,15 @@ export const register: Register = on => {
     const { path } = await read($, viewed)
     if (!path) return <Text dimColor>Nothing to show. Type /view path/to/file</Text>
 
+    const binary = <Text dimColor>{path}: a binary file (an image, archive or the like); the pane shows text only.</Text>
+    if (BINARY_EXT.test(path)) return binary
     let body = ''
     try {
       body = await $.fs.read(path)
     } catch {
       return <Text dimColor>File not found: {path}</Text>
     }
+    if (looksBinary(body)) return binary
     if (body.length > 95000) body = body.slice(0, 95000) + '\n\n… (cut: file is longer than the pane can draw)'
     const isMarkdown = /\.(md|markdown|txt)$/i.test(path)
     const width = ((e.props as { bodyColumns?: number }).bodyColumns ?? e.viewport?.columns ?? 80) - 2
