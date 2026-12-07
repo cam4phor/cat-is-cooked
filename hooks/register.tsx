@@ -132,7 +132,7 @@ export const register: Register = on => {
     await $.command.register({
       name: 'view',
       description: 'Show a file in the side pane: /view path/to/file.md (relative, ~ or absolute)',
-      argumentHint: '<path>',
+      argumentHint: '<path> | --close',
     })
     // Refresh the pane when the viewed file changes on disk.
     $.clock.every(1500, async () => {
@@ -151,6 +151,11 @@ export const register: Register = on => {
 
   on('command.run', { command: 'view' }, async ($, e) => {
     const typed = e.args.trim()
+    if (typed === '--close') {
+      await $.ui.close({ id: PANE })
+      const { path: last } = await read($, viewed)
+      return { text: last ? `Closed the pane. /view reopens ${last}` : 'Closed the pane.' }
+    }
     const cwd = typed && isRelative(typed) ? await $.session.cwd() : '/'
     const home = isHomeRelative(typed) ? await $.env.get('HOME') : undefined
     const asked = resolvePath(typed, cwd, home)

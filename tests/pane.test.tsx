@@ -76,3 +76,20 @@ test('relative, ~, @ and quoted paths resolve to absolute ones', async ($, on) =
   expect(JSON.stringify(await $.command.run({ command: 'view', args: '~/b.md', ...typed }))).toContain('Showing /home/u/b.md')
   expect(statted).toEqual(['/work/docs/a.md', '/home/u/b.md'])
 })
+
+test('/view --close closes the pane and /view reopens the last file', async ($, on) => {
+  const closed: string[] = []
+  let opens = 0
+  on('command.register', () => ({ value: { command: 'view' } }))
+  on('ui.open', () => { opens++; return { value: { isPlaced: true } } })
+  on('ui.close', (_, e) => { closed.push(e.id); return { value: undefined } })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('fs.stat', () => ({ value: { kind: 'file', size: 10, mtimeMs: 1, isLink: false } }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const shut = await $.command.run({ command: 'view', args: '--close', ...typed })
+  expect(closed).toEqual(['file-viewer'])
+  expect(JSON.stringify(shut)).toContain('/view reopens /x/a.md')
+  expect(JSON.stringify(await $.command.run({ command: 'view', args: '', ...typed }))).toContain('Showing /x/a.md')
+  expect(opens).toBe(2)
+})
