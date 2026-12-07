@@ -1,4 +1,4 @@
-import { columnWidths, resolvePath } from '../hooks/register'
+import { columnWidths, formatSize, formatTime, resolvePath } from '../hooks/register'
 import { expect, test } from 'claude-code/testing'
 
 const PANE = {
@@ -128,4 +128,27 @@ test('a file too long to draw shows its last whole lines', async ($, on) => {
   expect(md).not.toContain('half a line')
   expect((await ui.find({ type: 'Text', text: /showing the last/ }))?.text).toContain('92.8 KB of 195.3 KB')
   await ui.unmount()
+})
+
+test('a footer gives the file size and when it was last modified', async ($, on) => {
+  expect(formatTime(new Date(2026, 0, 2, 3, 4, 5).getTime())).toBe('2026-01-02 03:04:05')
+  expect(formatSize(10)).toBe('10 B')
+  expect(formatSize(2048)).toBe('2.0 KB')
+  expect(formatSize(3 * 1024 * 1024)).toBe('3.0 MB')
+
+  const mtimeMs = new Date(2026, 4, 6, 7, 8, 9).getTime()
+  on('command.register', () => ({ value: { command: 'view' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('fs.stat', () => ({ value: { kind: 'file', size: 2048, mtimeMs, isLink: false } }))
+  on('fs.read', () => ({ value: 'const a = 1' }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  for (const path of ['/x/a.md', '/x/a.ts']) {
+    await $.command.run({ command: 'view', args: path, ...typed })
+    for (const surface of ['terminal', 'desktop'] as const) {
+      const ui = await $.ui.mount({ ...PANE, surface })
+      expect((await ui.find({ type: 'Text', text: /modified/ }))?.text).toBe('2.0 KB · modified 2026-05-06 07:08:09')
+      await ui.unmount()
+    }
+  }
 })

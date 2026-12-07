@@ -142,6 +142,14 @@ export const formatSize = (bytes: number) =>
   : bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KB`
   : `${(bytes / 1024 / 1024).toFixed(1)} MB`
 
+const two = (n: number) => String(n).padStart(2, '0')
+
+// A modified time in the local clock: 2026-01-02 03:04:05.
+export const formatTime = (ms: number) => {
+  const d = new Date(ms)
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`
+}
+
 // Whether resolving needs the session's folder or the home folder at all.
 const isRelative = (typed: string) => !/^@?['"]?\//.test(typed.trim())
 const isHomeRelative = (typed: string) => /^@?['"]?~(\/|['"]?$)/.test(typed.trim())
@@ -212,9 +220,10 @@ export const register: Register = on => {
     const binary = <Text dimColor>{path}: a binary file (an image, archive or the like); the pane shows text only.</Text>
     if (BINARY_EXT.test(path)) return binary
     let size = 0
+    let mtimeMs = 0
     let body = ''
     try {
-      ;({ size } = await $.fs.stat(path))
+      ;({ size, mtimeMs } = await $.fs.stat(path))
       // A file too long to draw whole shows its end, where a growing file's news is.
       body = size > MAX_BYTES
         ? tail(await $.fs.read(path, { as: 'text', offset: size - MAX_BYTES, length: MAX_BYTES }))
@@ -226,6 +235,8 @@ export const register: Register = on => {
     const cutNote = size > MAX_BYTES
       ? <Text dimColor>… showing the last {formatSize(MAX_BYTES)} of {formatSize(size)}</Text>
       : null
+    // Changes as the file does, so it doubles as the cue that the pane just redrew.
+    const footer = <Text dimColor>{formatSize(size)} · modified {formatTime(mtimeMs)}</Text>
     const isMarkdown = /\.(md|markdown|txt)$/i.test(path)
     const width = ((e.props as { bodyColumns?: number }).bodyColumns ?? e.viewport?.columns ?? 80) - 2
     if (!isMarkdown) {
@@ -234,6 +245,7 @@ export const register: Register = on => {
           <Text dimColor>{path}</Text>
           {cutNote}
           <Box overflowY="scroll"><Markdown text={'```\n' + body + '\n```'} /></Box>
+          {footer}
         </Box>
       )
     }
@@ -275,6 +287,7 @@ export const register: Register = on => {
             seg.kind === 'md' ? <Markdown key={`m${n}`} text={seg.text} /> : drawTable(seg.head, seg.rows, n),
           )}
         </Box>
+        {footer}
       </Box>
     )
   })

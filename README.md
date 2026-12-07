@@ -31,6 +31,7 @@ claude plugin install file-viewer --marketplace cam4phor/cat-is-cooked
 - Markdown (`.md`, `.markdown`, `.txt`) is rendered; other files are shown as plain text.
 - Images and other binary files (known by their name, or by a NUL byte near the start) show a short message instead of their bytes.
 - The pane refreshes about every 1.5 seconds when the file's modified time changes.
+- A dim footer gives the file's size and last-modified time, so you can see when it last changed.
 - Tables that are too wide for the pane are redrawn as wrapped columns, or as a stacked list if even that does not fit.
 - `/view --close` closes the pane; `/view` with no path reopens the last file.
 - Paths may be relative to the session's folder, start with `~`, be written as an `@path` mention, or be quoted (`/view "My Notes/plan.md"`) when they hold spaces.
