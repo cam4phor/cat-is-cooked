@@ -33,6 +33,7 @@ claude plugin install file-viewer --marketplace cam4phor/cat-is-cooked
 - The pane refreshes about every 1.5 seconds when the file's modified time changes.
 - A dim footer gives the file's size, its number of characters and its last-modified time, so you can see when it last changed.
 - Tables that are too wide for the pane are redrawn as wrapped columns, or as a stacked list if even that does not fit.
+- Click a table cell to copy just that cell's text (a toast confirms it). Selecting with the mouse takes whole screen lines, so it would also take the neighbouring columns of a wrapped cell.
 - `/view --close` closes the pane; `/view` with no path reopens the last file.
 - Paths may be relative to the session's folder, start with `~`, be written as an `@path` mention, or be quoted (`/view "My Notes/plan.md"`) when they hold spaces.
 

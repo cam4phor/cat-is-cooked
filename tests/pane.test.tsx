@@ -154,6 +154,32 @@ test('a footer gives the file size and when it was last modified', async ($, on)
   }
 })
 
+test('a click on a table cell copies just that cell and says so', async ($, on) => {
+  const wide = '| Q | Meaning |\n|---|---|\n| **Fire** | Did Claude actually use a skill at all in this run? |\n| Keep | `x` stays |'
+  const copied: string[] = []
+  const toasts: string[] = []
+  on('command.register', () => ({ value: { command: 'view' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('fs.stat', () => ({ value: { kind: 'file', size: 10, mtimeMs: 1, isLink: false } }))
+  on('fs.read', () => ({ value: wide }))
+  on('ui.copy', (_, e) => { copied.push(e.text); return { value: { isCopied: true } } })
+  on('ui.toast', (_, e) => { toasts.push(e.text); return { value: undefined } })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    // The table still reads as a table: the header and the cell text are drawn as text.
+    expect((await ui.find({ type: 'Text', text: /^Meaning$/ }))?.text).toBe('Meaning')
+    await ui.press({ key: 'cell:0:0:1' })
+    await ui.press({ key: 'cell:0:1:1' })
+    await ui.unmount()
+  }
+  expect(copied).toEqual(['Did Claude actually use a skill at all in this run?', 'x stays', 'Did Claude actually use a skill at all in this run?', 'x stays'])
+  expect(toasts[0]).toBe('Copied: Did Claude actually use a skill at all…')
+  expect(toasts[1]).toBe('Copied: x stays')
+})
+
 test('the footer counts the characters', async ($, on) => {
   on('command.register', () => ({ value: { command: 'view' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))

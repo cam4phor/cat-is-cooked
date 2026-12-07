@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { Register } from 'claude-code'
+import type { Register, RenderSurface } from 'claude-code'
 
 import type { Viewed } from '../types'
 
@@ -154,6 +154,18 @@ export const formatTime = (ms: number) => {
 export const formatCount = (text: string) =>
   String(Array.from(text).length).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
 
+// A copied cell's text for a toast: whole words up to 40 characters.
+export const preview = (text: string) => {
+  if (text.length <= 40) return text
+  let out = ''
+  for (const word of text.split(' ')) {
+    const next = out ? `${out} ${word}` : word
+    if (next.length > 40) break
+    out = next
+  }
+  return `${out || text.slice(0, 40)}…`
+}
+
 // Whether resolving needs the session's folder or the home folder at all.
 const isRelative = (typed: string) => !/^@?['"]?\//.test(typed.trim())
 const isHomeRelative = (typed: string) => /^@?['"]?~(\/|['"]?$)/.test(typed.trim())
@@ -217,7 +229,7 @@ export const register: Register = on => {
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text, Markdown } = $.ui.resolve(e)
+    const { Box, Text, Markdown, Button } = $.ui.resolve(e)
     const { path } = await read($, viewed)
     if (!path) return <Text dimColor>Nothing to show. Type /view path/to/file</Text>
 
@@ -260,22 +272,34 @@ export const register: Register = on => {
       const w = columnWidths(natural, width)
       if (!w) return <Markdown key={`t${n}`} text={fitTables([`| ${head.join(' | ')} |`, `|${head.map(() => '---').join('|')}|`, ...rows.map(r => `| ${r.join(' | ')} |`)].join('\n'), 0)} />
       const line = '─'.repeat(Math.min(width, w.reduce((a, b) => a + b, 0) + 3 * (w.length - 1)))
-      const row = (r: string[], isHead: boolean, key: string) => (
+      // Terminal selection takes whole screen lines, so a cell that wraps cannot be selected
+      // alone. Each body cell is a plain Button instead: a click copies just its text.
+      const copyCell = async (text: string, surface: RenderSurface) => {
+        const done = await $.ui.copy({ text, surface })
+        $.ui.toast(done.isCopied ? `Copied: ${preview(text)}` : `Could not copy (${done.reason})`)
+      }
+      const row = (r: string[], isHead: boolean, key: string, q: number) => (
         <Box key={key} flexDirection="row">
-          {w.map((cw, k) => (
-            <Box key={`${key}c${k}`} width={cw + (k < w.length - 1 ? 3 : 0)} paddingRight={k < w.length - 1 ? 3 : 0}>
-              <Text bold={isHead || /^\*\*.*\*\*$/.test((r[k] ?? '').trim())}>{plain(r[k] ?? '')}</Text>
-            </Box>
-          ))}
+          {w.map((cw, k) => {
+            const raw = r[k] ?? ''
+            const text = <Text bold={isHead || /^\*\*.*\*\*$/.test(raw.trim())}>{plain(raw)}</Text>
+            return (
+              <Box key={`${key}c${k}`} width={cw + (k < w.length - 1 ? 3 : 0)} paddingRight={k < w.length - 1 ? 3 : 0}>
+                {isHead || plain(raw).trim() === ''
+                  ? text
+                  : <Button key={`cell:${n}:${q}:${k}`} plain label={plain(raw)} onPress={press => copyCell(plain(raw), press.surface)}>{text}</Button>}
+              </Box>
+            )
+          })}
         </Box>
       )
       return (
         <Box key={`t${n}`} flexDirection="column" marginY={1}>
-          {row(head, true, `t${n}h`)}
+          {row(head, true, `t${n}h`, -1)}
           <Text dimColor>{line}</Text>
           {rows.map((r, q) => (
             <Box key={`t${n}r${q}`} flexDirection="column">
-              {row(r, false, `t${n}r${q}x`)}
+              {row(r, false, `t${n}r${q}x`, q)}
               {q < rows.length - 1 && <Text dimColor>{line}</Text>}
             </Box>
           ))}
