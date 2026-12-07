@@ -1,10 +1,13 @@
-import { columnWidths } from '../hooks/register.tsx'
+import { columnWidths } from '../hooks/register'
 import { expect, test } from 'claude-code/testing'
 
 const PANE = {
   plugin: 'file-viewer', component: 'Pane', requestId: 'file-viewer',
   props: { title: 'a.md', isFocused: false, bodyColumns: 60, placement: 'dock', scroll: { offset: 0, bodyRows: 20 }, view: {} },
 } as const
+
+// What the engine stamps on a typed command: the person's Enter, in a fullscreen terminal.
+const typed = { origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 } } as const
 
 test('the pane draws the viewed markdown file', async ($, on) => {
   on('command.register', () => ({ value: { command: 'view' } }))
@@ -14,7 +17,7 @@ test('the pane draws the viewed markdown file', async ($, on) => {
   on('fs.read', () => ({ value: '# Hello report' }))
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  const ran = await $.command.run({ command: 'view', args: '/x/a.md' })
+  const ran = await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
   expect(JSON.stringify(ran)).toContain('Showing /x/a.md')
 
   for (const surface of ['terminal', 'desktop'] as const) {
@@ -33,7 +36,7 @@ test('a wide table draws as wrapped columns that fit the pane', async ($, on) =>
   on('fs.stat', () => ({ value: { kind: 'file', size: 10, mtimeMs: 1, isLink: false } }))
   on('fs.read', () => ({ value: '# Title\n\n' + wide + '\n\nafter' }))
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  await $.command.run({ command: 'view', args: '/x/a.md' })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
     expect((await ui.find({ type: 'Text', text: /^Fire$/ }))?.text).toBe('Fire')

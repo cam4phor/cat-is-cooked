@@ -13,6 +13,18 @@ const cells = (line: string) =>
   line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim())
 const isSep = (line: string) => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(line)
 const plain = (t: string) => t.replace(/\*\*|`/g, '')
+const lineAt = (lines: string[], i: number) => lines[i] ?? ''
+
+// A markdown table starting at line i: its header cells, its rows, and the index of
+// the first line after it. Undefined when line i does not start a table.
+const tableAt = (lines: string[], i: number) => {
+  const first = lineAt(lines, i)
+  if (!(first.trim().startsWith('|') && i + 1 < lines.length && isSep(lineAt(lines, i + 1)))) return undefined
+  const rows: string[][] = []
+  let end = i + 2
+  while (end < lines.length && lineAt(lines, end).trim().startsWith('|')) rows.push(cells(lineAt(lines, end++)))
+  return { head: cells(first), rows, end }
+}
 
 // Markdown tables draw at the terminal's width, not the pane's. Any table wider than
 // the pane becomes a stacked list: one block per row, "Header: value" lines.
@@ -20,25 +32,21 @@ export const fitTables = (md: string, width: number): string => {
   const lines = md.split('\n')
   const out: string[] = []
   for (let i = 0; i < lines.length; i++) {
-    if (!(lines[i].trim().startsWith('|') && i + 1 < lines.length && isSep(lines[i + 1]))) {
-      out.push(lines[i]); continue
-    }
-    const head = cells(lines[i])
-    const rows: string[][] = []
-    let j = i + 2
-    while (j < lines.length && lines[j].trim().startsWith('|')) rows.push(cells(lines[j++]))
+    const table = tableAt(lines, i)
+    if (!table) { out.push(lineAt(lines, i)); continue }
+    const { head, rows, end } = table
     const widths = head.map((h, k) => Math.max(plain(h).length, ...rows.map(r => plain(r[k] ?? '').length)))
     const tableWidth = widths.reduce((a, b) => a + b, 0) + 3 * head.length + 1
     if (tableWidth <= width) {
-      out.push(...lines.slice(i, j))
+      out.push(...lines.slice(i, end))
     } else {
       for (const r of rows) {
         out.push(`- **${plain(r[0] ?? '')}**`)
-        for (let k = 1; k < head.length; k++) if ((r[k] ?? '') !== '') out.push(`  - ${plain(head[k])}: ${r[k]}`)
+        for (let k = 1; k < head.length; k++) if ((r[k] ?? '') !== '') out.push(`  - ${plain(head[k] ?? '')}: ${r[k]}`)
       }
       out.push('')
     }
-    i = j - 1
+    i = end - 1
   }
   return out.join('\n')
 }
@@ -52,15 +60,12 @@ export const segments = (md: string): Segment[] => {
   let buf: string[] = []
   const flush = () => { if (buf.length) out.push({ kind: 'md', text: buf.join('\n') }); buf = [] }
   for (let i = 0; i < lines.length; i++) {
-    if (lines[i].trim().startsWith('|') && i + 1 < lines.length && isSep(lines[i + 1])) {
+    const table = tableAt(lines, i)
+    if (table) {
       flush()
-      const head = cells(lines[i])
-      const rows: string[][] = []
-      let j = i + 2
-      while (j < lines.length && lines[j].trim().startsWith('|')) rows.push(cells(lines[j++]))
-      out.push({ kind: 'table', head, rows })
-      i = j - 1
-    } else buf.push(lines[i])
+      out.push({ kind: 'table', head: table.head, rows: table.rows })
+      i = table.end - 1
+    } else buf.push(lineAt(lines, i))
   }
   flush()
   return out
@@ -76,11 +81,19 @@ export const columnWidths = (natural: number[], width: number, floor = 8): numbe
   if (room < floor * natural.length) return null
   const base = natural.map(n => Math.min(n, floor))
   let left = room - base.reduce((a, b) => a + b, 0)
-  const need = natural.map((n, k) => n - base[k])
+  const need = natural.map((n, k) => n - (base[k] ?? 0))
   const needSum = need.reduce((a, b) => a + b, 0) || 1
-  const w = base.map((b, k) => b + Math.floor((need[k] * left) / needSum))
+  const w = base.map((b, k) => b + Math.floor(((need[k] ?? 0) * left) / needSum))
   left = room - w.reduce((a, b) => a + b, 0)
-  for (let k = 0; left > 0; k = (k + 1) % w.length) if (w[k] < natural[k]) { w[k]++; left-- } else if (w.every((x, q) => x >= natural[q])) break
+  // Hand out what rounding left over, one cell at a time, to columns still short of natural.
+  while (left > 0) {
+    const short = w.findIndex((x, k) => x < (natural[k] ?? 0))
+    if (short < 0) break
+    for (let k = short; k < w.length && left > 0; k++) {
+      const cur = w[k] ?? 0
+      if (cur < (natural[k] ?? 0)) { w[k] = cur + 1; left-- }
+    }
+  }
   return w
 }
 
