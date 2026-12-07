@@ -1,0 +1,17 @@
+{
+  "name": "file-viewer",
+  "version": "0.1.0",
+  "description": "Show any file in a side pane beside the chat, markdown rendered and refreshed when it changes. /view <path>",
+  "license": "MIT",
+  "keywords": [
+    "claude-code",
+    "mod",
+    "markdown",
+    "viewer",
+    "pane"
+  ],
+  "types": "./types/index.d.ts",
+  "author": {
+    "name": "Chirag Vaswani"
+  }
+}

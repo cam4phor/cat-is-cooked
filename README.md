@@ -1,0 +1,55 @@
+# cat-is-cooked
+
+**Claude Code just got a second screen. `cat` is cooked.**
+
+The plugin is called `file-viewer`. It is a Claude Code mod that adds `/view <path>`: it shows a file in a pane beside the chat and redraws it when the file changes on disk.
+
+I use it to keep a plan, report or design doc open while Claude keeps editing it, without leaving the terminal.
+
+> **Tested only on [Ghostty](https://ghostty.org).** It should work in other terminals that run Claude Code's fullscreen layout, but I have not tried any. Reports are welcome.
+
+## Install
+
+At the prompt of a Claude Code terminal session:
+
+```
+/plugin install file-viewer --marketplace cam4phor/cat-is-cooked
+```
+
+Answer `y` to add the marketplace, then pick a scope (user scope keeps it for every session). From a shell:
+
+```
+claude plugin install file-viewer --marketplace cam4phor/cat-is-cooked
+```
+
+## Use
+
+```
+/view /full/path/to/report.md
+```
+
+- Markdown (`.md`, `.markdown`, `.txt`) is rendered; other files are shown as plain text.
+- The pane refreshes about every 1.5 seconds when the file's modified time changes.
+- Tables that are too wide for the pane are redrawn as wrapped columns, or as a stacked list if even that does not fit.
+- `/view` with no path reopens the last file.
+
+## Needs
+
+- Claude Code's fullscreen layout, and a terminal at least **110 columns** wide. In a narrower window the pane waits until there is room.
+- If nothing appears, another pane (for example the diff viewer) may be in the same spot. Close it.
+- Use absolute paths. Files longer than 95,000 characters are cut.
+
+## Develop
+
+```
+git clone https://github.com/cam4phor/cat-is-cooked
+claude --plugin-dir ./cat-is-cooked      # run Claude Code with the mod loaded
+claude plugin validate ./cat-is-cooked
+claude plugin test ./cat-is-cooked
+```
+
+The mod API it uses is new and may change between Claude Code versions.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE).

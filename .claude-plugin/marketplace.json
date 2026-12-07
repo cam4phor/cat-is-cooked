@@ -1,0 +1,13 @@
+{
+  "name": "cat-is-cooked",
+  "owner": {
+    "name": "Chirag Vaswani"
+  },
+  "plugins": [
+    {
+      "name": "file-viewer",
+      "source": "./"
+    }
+  ],
+  "description": "A /view command that shows a file in a side pane beside the Claude Code chat"
+}
