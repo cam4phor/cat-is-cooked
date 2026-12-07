@@ -150,6 +150,10 @@ export const formatTime = (ms: number) => {
   return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`
 }
 
+// Characters as a person counts them (code points, not UTF-16 units), with a thousands comma.
+export const formatCount = (text: string) =>
+  String(Array.from(text).length).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+
 // Whether resolving needs the session's folder or the home folder at all.
 const isRelative = (typed: string) => !/^@?['"]?\//.test(typed.trim())
 const isHomeRelative = (typed: string) => /^@?['"]?~(\/|['"]?$)/.test(typed.trim())
@@ -236,7 +240,8 @@ export const register: Register = on => {
       ? <Text dimColor>… showing the last {formatSize(MAX_BYTES)} of {formatSize(size)}</Text>
       : null
     // Changes as the file does, so it doubles as the cue that the pane just redrew.
-    const footer = <Text dimColor>{formatSize(size)} · modified {formatTime(mtimeMs)}</Text>
+    const chars = `${formatCount(body)} characters${size > MAX_BYTES ? ' shown' : ''}`
+    const footer = <Text dimColor>{formatSize(size)} · {chars} · modified {formatTime(mtimeMs)}</Text>
     const isMarkdown = /\.(md|markdown|txt)$/i.test(path)
     const width = ((e.props as { bodyColumns?: number }).bodyColumns ?? e.viewport?.columns ?? 80) - 2
     if (!isMarkdown) {
