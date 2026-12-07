@@ -25,19 +25,20 @@ claude plugin install file-viewer --marketplace cam4phor/cat-is-cooked
 ## Use
 
 ```
-/view /full/path/to/report.md
+/view docs/report.md
 ```
 
 - Markdown (`.md`, `.markdown`, `.txt`) is rendered; other files are shown as plain text.
 - The pane refreshes about every 1.5 seconds when the file's modified time changes.
 - Tables that are too wide for the pane are redrawn as wrapped columns, or as a stacked list if even that does not fit.
 - `/view` with no path reopens the last file.
+- Paths may be relative to the session's folder, start with `~`, be written as an `@path` mention, or be quoted (`/view "My Notes/plan.md"`) when they hold spaces.
 
 ## Needs
 
 - Claude Code's fullscreen layout, and a terminal at least **110 columns** wide. In a narrower window the pane waits until there is room.
 - If nothing appears, another pane (for example the diff viewer) may be in the same spot. Close it.
-- Use absolute paths. Files longer than 95,000 characters are cut.
+- Files longer than 95,000 characters are cut.
 
 ## Develop
 

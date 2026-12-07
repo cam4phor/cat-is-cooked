@@ -1,4 +1,4 @@
-import { columnWidths } from '../hooks/register'
+import { columnWidths, resolvePath } from '../hooks/register'
 import { expect, test } from 'claude-code/testing'
 
 const PANE = {
@@ -52,4 +52,27 @@ test('column widths fit the room and keep a floor', async () => {
   expect(w.reduce((a, b) => a + b, 0) + 6).toBeLessThanOrEqual(58)
   expect(Math.min(...w)).toBeGreaterThanOrEqual(8)
   expect(columnWidths([40, 40, 40, 40], 20)).toBeNull()
+})
+
+test('relative, ~, @ and quoted paths resolve to absolute ones', async ($, on) => {
+  expect(resolvePath('notes/plan.md', '/work', undefined)).toBe('/work/notes/plan.md')
+  expect(resolvePath('./a/../b.md', '/work', undefined)).toBe('/work/b.md')
+  expect(resolvePath('~/a.md', '/work', '/home/u')).toBe('/home/u/a.md')
+  expect(resolvePath('@docs/a.md', '/work', undefined)).toBe('/work/docs/a.md')
+  expect(resolvePath('"/x/My Notes/a b.md"', '/work', undefined)).toBe('/x/My Notes/a b.md')
+  expect(resolvePath('@"My Notes/a.md"', '/work', undefined)).toBe('/work/My Notes/a.md')
+  expect(resolvePath('My\\ Notes/a.md', '/work', undefined)).toBe('/work/My Notes/a.md')
+  expect(resolvePath('  ', '/work', undefined)).toBe('')
+
+  const statted: string[] = []
+  on('command.register', () => ({ value: { command: 'view' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.cwd', () => ({ value: '/work' }))
+  on('env.get', () => ({ value: '/home/u' }))
+  on('fs.stat', (_, e) => { statted.push(e.path); return { value: { kind: 'file', size: 10, mtimeMs: 1, isLink: false } } })
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  expect(JSON.stringify(await $.command.run({ command: 'view', args: 'docs/a.md', ...typed }))).toContain('Showing /work/docs/a.md')
+  expect(JSON.stringify(await $.command.run({ command: 'view', args: '~/b.md', ...typed }))).toContain('Showing /home/u/b.md')
+  expect(statted).toEqual(['/work/docs/a.md', '/home/u/b.md'])
 })

@@ -99,11 +99,39 @@ export const columnWidths = (natural: number[], width: number, floor = 8): numbe
 
 const baseName = (p: string) => p.split('/').pop() || p
 
+// Fold "." and ".." out of an absolute path.
+const normalise = (p: string): string => {
+  const parts: string[] = []
+  for (const part of p.split('/')) {
+    if (part === '' || part === '.') continue
+    if (part === '..') parts.pop()
+    else parts.push(part)
+  }
+  return '/' + parts.join('/')
+}
+
+// What the person typed after /view, as an absolute path: an "@" mention, quotes and
+// backslash-escaped spaces are taken off, "~" is the home folder, and anything else
+// relative is under the session's folder. "" when nothing was typed.
+export const resolvePath = (typed: string, cwd: string, home: string | undefined): string => {
+  let p = typed.trim().replace(/^@/, '')
+  const quoted = /^(['"])(.*)\1$/.exec(p)
+  p = quoted ? (quoted[2] ?? '') : p.replace(/\\ /g, ' ')
+  if (!p) return ''
+  if (home && (p === '~' || p.startsWith('~/'))) p = home + p.slice(1)
+  else if (!p.startsWith('/')) p = `${cwd}/${p}`
+  return normalise(p)
+}
+
+// Whether resolving needs the session's folder or the home folder at all.
+const isRelative = (typed: string) => !/^@?['"]?\//.test(typed.trim())
+const isHomeRelative = (typed: string) => /^@?['"]?~(\/|['"]?$)/.test(typed.trim())
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'view',
-      description: 'Show a file in the side pane: /view /full/path/to/file.md',
+      description: 'Show a file in the side pane: /view path/to/file.md (relative, ~ or absolute)',
       argumentHint: '<path>',
     })
     // Refresh the pane when the viewed file changes on disk.
@@ -122,10 +150,13 @@ export const register: Register = on => {
   })
 
   on('command.run', { command: 'view' }, async ($, e) => {
-    const asked = e.args.trim().replace(/^['"]|['"]$/g, '')
+    const typed = e.args.trim()
+    const cwd = typed && isRelative(typed) ? await $.session.cwd() : '/'
+    const home = isHomeRelative(typed) ? await $.env.get('HOME') : undefined
+    const asked = resolvePath(typed, cwd, home)
     const current = await read($, viewed)
     const path = asked || current.path
-    if (!path) return { text: 'Usage: /view /full/path/to/file' }
+    if (!path) return { text: 'Usage: /view path/to/file' }
     let mtimeMs = 0
     try {
       const st = await $.fs.stat(path)
@@ -152,7 +183,7 @@ export const register: Register = on => {
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Markdown } = $.ui.resolve(e)
     const { path } = await read($, viewed)
-    if (!path) return <Text dimColor>Nothing to show. Type /view /full/path/to/file</Text>
+    if (!path) return <Text dimColor>Nothing to show. Type /view path/to/file</Text>
 
     let body = ''
     try {
