@@ -128,6 +128,20 @@ export const resolvePath = (typed: string, cwd: string, home: string | undefined
 const BINARY_EXT = /\.(png|jpe?g|gif|webp|bmp|ico|tiff?|heic|psd|pdf|zip|gz|tgz|bz2|xz|7z|rar|tar|jar|mp3|mp4|m4a|mov|avi|mkv|wav|flac|ogg|woff2?|ttf|otf|exe|dll|dylib|so|o|a|class|wasm|pyc|sqlite|db)$/i
 export const looksBinary = (text: string) => text.slice(0, 8000).includes('\u0000')
 
+// The most of a file the pane draws.
+const MAX_BYTES = 95000
+
+// A read that starts mid-file starts mid-line: keep only the whole lines after it.
+export const tail = (text: string) => {
+  const cut = text.indexOf('\n')
+  return cut < 0 ? text : text.slice(cut + 1)
+}
+
+export const formatSize = (bytes: number) =>
+  bytes < 1024 ? `${bytes} B`
+  : bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KB`
+  : `${(bytes / 1024 / 1024).toFixed(1)} MB`
+
 // Whether resolving needs the session's folder or the home folder at all.
 const isRelative = (typed: string) => !/^@?['"]?\//.test(typed.trim())
 const isHomeRelative = (typed: string) => /^@?['"]?~(\/|['"]?$)/.test(typed.trim())
@@ -197,20 +211,28 @@ export const register: Register = on => {
 
     const binary = <Text dimColor>{path}: a binary file (an image, archive or the like); the pane shows text only.</Text>
     if (BINARY_EXT.test(path)) return binary
+    let size = 0
     let body = ''
     try {
-      body = await $.fs.read(path)
+      ;({ size } = await $.fs.stat(path))
+      // A file too long to draw whole shows its end, where a growing file's news is.
+      body = size > MAX_BYTES
+        ? tail(await $.fs.read(path, { as: 'text', offset: size - MAX_BYTES, length: MAX_BYTES }))
+        : await $.fs.read(path)
     } catch {
       return <Text dimColor>File not found: {path}</Text>
     }
     if (looksBinary(body)) return binary
-    if (body.length > 95000) body = body.slice(0, 95000) + '\n\n… (cut: file is longer than the pane can draw)'
+    const cutNote = size > MAX_BYTES
+      ? <Text dimColor>… showing the last {formatSize(MAX_BYTES)} of {formatSize(size)}</Text>
+      : null
     const isMarkdown = /\.(md|markdown|txt)$/i.test(path)
     const width = ((e.props as { bodyColumns?: number }).bodyColumns ?? e.viewport?.columns ?? 80) - 2
     if (!isMarkdown) {
       return (
         <Box flexDirection="column">
           <Text dimColor>{path}</Text>
+          {cutNote}
           <Box overflowY="scroll"><Markdown text={'```\n' + body + '\n```'} /></Box>
         </Box>
       )
@@ -247,6 +269,7 @@ export const register: Register = on => {
     return (
       <Box flexDirection="column">
         <Text dimColor>{path}</Text>
+        {cutNote}
         <Box overflowY="scroll" flexDirection="column">
           {segments(body).map((seg, n) =>
             seg.kind === 'md' ? <Markdown key={`m${n}`} text={seg.text} /> : drawTable(seg.head, seg.rows, n),

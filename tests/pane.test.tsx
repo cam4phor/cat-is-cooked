@@ -111,3 +111,21 @@ test('an image or binary file shows a message, not its bytes', async ($, on) => 
   }
   expect(reads).toEqual(['/x/tool'])
 })
+
+test('a file too long to draw shows its last whole lines', async ($, on) => {
+  const ranges: Array<[number | undefined, number | undefined]> = []
+  on('command.register', () => ({ value: { command: 'view' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('fs.stat', () => ({ value: { kind: 'file', size: 200000, mtimeMs: 1, isLink: false } }))
+  on('fs.read', (_, e) => { ranges.push([e.offset, e.length]); return { value: 'half a line\nline 1\nthe newest line' } })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/big.log', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(ranges).toEqual([[105000, 95000]])
+  const md = (await ui.find({ type: 'Markdown' }))?.text ?? ''
+  expect(md).toContain('the newest line')
+  expect(md).not.toContain('half a line')
+  expect((await ui.find({ type: 'Text', text: /showing the last/ }))?.text).toContain('92.8 KB of 195.3 KB')
+  await ui.unmount()
+})

@@ -39,7 +39,7 @@ claude plugin install file-viewer --marketplace cam4phor/cat-is-cooked
 
 - Claude Code's fullscreen layout, and a terminal at least **110 columns** wide. In a narrower window the pane waits until there is room.
 - If nothing appears, another pane (for example the diff viewer) may be in the same spot. Close it.
-- Files longer than 95,000 characters are cut.
+- A file longer than about 93 KB shows its last 93 KB (whole lines), with a note saying so, so a growing log stays readable. Files of any size open.
 
 ## Develop
 
