@@ -222,11 +222,18 @@ const overlays = atom({ plugin: 'file-viewer', key: 'overlays' } as const, { lis
 })
 const HOVER_SCOPE = 'file-viewer-bookmarks'
 
+// The files opened in this session, either side of the one on screen, as a browser keeps them.
+const trail = atom({ plugin: 'file-viewer', key: 'trail' } as const, { back: [] as string[], forward: [] as string[] }, {
+  shape: 'trail-1',
+})
+const TRAIL_LENGTH = 50
+
 // A path cut from the left to `width`, so the file name stays.
 export const cutLeft = (text: string, width: number) =>
   text.length <= width ? text : `…${text.slice(text.length - width + 1)}`
 
 const KEYS = [
+  '- **[** back to the file before, **]** forward again (the arrows at the top left)',
   '- **b** bookmark or unbookmark this file (the star at the top right)',
   '- **l** show or hide the bookmark list (the bookmark at the top left), **1-9** open bookmark 1 to 9',
   '- the arrows, **PageUp** / **PageDown** and **Home** / **End** scroll',
@@ -269,8 +276,38 @@ async function show($: EngineInterface, path: string): Promise<string | undefine
   } catch {
     return `File not found: ${path}`
   }
+  const { path: before } = await read($, viewed)
+  if (before && before !== path) {
+    await update($, trail, t => ({ back: [...t.back, before].slice(-TRAIL_LENGTH), forward: [] }))
+  }
   await update($, viewed, (): Viewed => ({ path, mtimeMs }))
   return undefined
+}
+
+// One step back or forward. A file that has gone since is dropped and the next one tried.
+async function step($: EngineInterface, way: 'back' | 'forward'): Promise<void> {
+  const other = way === 'back' ? 'forward' : 'back'
+  const now = await read($, trail)
+  const left = [...now[way]]
+  const { path: current } = await read($, viewed)
+  while (left.length > 0) {
+    const target = left.pop()!
+    if (target === current) continue
+    let mtimeMs = 0
+    try {
+      const st = await $.fs.stat(target)
+      if (st.kind !== 'file') continue
+      mtimeMs = st.mtimeMs
+    } catch {
+      continue
+    }
+    const kept = current ? [...now[other], current] : now[other]
+    await update($, trail, t => ({ ...t, [way]: left, [other]: kept }))
+    await update($, viewed, (): Viewed => ({ path: target, mtimeMs }))
+    await $.ui.open({ id: PANE, title: baseName(target) })
+    return
+  }
+  await update($, trail, t => ({ ...t, [way]: left }))
 }
 
 // The store is one file that every session shares, so it is the truth; `$.state` is only
@@ -384,12 +421,24 @@ export const register: Register = on => {
         <Button key={key} plain label={`  ${symbol}  `} onPress={onPress} />
       </Box>
     )
+    const steps = await read($, trail)
+    const goBack = () => step($, 'back')
+    const goForward = () => step($, 'forward')
+    const arrow = (key: string, symbol: string, isOff: boolean, onPress: () => unknown) => (
+      <Box key={`chip-${key}`} backgroundColor="userMessageBackground">
+        <Button key={key} plain dimColor={isOff} label={`  ${symbol}  `} onPress={onPress} />
+      </Box>
+    )
     const header = (
       <Box flexDirection="row" justifyContent="space-between">
         <Box flexDirection="row">
           <Box key="bm-icon" hover={{ scope: HOVER_SCOPE }}>{chip('bookmarks', '🔖', toggleList)}</Box>
           <Text> </Text>
-          <Box key="path"><Text dimColor>{cutLeft(path, columns - 26)}</Text></Box>
+          {arrow('back', '←', steps.back.length === 0, goBack)}
+          <Text> </Text>
+          {arrow('forward', '→', steps.forward.length === 0, goForward)}
+          <Text> </Text>
+          <Box key="path"><Text dimColor>{cutLeft(path, columns - 38)}</Text></Box>
         </Box>
         <Box flexDirection="row">
           {chip('bookmark', isMarked ? '★' : '☆', toggleMark)}
@@ -428,6 +477,8 @@ export const register: Register = on => {
         <Button key="key-bookmark" plain hotkey="b" label="bookmark" onPress={toggleMark} />
         <Button key="key-bookmarks" plain hotkey="l" label="bookmarks" onPress={toggleList} />
         <Button key="key-help" plain hotkey="?" label="keys" onPress={toggleHelp} />
+        <Button key="key-back" plain hotkey="[" label="back" onPress={goBack} />
+        <Button key="key-forward" plain hotkey="]" label="forward" onPress={goForward} />
         <Button key="close" plain hotkey="q" label="close" onPress={() => $.ui.close({ id: PANE })} />
       </Box>
     )
