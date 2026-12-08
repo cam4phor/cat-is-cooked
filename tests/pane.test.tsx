@@ -225,8 +225,9 @@ test('headings are coloured by level, and a # inside a code fence is not a headi
 test('bookmarks: a star toggles the current file, a hover-revealed list opens one', async ($, on) => {
   // What an earlier session saved, and what this one saves.
   const saved: unknown[] = []
-  on('store.get', (_, e) => ({ value: e.key === 'bookmarks' ? ['/x/docs/plan.md', '/y/docs/plan.md'] : undefined }))
-  on('store.set', (_, e) => { saved.push(e.value); return { value: undefined } })
+  let kept: unknown = ['/x/docs/plan.md', '/y/docs/plan.md']
+  on('store.get', (_, e) => ({ value: e.key === 'bookmarks' ? kept : undefined }))
+  on('store.set', (_, e) => { kept = e.value; saved.push(e.value); return { value: undefined } })
   seat(on, { '/x/a.md': '# A file', '/x/docs/plan.md': '# Plan X', '/y/docs/plan.md': '# Plan Y' })
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
@@ -244,7 +245,7 @@ test('bookmarks: a star toggles the current file, a hover-revealed list opens on
     expect(String(first?.props.label).trimEnd()).toBe('x/…/plan.md')
     expect(first?.props.hotkey).toBe('1')
     expect(String((await ui.find({ key: 'bm:/y/docs/plan.md' }))?.props.label).trimEnd()).toBe('y/…/plan.md')
-    expect((await ui.find({ key: 'bookmark' }))?.props.label).toBe('☆')
+    expect((await ui.find({ key: 'bookmark' }))?.props.label).toBe('  ☆  ')
     await ui.unmount()
   }
   let ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
@@ -253,7 +254,7 @@ test('bookmarks: a star toggles the current file, a hover-revealed list opens on
   expect(saved.at(-1)).toEqual(['/x/docs/plan.md', '/y/docs/plan.md', '/x/a.md'])
   await ui.unmount()
   ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ key: 'bookmark' }))?.props.label).toBe('★')
+  expect((await ui.find({ key: 'bookmark' }))?.props.label).toBe('  ★  ')
   // A click on the icon (or l) pins the list open; picking one opens it and closes the list.
   await ui.press({ key: 'bookmarks' })
   await ui.unmount()
@@ -360,4 +361,44 @@ test('without a system formatter the date stays year-month-day', async ($, on) =
   await $.command.run({ command: 'view', args: '/x/b.md', ...typed })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ type: 'Text', text: /modified/ }))?.text).toMatch(/modified \d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/)
+})
+
+test('bookmarking keeps what another session saved in the meantime', async ($, on) => {
+  let stored: string[] = ['/x/old.md']
+  seat(on, { '/x/a.md': 'text', '/x/old.md': 'text' })
+  on('store.get', () => ({ value: [...stored] }))
+  on('store.set', (_, e) => { stored = e.value as string[]; return { value: undefined } })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  stored = ['/x/old.md', '/y/theirs.md']   // another session adds one
+  await $.command.run({ command: 'view', args: '--bookmark', ...typed })
+  expect(stored).toEqual(['/x/old.md', '/y/theirs.md', '/x/a.md'])
+  stored = ['/y/theirs.md', '/x/a.md']     // another session removes one
+  await $.command.run({ command: 'view', args: '--bookmark', ...typed })
+  expect(stored).toEqual(['/y/theirs.md'])
+})
+
+test("opening a file picks up the other sessions' bookmarks", async ($, on) => {
+  let stored: string[] = []
+  seat(on, { '/x/a.md': 'text' })
+  on('store.get', () => ({ value: [...stored] }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  stored = ['/y/theirs.md']
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ text: /theirs\.md/ })).toBeDefined()
+})
+
+test('the top-row buttons are padded to be easy to hit, and one of them closes', async ($, on) => {
+  let closed = 0
+  seat(on, { '/x/a.md': 'text' })
+  on('ui.close', () => { closed++; return { value: undefined } })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  for (const key of ['bookmarks', 'bookmark', 'help', 'close-chip']) {
+    expect(String((await ui.find({ key }))?.props.label).length).toBeGreaterThanOrEqual(5)
+  }
+  await ui.press({ key: 'close-chip' })
+  expect(closed).toBe(1)
 })

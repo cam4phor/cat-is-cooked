@@ -40,6 +40,8 @@ claude plugin install file-viewer --marketplace cam4phor/cat-is-cooked
 - `/view --close` closes the pane; `/view` with no path reopens the last file.
 - Paths may be relative to the session's folder, start with `~`, be written as an `@path` mention, or be quoted (`/view "My Notes/plan.md"`) when they hold spaces.
 
+The buttons on the top row are padded so they are easy to click; their symbols are as big as your terminal font. Bookmarks are shared by all your sessions; an open pane catches up within a couple of seconds.
+
 ## Needs
 
 - The pane docks beside the chat in Claude Code's fullscreen layout, in a terminal at least **110 columns** wide. In the classic layout it shows inline above the prompt, and `/view` tells you to run `/tui fullscreen` (Claude Code relaunches in the fullscreen layout and keeps the conversation; `/tui default` switches back). In a narrower terminal `/view` says to widen it.

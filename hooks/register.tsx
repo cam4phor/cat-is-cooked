@@ -273,11 +273,27 @@ async function show($: EngineInterface, path: string): Promise<string | undefine
   return undefined
 }
 
+// The store is one file that every session shares, so it is the truth; `$.state` is only
+// this session's copy for drawing. Reading refreshes that copy when another session wrote.
+async function loadBookmarks($: EngineInterface): Promise<string[]> {
+  const shown = await read($, bookmarks)
+  let saved: unknown
+  try {
+    saved = await $.store.get(STORE_KEY)
+  } catch {
+    return shown   // an unreadable store must not stop the viewer
+  }
+  const paths = Array.isArray(saved) ? saved.filter((p): p is string => typeof p === 'string') : []
+  if (JSON.stringify(shown) !== JSON.stringify(paths)) await update($, bookmarks, () => paths)
+  return paths
+}
+
 // Add the file to the bookmarks, or take it out; says which.
 async function toggleBookmark($: EngineInterface, path: string): Promise<string> {
-  const now = await read($, bookmarks)
-  const isMarked = now.includes(path)
-  const next = isMarked ? now.filter(p => p !== path) : [...now, path]
+  // What the person saw decides add or remove; the list it applies to is the newest one.
+  const isMarked = (await read($, bookmarks)).includes(path)
+  const others = (await loadBookmarks($)).filter(p => p !== path)
+  const next = isMarked ? others : [...others, path]
   await update($, bookmarks, () => next)
   await $.store.set(STORE_KEY, next)
   return isMarked ? `Removed the bookmark for ${path}` : `Bookmarked ${path}`
@@ -290,13 +306,10 @@ export const register: Register = on => {
       description: 'Show a file in the side pane: /view path/to/file.md (relative, ~ or absolute)',
       argumentHint: '<path> | --bookmark | --close',
     })
-    const saved = await $.store.get(STORE_KEY)
-    if (Array.isArray(saved)) {
-      const paths = saved.filter((p): p is string => typeof p === 'string')
-      await update($, bookmarks, () => paths)
-    }
+    await loadBookmarks($)
     // Refresh the pane when the viewed file changes on disk.
     $.clock.every(1500, async () => {
+      await loadBookmarks($)   // another session may have changed them
       const now = await read($, viewed)
       if (!now.path) return
       try {
@@ -333,6 +346,7 @@ export const register: Register = on => {
       const exists = (p: string) => $.fs.stat(p).then(() => true, () => false)
       if (!(await exists(path)) && (await exists(trimmed))) path = trimmed
     }
+    await loadBookmarks($)
     const failed = await show($, path)
     if (failed) return { text: failed }
     const opened = await $.ui.open({ id: PANE, title: baseName(path) })
@@ -363,20 +377,26 @@ export const register: Register = on => {
     const toggleHelp = () => update($, overlays, o => ({ ...o, help: !o.help }))
     const toggleMark = () => toggleBookmark($, path)
     // Top row: the bookmark icon (hover shows the list, a click pins it), the path cut from
-    // the left, then the star and the key hint at the right, under the pane's close mark.
+    // the left, then star, key hint and close at the right. Symbols are one cell tall in a
+    // terminal, so each button is padded and shaded to give the pointer something to hit.
+    const chip = (key: string, symbol: string, onPress: () => unknown) => (
+      <Box key={`chip-${key}`} backgroundColor="userMessageBackground">
+        <Button key={key} plain label={`  ${symbol}  `} onPress={onPress} />
+      </Box>
+    )
     const header = (
       <Box flexDirection="row" justifyContent="space-between">
         <Box flexDirection="row">
-          <Box key="bm-icon" hover={{ scope: HOVER_SCOPE }}>
-            <Button key="bookmarks" plain label="🔖" onPress={toggleList} />
-          </Box>
+          <Box key="bm-icon" hover={{ scope: HOVER_SCOPE }}>{chip('bookmarks', '🔖', toggleList)}</Box>
           <Text> </Text>
-          <Box key="path"><Text dimColor>{cutLeft(path, columns - 12)}</Text></Box>
+          <Box key="path"><Text dimColor>{cutLeft(path, columns - 26)}</Text></Box>
         </Box>
         <Box flexDirection="row">
-          <Button key="bookmark" plain label={isMarked ? '★' : '☆'} onPress={toggleMark} />
+          {chip('bookmark', isMarked ? '★' : '☆', toggleMark)}
           <Text> </Text>
-          <Button key="help" plain dimColor label="?" onPress={toggleHelp} />
+          {chip('help', '?', toggleHelp)}
+          <Text> </Text>
+          {chip('close-chip', '✕', () => $.ui.close({ id: PANE }))}
         </Box>
       </Box>
     )
