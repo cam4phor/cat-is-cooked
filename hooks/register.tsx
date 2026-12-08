@@ -175,8 +175,13 @@ export const formatTime = (ms: number) => {
 }
 
 // Characters as a person counts them (code points, not UTF-16 units), with a thousands comma.
-export const formatCount = (text: string) =>
-  String(Array.from(text).length).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+const grouped = (n: number) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+
+export const formatCount = (text: string) => grouped(Array.from(text).length)
+
+// A rough rule of thumb, about four characters to a token. Real counts depend on the model
+// and the text (code and non-English text run higher), so the footer marks it with "~".
+export const formatTokens = (characters: number) => `~${grouped(Math.ceil(characters / 4))} tokens`
 
 // A copied cell's text for a toast: whole words up to 40 characters.
 export const preview = (text: string) => {
@@ -433,7 +438,9 @@ export const register: Register = on => {
       : null
     // Changes as the file does, so it doubles as the cue that the pane just redrew.
     const chars = `${formatCount(body)} characters${size > MAX_BYTES ? ' shown' : ''}`
-    const footer = <Text dimColor>{formatSize(size)} · {chars} · modified {formatTime(mtimeMs)}</Text>
+    // A long file is only read in part, so its estimate comes from the size of the whole file.
+    const tokens = formatTokens(size > MAX_BYTES ? size : Array.from(body).length)
+    const footer = <Text dimColor>{formatSize(size)} · {chars} · {tokens} · modified {formatTime(mtimeMs)}</Text>
     const isMarkdown = /\.(md|markdown|txt)$/i.test(path)
     // What the document has: the pane less its edge and the padding.
     const width = columns - 4

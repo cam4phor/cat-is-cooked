@@ -32,7 +32,7 @@ claude plugin install file-viewer --marketplace cam4phor/cat-is-cooked
 - Headings are coloured by level (H1, H2 and H3 each in their own theme colour, H4 and below bold), so they read on light and dark themes. A `#` line inside a code fence stays code.
 - Images and other binary files (known by their name, or by a NUL byte near the start) show a short message instead of their bytes.
 - The pane refreshes about every 1.5 seconds when the file's modified time changes.
-- A dim footer gives the file's size, its number of characters and its last-modified time, so you can see when it last changed.
+- A dim footer gives the file's size, its number of characters, a rough token estimate (about four characters to a token, not a real tokenizer count) and its last-modified time, so you can see when it last changed.
 - Tables that are too wide for the pane are redrawn as wrapped columns, or as a stacked list if even that does not fit.
 - Click a table cell to copy just that cell's text (a toast confirms it). Selecting with the mouse takes whole screen lines, so it would also take the neighbouring columns of a wrapped cell.
 - Bookmarks: the star at the top right of the pane (or `b`) adds or removes the current file; filled means bookmarked. Hover the bookmark icon at the top left to see the list (the entry under the pointer goes bold); click one to open it. A click on the icon (or `l`) keeps the list open. Bookmarks are kept across sessions; `/view --bookmark` toggles the current file too.

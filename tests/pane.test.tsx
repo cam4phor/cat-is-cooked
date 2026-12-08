@@ -128,7 +128,7 @@ test('a file too long to draw shows its last whole lines', async ($, on) => {
   expect(md).toContain('the newest line')
   expect(md).not.toContain('half a line')
   expect((await ui.find({ type: 'Text', text: /showing the last/ }))?.text).toContain('92.8 KB of 195.3 KB')
-  expect((await ui.find({ type: 'Text', text: /modified/ }))?.text).toContain('· 22 characters shown ·')
+  expect((await ui.find({ type: 'Text', text: /modified/ }))?.text).toMatch(/· 22 characters shown · ~[\d,]{5,} tokens ·/)
   await ui.unmount()
 })
 
@@ -149,7 +149,7 @@ test('a footer gives the file size and when it was last modified', async ($, on)
     await $.command.run({ command: 'view', args: path, ...typed })
     for (const surface of ['terminal', 'desktop'] as const) {
       const ui = await $.ui.mount({ ...PANE, surface })
-      expect((await ui.find({ type: 'Text', text: /modified/ }))?.text).toBe('2.0 KB · 11 characters · modified 2026-05-06 07:08:09')
+      expect((await ui.find({ type: 'Text', text: /modified/ }))?.text).toBe('2.0 KB · 11 characters · ~3 tokens · modified 2026-05-06 07:08:09')
       await ui.unmount()
     }
   }
@@ -190,7 +190,7 @@ test('the footer counts the characters', async ($, on) => {
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ type: 'Text', text: /modified/ }))?.text).toBe('2.0 KB · 1,234 characters · modified 2026-05-06 07:08:09')
+  expect((await ui.find({ type: 'Text', text: /modified/ }))?.text).toBe('2.0 KB · 1,234 characters · ~309 tokens · modified 2026-05-06 07:08:09')
   await ui.unmount()
 })
 
