@@ -413,8 +413,8 @@ export const register: Register = on => {
     const toggleList = () => update($, overlays, o => ({ ...o, list: !o.list }))
     const toggleHelp = () => update($, overlays, o => ({ ...o, help: !o.help }))
     const toggleMark = () => toggleBookmark($, path)
-    // Top row: the bookmark icon (hover shows the list, a click pins it), the path cut from
-    // the left, then star, key hint and close at the right. Symbols are one cell tall in a
+    // Top row: the bookmark icon (hover shows the list, a click pins it), back and forward,
+    // then star, key hint and close at the right. Symbols are one cell tall in a
     // terminal, so each button is padded and shaded to give the pointer something to hit.
     const chip = (key: string, symbol: string, onPress: () => unknown) => (
       <Box key={`chip-${key}`} backgroundColor="userMessageBackground">
@@ -429,16 +429,16 @@ export const register: Register = on => {
         <Button key={key} plain dimColor={isOff} label={`  ${symbol}  `} onPress={onPress} />
       </Box>
     )
+    // The buttons have the first row to themselves; the path gets the whole of the second.
     const header = (
-      <Box flexDirection="row" justifyContent="space-between">
+      <Box flexDirection="column">
+      <Box key="toolbar" flexDirection="row" justifyContent="space-between">
         <Box flexDirection="row">
           <Box key="bm-icon" hover={{ scope: HOVER_SCOPE }}>{chip('bookmarks', '🔖', toggleList)}</Box>
           <Text> </Text>
           {arrow('back', '←', steps.back.length === 0, goBack)}
           <Text> </Text>
           {arrow('forward', '→', steps.forward.length === 0, goForward)}
-          <Text> </Text>
-          <Box key="path"><Text dimColor>{cutLeft(path, columns - 38)}</Text></Box>
         </Box>
         <Box flexDirection="row">
           {chip('bookmark', isMarked ? '★' : '☆', toggleMark)}
@@ -447,6 +447,8 @@ export const register: Register = on => {
           <Text> </Text>
           {chip('close-chip', '✕', () => $.ui.close({ id: PANE }))}
         </Box>
+      </Box>
+      <Box key="path" paddingX={1}><Text dimColor>{cutLeft(path, columns - 4)}</Text></Box>
       </Box>
     )
     const labels = bookmarkLabels(marks, 40).map((l, k) => (k < 9 ? l : `   ${l}`))

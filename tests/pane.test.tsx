@@ -303,7 +303,7 @@ test('a long path is cut from the left so the controls keep their place', async 
   const shown = (await ui.find({ key: 'path' }))?.text ?? ''
   expect(shown.startsWith('…')).toBe(true)
   expect(shown.endsWith('folder/a.md')).toBe(true)
-  expect(shown.length).toBeLessThanOrEqual(60 - 12)
+  expect(shown.length).toBe(60 - 4)
   await ui.unmount()
 })
 
@@ -433,4 +433,15 @@ test('back and forward walk every file opened, bookmarked or not', async ($, on)
   expect(await at()).toBe('/x/a.md')
   expect((await ui.find({ key: 'key-back' }))?.props.hotkey).toBe('[')
   expect((await ui.find({ key: 'key-forward' }))?.props.hotkey).toBe(']')
+})
+
+test('the file name sits on its own row under the buttons', async ($, on) => {
+  seat(on, { '/x/a.md': 'text' })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const toolbar = await ui.find({ key: 'toolbar' })
+  expect(toolbar).toBeDefined()
+  expect(toolbar?.text).not.toContain('a.md')
+  expect((await ui.find({ key: 'path' }))?.text).toBe('/x/a.md')
 })
