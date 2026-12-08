@@ -330,3 +330,11 @@ test('outside the fullscreen layout /view still shows the file and says how to d
   expect(JSON.stringify(docked)).toContain('Showing /x/a.md beside the chat')
   expect(JSON.stringify(docked)).not.toContain('/tui')
 })
+
+test('a full stop copied along with the path is forgiven, a real one is kept', async ($, on) => {
+  seat(on, { '/x/plan.md': 'text', '/x/odd.': 'text' })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect(JSON.stringify(await $.command.run({ command: 'view', args: '/x/plan.md.', ...typed }))).toContain('Showing /x/plan.md ')
+  expect(JSON.stringify(await $.command.run({ command: 'view', args: '/x/odd.', ...typed }))).toContain('Showing /x/odd. ')
+  expect(JSON.stringify(await $.command.run({ command: 'view', args: '/x/none.md.', ...typed }))).toContain('File not found: /x/none.md.')
+})

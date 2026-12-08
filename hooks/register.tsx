@@ -310,8 +310,14 @@ export const register: Register = on => {
     const home = isHomeRelative(typed) ? await $.env.get('HOME') : undefined
     const asked = resolvePath(typed, cwd, home)
     const current = await read($, viewed)
-    const path = asked || current.path
+    let path = asked || current.path
     if (!path) return { text: 'Usage: /view path/to/file' }
+    // A path copied from a sentence often brings its full stop or comma along.
+    const trimmed = path.replace(/[.,;:]+$/, '')
+    if (trimmed && trimmed !== path) {
+      const exists = (p: string) => $.fs.stat(p).then(() => true, () => false)
+      if (!(await exists(path)) && (await exists(trimmed))) path = trimmed
+    }
     const failed = await show($, path)
     if (failed) return { text: failed }
     const opened = await $.ui.open({ id: PANE, title: baseName(path) })
