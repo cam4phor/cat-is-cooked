@@ -200,11 +200,26 @@ const STORE_KEY = 'bookmarks'
 const bookmarks = atom({ plugin: 'file-viewer', key: 'bookmarks' } as const, [] as string[], {
   shape: 'bookmarks-1',
 })
+// Which overlays are pinned open: the bookmark list (a click on its icon, or l) and the
+// key list (?). Hovering the icon shows the bookmark list without pinning it.
+const overlays = atom({ plugin: 'file-viewer', key: 'overlays' } as const, { list: false, help: false }, {
+  shape: 'overlays-1',
+})
+const HOVER_SCOPE = 'file-viewer-bookmarks'
 
-// The bookmark list's width, gap included: none without bookmarks or below 60 columns,
-// else about a fifth of the pane, 14 to 22 columns, so the document keeps the rest.
-export const listWidth = (count: number, columns: number) =>
-  count === 0 || columns < 60 ? 0 : Math.max(14, Math.min(22, Math.floor(columns * 0.22)))
+// A path cut from the left to `width`, so the file name stays.
+export const cutLeft = (text: string, width: number) =>
+  text.length <= width ? text : `…${text.slice(text.length - width + 1)}`
+
+const KEYS = [
+  '- **b** bookmark or unbookmark this file (the star at the top right)',
+  '- **l** show or hide the bookmark list (the bookmark at the top left), **1-9** open bookmark 1 to 9',
+  '- the arrows, **PageUp** / **PageDown** and **Home** / **End** scroll',
+  '- **Tab** walks the table cells, **Enter** copies the one it is on',
+  '- **q** close the pane, **?** show or hide this list',
+  '',
+  'Keys work while the pane has the keyboard: click in it first. Esc goes back to the prompt.',
+].join('\n')
 
 // Names for the list: the file name, or with its folders where two files share a name,
 // cut from the left to fit `width` so the end of the name stays readable.
@@ -315,39 +330,80 @@ export const register: Register = on => {
 
     const columns = (e.props as { bodyColumns?: number }).bodyColumns ?? e.viewport?.columns ?? 80
     const marks = await read($, bookmarks)
-    const listW = listWidth(marks.length, columns)
+    const pinned = await read($, overlays)
     const isMarked = marks.includes(path)
-    const header = (
-      <Box flexDirection="row">
-        <Text dimColor>{path}  </Text>
-        <Button key="bookmark" plain dimColor label={isMarked ? '- remove bookmark' : '+ bookmark'} onPress={() => toggleBookmark($, path)} />
-      </Box>
-    )
     const open = async (target: string) => {
+      await update($, overlays, o => ({ ...o, list: false }))
       const failed = await show($, target)
       if (failed) $.ui.toast(failed)
       else await $.ui.open({ id: PANE, title: baseName(target) })
     }
-    const labels = bookmarkLabels(marks, listW - 2)
-    const list = listW === 0 ? null : (
-      <Box flexDirection="column" width={listW} paddingRight={2} flexShrink={0}>
-        <Text dimColor>Bookmarks</Text>
+    const toggleList = () => update($, overlays, o => ({ ...o, list: !o.list }))
+    const toggleHelp = () => update($, overlays, o => ({ ...o, help: !o.help }))
+    const toggleMark = () => toggleBookmark($, path)
+    // Top row: the bookmark icon (hover shows the list, a click pins it), the path cut from
+    // the left, then the star and the key hint at the right, under the pane's close mark.
+    const header = (
+      <Box flexDirection="row" justifyContent="space-between">
+        <Box flexDirection="row">
+          <Box key="bm-icon" hover={{ scope: HOVER_SCOPE }}>
+            <Button key="bookmarks" plain label="🔖" onPress={toggleList} />
+          </Box>
+          <Text> </Text>
+          <Box key="path"><Text dimColor>{cutLeft(path, columns - 12)}</Text></Box>
+        </Box>
+        <Box flexDirection="row">
+          <Button key="bookmark" plain label={isMarked ? '★' : '☆'} onPress={toggleMark} />
+          <Text> </Text>
+          <Button key="help" plain dimColor label="?" onPress={toggleHelp} />
+        </Box>
+      </Box>
+    )
+    const labels = bookmarkLabels(marks, 40).map((l, k) => (k < 9 ? l : `   ${l}`))
+    // The list is drawn over the document, and only the cells it writes cover what is
+    // under it: so every row is padded with spaces to one width, instead of Box padding.
+    const EMPTY = 'No bookmarks yet: ☆ or b adds this file.'
+    const inner = Math.max(EMPTY.length * (marks.length === 0 ? 1 : 0), ...labels.map(l => l.length + 3))
+    const list = (
+      <Box key="bm-list" position="absolute" top={1} left={0} flexDirection="column"
+        borderStyle="round" borderDimColor
+        {...(pinned.list ? { display: 'flex' } : { display: 'none', hover: { scope: HOVER_SCOPE, display: 'flex' } })}>
+        {marks.length === 0 && <Text dimColor>{` ${EMPTY} `}</Text>}
         {marks.map((p, k) => (
-          <Button key={`bm:${p}`} plain dimColor={p !== path} label={labels[k] ?? baseName(p)} onPress={() => open(p)} />
+          <Box key={`bmrow:${p}`} flexDirection="row">
+            <Text> </Text>
+            <Button key={`bm:${p}`} plain dimColor={p !== path} hover={{ bold: true }}
+              hotkey={k < 9 ? String(k + 1) : undefined}
+              label={(labels[k] ?? baseName(p)).padEnd(inner - 3)} onPress={() => open(p)} />
+            <Text> </Text>
+          </Box>
         ))}
       </Box>
     )
-    // The document's frame: header, optional note, the bookmark list beside the scrolling
-    // body, and the footer.
+    // The keys, on hidden twins of the controls: a Button drawn with a hotkey shows it
+    // ("b: ☆"), which crowds the top row.
+    const keyOnly = (
+      <Box display="none">
+        <Button key="key-bookmark" plain hotkey="b" label="bookmark" onPress={toggleMark} />
+        <Button key="key-bookmarks" plain hotkey="l" label="bookmarks" onPress={toggleList} />
+        <Button key="key-help" plain hotkey="?" label="keys" onPress={toggleHelp} />
+        <Button key="close" plain hotkey="q" label="close" onPress={() => $.ui.close({ id: PANE })} />
+      </Box>
+    )
+    const help = pinned.help
+      ? <Box borderStyle="round" borderDimColor paddingX={1} marginTop={1}><Markdown key="help-list" text={KEYS} /></Box>
+      : null
+    // The frame: top row, the key list when asked, any note, the padded scrolling
+    // document, the footer, and the bookmark list drawn over the document.
     const frame = (note: RenderChildren, content: RenderChildren, footer: RenderChildren) => (
       <Box flexDirection="column">
         {header}
+        {help}
         {note}
-        <Box flexDirection="row" flexGrow={1}>
-          {list}
-          <Box overflowY="scroll" flexDirection="column" flexGrow={1}>{content}</Box>
-        </Box>
+        <Box key="doc" overflowY="scroll" flexDirection="column" flexGrow={1} paddingX={1} marginTop={1}>{content}</Box>
         {footer}
+        {keyOnly}
+        {list}
       </Box>
     )
 
@@ -373,8 +429,8 @@ export const register: Register = on => {
     const chars = `${formatCount(body)} characters${size > MAX_BYTES ? ' shown' : ''}`
     const footer = <Text dimColor>{formatSize(size)} · {chars} · modified {formatTime(mtimeMs)}</Text>
     const isMarkdown = /\.(md|markdown|txt)$/i.test(path)
-    // What the document has: the pane less its edge and the bookmark list.
-    const width = columns - 2 - listW
+    // What the document has: the pane less its edge and the padding.
+    const width = columns - 4
     if (!isMarkdown) return frame(cutNote, <Markdown text={'```\n' + body + '\n```'} />, footer)
 
     const drawTable = (head: string[], rows: string[][], n: number) => {

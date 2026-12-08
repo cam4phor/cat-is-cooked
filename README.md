@@ -35,7 +35,8 @@ claude plugin install file-viewer --marketplace cam4phor/cat-is-cooked
 - A dim footer gives the file's size, its number of characters and its last-modified time, so you can see when it last changed.
 - Tables that are too wide for the pane are redrawn as wrapped columns, or as a stacked list if even that does not fit.
 - Click a table cell to copy just that cell's text (a toast confirms it). Selecting with the mouse takes whole screen lines, so it would also take the neighbouring columns of a wrapped cell.
-- Bookmarks: click `+ bookmark` beside the file's path (or type `/view --bookmark`) to keep the file in a list on the left of the pane; click a name there to open it. Open a bookmarked file and click `- remove bookmark` (or `/view --bookmark` again) to take it out. Bookmarks are kept across sessions. The list hides when it is empty or the pane is under 60 columns.
+- Bookmarks: the star at the top right of the pane (or `b`) adds or removes the current file; filled means bookmarked. Hover the bookmark icon at the top left to see the list (the entry under the pointer goes bold); click one to open it. A click on the icon (or `l`) keeps the list open. Bookmarks are kept across sessions; `/view --bookmark` toggles the current file too.
+- Keys, while the pane has the keyboard (click an empty part of it; Esc goes back to the prompt): `b` bookmark, `l` bookmark list, `1`-`9` open a bookmark, `q` close, `?` show the keys. The arrows, PageUp/PageDown and Home/End scroll; Tab walks the table cells and Enter copies one. Letters typed at the prompt stay in the prompt.
 - `/view --close` closes the pane; `/view` with no path reopens the last file.
 - Paths may be relative to the session's folder, start with `~`, be written as an `@path` mention, or be quoted (`/view "My Notes/plan.md"`) when they hold spaces.
 

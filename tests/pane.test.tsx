@@ -1,5 +1,5 @@
-import { bookmarkLabels, columnWidths, formatSize, formatTime, listWidth, resolvePath } from '../hooks/register'
-import { expect, mock, test } from 'claude-code/testing'
+import { columnWidths, cutLeft, formatSize, formatTime, resolvePath } from '../hooks/register'
+import { expect, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 const PANE = {
@@ -222,7 +222,7 @@ test('headings are coloured by level, and a # inside a code fence is not a headi
   }
 })
 
-test('bookmarks: add the current file, list it on the left, click to open, remove it', async ($, on) => {
+test('bookmarks: a star toggles the current file, a hover-revealed list opens one', async ($, on) => {
   // What an earlier session saved, and what this one saves.
   const saved: unknown[] = []
   on('store.get', (_, e) => ({ value: e.key === 'bookmarks' ? ['/x/docs/plan.md', '/y/docs/plan.md'] : undefined }))
@@ -232,21 +232,38 @@ test('bookmarks: add the current file, list it on the left, click to open, remov
   await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
-    // Same file names in two folders read apart by their folder.
-    expect((await ui.find({ key: 'bm:/x/docs/plan.md' }))?.props.label).toBe('x/…/plan.md')
-    expect((await ui.find({ key: 'bm:/y/docs/plan.md' }))?.props.label).toBe('y/…/plan.md')
+    // The list is hidden until the bookmark icon's hover group lights it.
+    const icon = await ui.find({ key: 'bm-icon' })
+    const list = await ui.find({ key: 'bm-list' })
+    expect(list?.props.display).toBe('none')
+    // The hover reveal itself is the surface's (it does not reach the drawing a test reads),
+    // so it is checked in a real terminal; here the icon and the hidden list are both drawn.
+    expect(icon).toBeDefined()
+    // Same file names in two folders read apart by their folder; each entry bolds on hover.
+    const first = await ui.find({ key: 'bm:/x/docs/plan.md' })
+    expect(String(first?.props.label).trimEnd()).toBe('x/…/plan.md')
+    expect(first?.props.hotkey).toBe('1')
+    expect(String((await ui.find({ key: 'bm:/y/docs/plan.md' }))?.props.label).trimEnd()).toBe('y/…/plan.md')
+    expect((await ui.find({ key: 'bookmark' }))?.props.label).toBe('☆')
     await ui.unmount()
   }
   let ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ key: 'key-bookmark' }))?.props.hotkey).toBe('b')
   await ui.press({ key: 'bookmark' })
   expect(saved.at(-1)).toEqual(['/x/docs/plan.md', '/y/docs/plan.md', '/x/a.md'])
   await ui.unmount()
   ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ key: 'bookmark' }))?.props.label).toBe('- remove bookmark')
+  expect((await ui.find({ key: 'bookmark' }))?.props.label).toBe('★')
+  // A click on the icon (or l) pins the list open; picking one opens it and closes the list.
+  await ui.press({ key: 'bookmarks' })
+  await ui.unmount()
+  ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ key: 'bm-list' }))?.props.display).toBe('flex')
   await ui.press({ key: 'bm:/y/docs/plan.md' })
   await ui.unmount()
   ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ type: 'Text', text: /^Plan/ }))?.text).toBe('Plan Y')
+  expect((await ui.find({ key: 'bm-list' }))?.props.display).toBe('none')
   await ui.press({ key: 'bookmark' })
   expect(saved.at(-1)).toEqual(['/x/docs/plan.md', '/x/a.md'])
   await ui.unmount()
@@ -255,26 +272,49 @@ test('bookmarks: add the current file, list it on the left, click to open, remov
   expect(JSON.stringify(said)).toContain('Bookmarked /y/docs/plan.md')
 })
 
-test('the bookmark list hides when empty or narrow, and tables use the width left', async ($, on) => {
-  expect(bookmarkLabels(['/a/notes.md', '/b/notes.md', '/c/readme.md'], 40)).toEqual(['a/notes.md', 'b/notes.md', 'readme.md'])
-  expect(bookmarkLabels(['/a/a-very-long-file-name-indeed.md'], 12)).toEqual(['…e-indeed.md'])
-  expect(listWidth(0, 100)).toBe(0)
-  expect(listWidth(2, 50)).toBe(0)
-  expect(listWidth(2, 100)).toBe(22)
+test('every action has a key, and ? shows them', async ($, on) => {
+  const closed: string[] = []
+  on('ui.close', (_, e) => { closed.push(e.id); return { value: undefined } })
+  seat(on, { '/x/a.md': '# A file' })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  let ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const keys: Record<string, string> = { 'key-bookmark': 'b', 'key-bookmarks': 'l', 'key-help': '?', close: 'q' }
+  for (const [key, hotkey] of Object.entries(keys)) expect((await ui.find({ key }))?.props.hotkey).toBe(hotkey)
+  await ui.press({ key: 'help' })
+  await ui.unmount()
+  ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const help = (await ui.find({ key: 'help-list' }))?.text ?? ''
+  for (const word of ['b', 'l', '1-9', 'q', 'Tab', 'Enter', 'arrows', 'Home', 'End']) expect(help).toContain(word)
+  await ui.press({ key: 'close' })
+  expect(closed).toEqual(['file-viewer'])
+  await ui.unmount()
+})
 
-  mock.store(on, { bookmarks: ['/x/a.md'] })
+test('a long path is cut from the left so the controls keep their place', async ($, on) => {
+  expect(cutLeft('/a/very/long/path/to/the/file.md', 16)).toBe('…/to/the/file.md')
+  expect(cutLeft('/short.md', 16)).toBe('/short.md')
+  const long = '/x/' + 'folder/'.repeat(20) + 'a.md'
+  seat(on, { [long]: 'text' })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: long, ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const shown = (await ui.find({ key: 'path' }))?.text ?? ''
+  expect(shown.startsWith('…')).toBe(true)
+  expect(shown.endsWith('folder/a.md')).toBe(true)
+  expect(shown.length).toBeLessThanOrEqual(60 - 12)
+  await ui.unmount()
+})
+
+test('tables use the width inside the padding', async ($, on) => {
   const wide = '| Q | Meaning | How |\n|---|---|---|\n| **Fire** | Did Claude actually use a skill at all in this run? | Skill tool calls in the transcript |'
   seat(on, { '/x/a.md': wide })
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
-  let ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: 100 }, surface: 'terminal' })
-  expect(await ui.find({ key: 'bm:/x/a.md' })).toBeDefined()
-  // 100 columns less the 22-column list and the pane's 2: the table gets 76.
-  const cells = await ui.find({ key: 'table:0' })
-  expect(cells?.props.width).toBe(76)
-  await ui.unmount()
-  ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: 50 }, surface: 'terminal' })
-  expect(await ui.find({ key: 'bm:/x/a.md' })).toBeUndefined()
+  const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: 100 }, surface: 'terminal' })
+  // 100 columns less one column of padding each side and the pane's 2.
+  expect((await ui.find({ key: 'table:0' }))?.props.width).toBe(96)
+  expect((await ui.find({ key: 'doc' }))?.props.paddingX).toBe(1)
   await ui.unmount()
 })
 
