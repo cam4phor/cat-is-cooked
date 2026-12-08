@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { Register, RenderSurface } from 'claude-code'
+import type { EngineInterface, Register, RenderChildren, RenderSurface } from 'claude-code'
 
 import type { Viewed } from '../types'
 
@@ -51,25 +51,49 @@ export const fitTables = (md: string, width: number): string => {
   return out.join('\n')
 }
 
-type Segment = { kind: 'md'; text: string } | { kind: 'table'; head: string[]; rows: string[][] }
+type Segment =
+  | { kind: 'md'; text: string }
+  | { kind: 'table'; head: string[]; rows: string[][] }
+  | { kind: 'heading'; level: number; text: string }
 
-// Split markdown into plain stretches and tables.
+const FENCE = /^ {0,3}(```|~~~)/
+const HEADING = /^ {0,3}(#{1,6})\s+(.*?)(\s+#+)?\s*$/
+
+// Split markdown into plain stretches, tables and ATX headings ("## Title"). Inside a
+// code fence nothing is split out, so a "#" comment there stays code.
 export const segments = (md: string): Segment[] => {
   const lines = md.split('\n')
   const out: Segment[] = []
   let buf: string[] = []
+  let fence = ''
   const flush = () => { if (buf.length) out.push({ kind: 'md', text: buf.join('\n') }); buf = [] }
   for (let i = 0; i < lines.length; i++) {
-    const table = tableAt(lines, i)
-    if (table) {
+    const line = lineAt(lines, i)
+    const mark = FENCE.exec(line)?.[1]
+    if (fence) {
+      if (mark === fence) fence = ''
+      buf.push(line)
+      continue
+    }
+    if (mark) { fence = mark; buf.push(line); continue }
+    const heading = HEADING.exec(line)
+    const table = heading ? undefined : tableAt(lines, i)
+    if (heading) {
+      flush()
+      out.push({ kind: 'heading', level: heading[1]?.length ?? 1, text: heading[2] ?? '' })
+    } else if (table) {
       flush()
       out.push({ kind: 'table', head: table.head, rows: table.rows })
       i = table.end - 1
-    } else buf.push(lineAt(lines, i))
+    } else buf.push(line)
   }
   flush()
   return out
 }
+
+// Heading colours by level, from the theme so light and dark terminals both read well.
+export const headingColor = (level: number) =>
+  level === 1 ? 'claude' : level === 2 ? 'suggestion' : level === 3 ? 'success' : undefined
 
 // Column widths that fit `width`, like a browser's auto table layout: natural widths
 // when they fit, else every column gets a floor and the rest is shared by need.
@@ -170,13 +194,77 @@ export const preview = (text: string) => {
 const isRelative = (typed: string) => !/^@?['"]?\//.test(typed.trim())
 const isHomeRelative = (typed: string) => /^@?['"]?~(\/|['"]?$)/.test(typed.trim())
 
+// Bookmarks: absolute paths, kept across sessions in $.store and mirrored in $.state
+// so the pane redraws when they change.
+const STORE_KEY = 'bookmarks'
+const bookmarks = atom({ plugin: 'file-viewer', key: 'bookmarks' } as const, [] as string[], {
+  shape: 'bookmarks-1',
+})
+
+// The bookmark list's width, gap included: none without bookmarks or below 60 columns,
+// else about a fifth of the pane, 14 to 22 columns, so the document keeps the rest.
+export const listWidth = (count: number, columns: number) =>
+  count === 0 || columns < 60 ? 0 : Math.max(14, Math.min(22, Math.floor(columns * 0.22)))
+
+// Names for the list: the file name, or with its folders where two files share a name,
+// cut from the left to fit `width` so the end of the name stays readable.
+export const bookmarkLabels = (paths: string[], width: number): string[] =>
+  paths.map(p => {
+    const parts = p.split('/').filter(Boolean)
+    let depth = 1
+    const tailOf = (q: string, d: number) => q.split('/').filter(Boolean).slice(-d).join('/')
+    while (depth < parts.length && paths.some(o => o !== p && tailOf(o, depth) === tailOf(p, depth))) depth++
+    const name = parts[parts.length - 1] ?? p
+    // Two folders up or more: the folder that tells them apart, then the name.
+    const label = depth <= 2 ? tailOf(p, depth) : `${parts[parts.length - depth]}/…/${name}`
+    return label.length <= width ? label : `…${label.slice(label.length - width + 1)}`
+  })
+
+// Why the pane sits where it does, and how to dock it beside the chat when it does not.
+// Fullscreen and docking facts from the mod API; the switch from Claude Code's docs.
+export const placementNote = (isFullscreen: boolean, columns: number) =>
+  !isFullscreen
+    ? 'inline above the prompt. To dock it beside the chat, run /tui fullscreen (Claude Code relaunches in the fullscreen layout and keeps this conversation), then /view again.'
+    : columns < 110
+      ? `in a ${columns}-column terminal. It docks beside the chat when the terminal is at least 110 columns wide.`
+      : 'beside the chat.'
+
+// Point the pane at a file: undefined once shown, else why not.
+async function show($: EngineInterface, path: string): Promise<string | undefined> {
+  let mtimeMs = 0
+  try {
+    const st = await $.fs.stat(path)
+    if (st.kind !== 'file') return `Not a file: ${path}`
+    mtimeMs = st.mtimeMs
+  } catch {
+    return `File not found: ${path}`
+  }
+  await update($, viewed, (): Viewed => ({ path, mtimeMs }))
+  return undefined
+}
+
+// Add the file to the bookmarks, or take it out; says which.
+async function toggleBookmark($: EngineInterface, path: string): Promise<string> {
+  const now = await read($, bookmarks)
+  const isMarked = now.includes(path)
+  const next = isMarked ? now.filter(p => p !== path) : [...now, path]
+  await update($, bookmarks, () => next)
+  await $.store.set(STORE_KEY, next)
+  return isMarked ? `Removed the bookmark for ${path}` : `Bookmarked ${path}`
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'view',
       description: 'Show a file in the side pane: /view path/to/file.md (relative, ~ or absolute)',
-      argumentHint: '<path> | --close',
+      argumentHint: '<path> | --bookmark | --close',
     })
+    const saved = await $.store.get(STORE_KEY)
+    if (Array.isArray(saved)) {
+      const paths = saved.filter((p): p is string => typeof p === 'string')
+      await update($, bookmarks, () => paths)
+    }
     // Refresh the pane when the viewed file changes on disk.
     $.clock.every(1500, async () => {
       const now = await read($, viewed)
@@ -199,33 +287,25 @@ export const register: Register = on => {
       const { path: last } = await read($, viewed)
       return { text: last ? `Closed the pane. /view reopens ${last}` : 'Closed the pane.' }
     }
+    if (typed === '--bookmark') {
+      const { path: current } = await read($, viewed)
+      return { text: current ? await toggleBookmark($, current) : 'Nothing to bookmark yet: /view a file first.' }
+    }
     const cwd = typed && isRelative(typed) ? await $.session.cwd() : '/'
     const home = isHomeRelative(typed) ? await $.env.get('HOME') : undefined
     const asked = resolvePath(typed, cwd, home)
     const current = await read($, viewed)
     const path = asked || current.path
     if (!path) return { text: 'Usage: /view path/to/file' }
-    let mtimeMs = 0
-    try {
-      const st = await $.fs.stat(path)
-      if (st.kind !== 'file') return { text: `Not a file: ${path}` }
-      mtimeMs = st.mtimeMs
-    } catch {
-      return { text: `File not found: ${path}` }
-    }
-    await update($, viewed, (): Viewed => ({ path, mtimeMs }))
+    const failed = await show($, path)
+    if (failed) return { text: failed }
     const opened = await $.ui.open({ id: PANE, title: baseName(path) })
 
     const pres = e.presentation as { isFullscreen?: boolean; columns?: number } | undefined
-    const cols = pres?.columns ?? 0
-    const where = pres?.isFullscreen
-      ? (cols >= 110 ? 'docked beside the chat' : `waiting: terminal is ${cols} columns, needs 110`)
-      : 'inline above the prompt (main-screen layout)'
-    const why = opened.isPlaced ? '' : ` Not placed: ${(opened as { reason?: string }).reason ?? 'no reason given'}.`
+    const where = placementNote(pres?.isFullscreen ?? false, pres?.columns ?? 0)
+    const why = opened.isPlaced ? '' : ` Not drawn yet: ${(opened as { reason?: string }).reason ?? 'no reason given'}.`
 
-    return {
-      text: `Showing ${path}: ${where} [fullscreen=${pres?.isFullscreen}, columns=${cols}, placed=${opened.isPlaced}].${why}`,
-    }
+    return { text: `Showing ${path} ${where}${why}` }
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
@@ -233,8 +313,46 @@ export const register: Register = on => {
     const { path } = await read($, viewed)
     if (!path) return <Text dimColor>Nothing to show. Type /view path/to/file</Text>
 
+    const columns = (e.props as { bodyColumns?: number }).bodyColumns ?? e.viewport?.columns ?? 80
+    const marks = await read($, bookmarks)
+    const listW = listWidth(marks.length, columns)
+    const isMarked = marks.includes(path)
+    const header = (
+      <Box flexDirection="row">
+        <Text dimColor>{path}  </Text>
+        <Button key="bookmark" plain dimColor label={isMarked ? '- remove bookmark' : '+ bookmark'} onPress={() => toggleBookmark($, path)} />
+      </Box>
+    )
+    const open = async (target: string) => {
+      const failed = await show($, target)
+      if (failed) $.ui.toast(failed)
+      else await $.ui.open({ id: PANE, title: baseName(target) })
+    }
+    const labels = bookmarkLabels(marks, listW - 2)
+    const list = listW === 0 ? null : (
+      <Box flexDirection="column" width={listW} paddingRight={2} flexShrink={0}>
+        <Text dimColor>Bookmarks</Text>
+        {marks.map((p, k) => (
+          <Button key={`bm:${p}`} plain dimColor={p !== path} label={labels[k] ?? baseName(p)} onPress={() => open(p)} />
+        ))}
+      </Box>
+    )
+    // The document's frame: header, optional note, the bookmark list beside the scrolling
+    // body, and the footer.
+    const frame = (note: RenderChildren, content: RenderChildren, footer: RenderChildren) => (
+      <Box flexDirection="column">
+        {header}
+        {note}
+        <Box flexDirection="row" flexGrow={1}>
+          {list}
+          <Box overflowY="scroll" flexDirection="column" flexGrow={1}>{content}</Box>
+        </Box>
+        {footer}
+      </Box>
+    )
+
     const binary = <Text dimColor>{path}: a binary file (an image, archive or the like); the pane shows text only.</Text>
-    if (BINARY_EXT.test(path)) return binary
+    if (BINARY_EXT.test(path)) return frame(null, binary, null)
     let size = 0
     let mtimeMs = 0
     let body = ''
@@ -245,9 +363,9 @@ export const register: Register = on => {
         ? tail(await $.fs.read(path, { as: 'text', offset: size - MAX_BYTES, length: MAX_BYTES }))
         : await $.fs.read(path)
     } catch {
-      return <Text dimColor>File not found: {path}</Text>
+      return frame(null, <Text dimColor>File not found: {path}</Text>, null)
     }
-    if (looksBinary(body)) return binary
+    if (looksBinary(body)) return frame(null, binary, null)
     const cutNote = size > MAX_BYTES
       ? <Text dimColor>… showing the last {formatSize(MAX_BYTES)} of {formatSize(size)}</Text>
       : null
@@ -255,22 +373,14 @@ export const register: Register = on => {
     const chars = `${formatCount(body)} characters${size > MAX_BYTES ? ' shown' : ''}`
     const footer = <Text dimColor>{formatSize(size)} · {chars} · modified {formatTime(mtimeMs)}</Text>
     const isMarkdown = /\.(md|markdown|txt)$/i.test(path)
-    const width = ((e.props as { bodyColumns?: number }).bodyColumns ?? e.viewport?.columns ?? 80) - 2
-    if (!isMarkdown) {
-      return (
-        <Box flexDirection="column">
-          <Text dimColor>{path}</Text>
-          {cutNote}
-          <Box overflowY="scroll"><Markdown text={'```\n' + body + '\n```'} /></Box>
-          {footer}
-        </Box>
-      )
-    }
+    // What the document has: the pane less its edge and the bookmark list.
+    const width = columns - 2 - listW
+    if (!isMarkdown) return frame(cutNote, <Markdown text={'```\n' + body + '\n```'} />, footer)
 
     const drawTable = (head: string[], rows: string[][], n: number) => {
       const natural = head.map((h, k) => Math.max(plain(h).length, ...rows.map(r => plain(r[k] ?? '').length)))
       const w = columnWidths(natural, width)
-      if (!w) return <Markdown key={`t${n}`} text={fitTables([`| ${head.join(' | ')} |`, `|${head.map(() => '---').join('|')}|`, ...rows.map(r => `| ${r.join(' | ')} |`)].join('\n'), 0)} />
+      if (!w) return <Markdown key={`table:${n}`} text={fitTables([`| ${head.join(' | ')} |`, `|${head.map(() => '---').join('|')}|`, ...rows.map(r => `| ${r.join(' | ')} |`)].join('\n'), 0)} />
       const line = '─'.repeat(Math.min(width, w.reduce((a, b) => a + b, 0) + 3 * (w.length - 1)))
       // Terminal selection takes whole screen lines, so a cell that wraps cannot be selected
       // alone. Each body cell is a plain Button instead: a click copies just its text.
@@ -294,7 +404,7 @@ export const register: Register = on => {
         </Box>
       )
       return (
-        <Box key={`t${n}`} flexDirection="column" marginY={1}>
+        <Box key={`table:${n}`} flexDirection="column" marginY={1} width={width}>
           {row(head, true, `t${n}h`, -1)}
           <Text dimColor>{line}</Text>
           {rows.map((r, q) => (
@@ -307,17 +417,12 @@ export const register: Register = on => {
       )
     }
 
-    return (
-      <Box flexDirection="column">
-        <Text dimColor>{path}</Text>
-        {cutNote}
-        <Box overflowY="scroll" flexDirection="column">
-          {segments(body).map((seg, n) =>
-            seg.kind === 'md' ? <Markdown key={`m${n}`} text={seg.text} /> : drawTable(seg.head, seg.rows, n),
-          )}
-        </Box>
-        {footer}
-      </Box>
+    const content = segments(body).map((seg, n) =>
+      seg.kind === 'md' ? <Markdown key={`m${n}`} text={seg.text} />
+      : seg.kind === 'heading'
+        ? <Box key={`h${n}`} marginTop={n === 0 ? 0 : 1}><Text bold color={headingColor(seg.level)} underline={seg.level === 1}>{plain(seg.text)}</Text></Box>
+        : drawTable(seg.head, seg.rows, n),
     )
+    return frame(cutNote, content, footer)
   })
 }

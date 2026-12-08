@@ -1,5 +1,6 @@
-import { columnWidths, formatSize, formatTime, resolvePath } from '../hooks/register'
-import { expect, test } from 'claude-code/testing'
+import { bookmarkLabels, columnWidths, formatSize, formatTime, listWidth, resolvePath } from '../hooks/register'
+import { expect, mock, test } from 'claude-code/testing'
+import type { On } from 'claude-code'
 
 const PANE = {
   plugin: 'file-viewer', component: 'Pane', requestId: 'file-viewer',
@@ -22,8 +23,8 @@ test('the pane draws the viewed markdown file', async ($, on) => {
 
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
-    const md = await ui.find({ type: 'Markdown' })
-    expect(md?.text ?? JSON.stringify(md)).toContain('Hello report')
+    // A heading is drawn as its own coloured line.
+    expect((await ui.find({ type: 'Text', text: /Hello report/ }))?.text).toBe('Hello report')
     await ui.unmount()
   }
 })
@@ -191,4 +192,101 @@ test('the footer counts the characters', async ($, on) => {
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ type: 'Text', text: /modified/ }))?.text).toBe('2.0 KB · 1,234 characters · modified 2026-05-06 07:08:09')
   await ui.unmount()
+})
+
+const seat = (on: On, files: Record<string, string>) => {
+  on('command.register', () => ({ value: { command: 'view' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('fs.stat', (_, e) => {
+    if (!(e.path in files)) throw new Error(`stat ${e.path} failed: ENOENT`)
+    return { value: { kind: 'file', size: 10, mtimeMs: 1, isLink: false } }
+  })
+  on('fs.read', (_, e) => ({ value: files[e.path] ?? '' }))
+}
+
+test('headings are coloured by level, and a # inside a code fence is not a heading', async ($, on) => {
+  seat(on, { '/x/a.md': '# One\n\ntext\n\n## Two\n\n```sh\n# not a heading\n```\n\n### Three\n\n#### Four' })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    const colour = async (t: RegExp) => (await ui.find({ type: 'Text', text: t }))?.props.color
+    expect(await colour(/^One$/)).toBe('claude')
+    expect(await colour(/^Two$/)).toBe('suggestion')
+    expect(await colour(/^Three$/)).toBe('success')
+    expect((await ui.find({ type: 'Text', text: /^Four$/ }))?.props.bold).toBe(true)
+    expect(await ui.find({ type: 'Text', text: /not a heading/ })).toBeUndefined()
+    expect((await ui.find({ type: 'Markdown', text: /# not a heading/ }))?.text).toContain('```sh')
+    await ui.unmount()
+  }
+})
+
+test('bookmarks: add the current file, list it on the left, click to open, remove it', async ($, on) => {
+  // What an earlier session saved, and what this one saves.
+  const saved: unknown[] = []
+  on('store.get', (_, e) => ({ value: e.key === 'bookmarks' ? ['/x/docs/plan.md', '/y/docs/plan.md'] : undefined }))
+  on('store.set', (_, e) => { saved.push(e.value); return { value: undefined } })
+  seat(on, { '/x/a.md': '# A file', '/x/docs/plan.md': '# Plan X', '/y/docs/plan.md': '# Plan Y' })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    // Same file names in two folders read apart by their folder.
+    expect((await ui.find({ key: 'bm:/x/docs/plan.md' }))?.props.label).toBe('x/…/plan.md')
+    expect((await ui.find({ key: 'bm:/y/docs/plan.md' }))?.props.label).toBe('y/…/plan.md')
+    await ui.unmount()
+  }
+  let ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'bookmark' })
+  expect(saved.at(-1)).toEqual(['/x/docs/plan.md', '/y/docs/plan.md', '/x/a.md'])
+  await ui.unmount()
+  ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ key: 'bookmark' }))?.props.label).toBe('- remove bookmark')
+  await ui.press({ key: 'bm:/y/docs/plan.md' })
+  await ui.unmount()
+  ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /^Plan/ }))?.text).toBe('Plan Y')
+  await ui.press({ key: 'bookmark' })
+  expect(saved.at(-1)).toEqual(['/x/docs/plan.md', '/x/a.md'])
+  await ui.unmount()
+  // /view --bookmark toggles the current file as well.
+  const said = await $.command.run({ command: 'view', args: '--bookmark', ...typed })
+  expect(JSON.stringify(said)).toContain('Bookmarked /y/docs/plan.md')
+})
+
+test('the bookmark list hides when empty or narrow, and tables use the width left', async ($, on) => {
+  expect(bookmarkLabels(['/a/notes.md', '/b/notes.md', '/c/readme.md'], 40)).toEqual(['a/notes.md', 'b/notes.md', 'readme.md'])
+  expect(bookmarkLabels(['/a/a-very-long-file-name-indeed.md'], 12)).toEqual(['…e-indeed.md'])
+  expect(listWidth(0, 100)).toBe(0)
+  expect(listWidth(2, 50)).toBe(0)
+  expect(listWidth(2, 100)).toBe(22)
+
+  mock.store(on, { bookmarks: ['/x/a.md'] })
+  const wide = '| Q | Meaning | How |\n|---|---|---|\n| **Fire** | Did Claude actually use a skill at all in this run? | Skill tool calls in the transcript |'
+  seat(on, { '/x/a.md': wide })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  let ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: 100 }, surface: 'terminal' })
+  expect(await ui.find({ key: 'bm:/x/a.md' })).toBeDefined()
+  // 100 columns less the 22-column list and the pane's 2: the table gets 76.
+  const cells = await ui.find({ key: 'table:0' })
+  expect(cells?.props.width).toBe(76)
+  await ui.unmount()
+  ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: 50 }, surface: 'terminal' })
+  expect(await ui.find({ key: 'bm:/x/a.md' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('outside the fullscreen layout /view still shows the file and says how to dock it', async ($, on) => {
+  seat(on, { '/x/a.md': '# A' })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const classic = await $.command.run({ command: 'view', args: '/x/a.md', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 200 } })
+  expect(JSON.stringify(classic)).toContain('Showing /x/a.md inline above the prompt')
+  expect(JSON.stringify(classic)).toContain('/tui fullscreen')
+  const narrow = await $.command.run({ command: 'view', args: '/x/a.md', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 90 } })
+  expect(JSON.stringify(narrow)).toContain('at least 110 columns')
+  const docked = await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  expect(JSON.stringify(docked)).toContain('Showing /x/a.md beside the chat')
+  expect(JSON.stringify(docked)).not.toContain('/tui')
 })
