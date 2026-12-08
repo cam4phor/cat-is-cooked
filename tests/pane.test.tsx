@@ -1,5 +1,6 @@
-import { columnWidths, formatSize, formatTime, resolvePath } from '../hooks/register'
+import { columnWidths, cutLeft, formatSize, formatTime, resolvePath } from '../hooks/register'
 import { expect, test } from 'claude-code/testing'
+import type { On } from 'claude-code'
 
 const PANE = {
   plugin: 'file-viewer', component: 'Pane', requestId: 'file-viewer',
@@ -22,8 +23,8 @@ test('the pane draws the viewed markdown file', async ($, on) => {
 
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
-    const md = await ui.find({ type: 'Markdown' })
-    expect(md?.text ?? JSON.stringify(md)).toContain('Hello report')
+    // A heading is drawn as its own coloured line.
+    expect((await ui.find({ type: 'Text', text: /Hello report/ }))?.text).toBe('Hello report')
     await ui.unmount()
   }
 })
@@ -127,6 +128,7 @@ test('a file too long to draw shows its last whole lines', async ($, on) => {
   expect(md).toContain('the newest line')
   expect(md).not.toContain('half a line')
   expect((await ui.find({ type: 'Text', text: /showing the last/ }))?.text).toContain('92.8 KB of 195.3 KB')
+  expect((await ui.find({ type: 'Text', text: /modified/ }))?.text).toMatch(/· 22 characters shown · ~[\d,]{5,} tokens ·/)
   await ui.unmount()
 })
 
@@ -147,8 +149,215 @@ test('a footer gives the file size and when it was last modified', async ($, on)
     await $.command.run({ command: 'view', args: path, ...typed })
     for (const surface of ['terminal', 'desktop'] as const) {
       const ui = await $.ui.mount({ ...PANE, surface })
-      expect((await ui.find({ type: 'Text', text: /modified/ }))?.text).toBe('2.0 KB · modified 2026-05-06 07:08:09')
+      expect((await ui.find({ type: 'Text', text: /modified/ }))?.text).toBe('2.0 KB · 11 characters · ~3 tokens · modified 2026-05-06 07:08:09')
       await ui.unmount()
     }
   }
+})
+
+test('a click on a table cell copies just that cell and says so', async ($, on) => {
+  const wide = '| Q | Meaning |\n|---|---|\n| **Fire** | Did Claude actually use a skill at all in this run? |\n| Keep | `x` stays |'
+  const copied: string[] = []
+  const toasts: string[] = []
+  on('command.register', () => ({ value: { command: 'view' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('fs.stat', () => ({ value: { kind: 'file', size: 10, mtimeMs: 1, isLink: false } }))
+  on('fs.read', () => ({ value: wide }))
+  on('ui.copy', (_, e) => { copied.push(e.text); return { value: { isCopied: true } } })
+  on('ui.toast', (_, e) => { toasts.push(e.text); return { value: undefined } })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    // The table still reads as a table: the header and the cell text are drawn as text.
+    expect((await ui.find({ type: 'Text', text: /^Meaning$/ }))?.text).toBe('Meaning')
+    await ui.press({ key: 'cell:0:0:1' })
+    await ui.press({ key: 'cell:0:1:1' })
+    await ui.unmount()
+  }
+  expect(copied).toEqual(['Did Claude actually use a skill at all in this run?', 'x stays', 'Did Claude actually use a skill at all in this run?', 'x stays'])
+  expect(toasts[0]).toBe('Copied: Did Claude actually use a skill at all…')
+  expect(toasts[1]).toBe('Copied: x stays')
+})
+
+test('the footer counts the characters', async ($, on) => {
+  on('command.register', () => ({ value: { command: 'view' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('fs.stat', () => ({ value: { kind: 'file', size: 2048, mtimeMs: new Date(2026, 4, 6, 7, 8, 9).getTime(), isLink: false } }))
+  on('fs.read', () => ({ value: 'é'.repeat(1234) }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /modified/ }))?.text).toBe('2.0 KB · 1,234 characters · ~309 tokens · modified 2026-05-06 07:08:09')
+  await ui.unmount()
+})
+
+const seat = (on: On, files: Record<string, string>) => {
+  on('command.register', () => ({ value: { command: 'view' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('fs.stat', (_, e) => {
+    if (!(e.path in files)) throw new Error(`stat ${e.path} failed: ENOENT`)
+    return { value: { kind: 'file', size: 10, mtimeMs: 1, isLink: false } }
+  })
+  on('fs.read', (_, e) => ({ value: files[e.path] ?? '' }))
+}
+
+test('headings are coloured by level, and a # inside a code fence is not a heading', async ($, on) => {
+  seat(on, { '/x/a.md': '# One\n\ntext\n\n## Two\n\n```sh\n# not a heading\n```\n\n### Three\n\n#### Four' })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    const colour = async (t: RegExp) => (await ui.find({ type: 'Text', text: t }))?.props.color
+    expect(await colour(/^One$/)).toBe('claude')
+    expect(await colour(/^Two$/)).toBe('suggestion')
+    expect(await colour(/^Three$/)).toBe('success')
+    expect((await ui.find({ type: 'Text', text: /^Four$/ }))?.props.bold).toBe(true)
+    expect(await ui.find({ type: 'Text', text: /not a heading/ })).toBeUndefined()
+    expect((await ui.find({ type: 'Markdown', text: /# not a heading/ }))?.text).toContain('```sh')
+    await ui.unmount()
+  }
+})
+
+test('bookmarks: a star toggles the current file, a hover-revealed list opens one', async ($, on) => {
+  // What an earlier session saved, and what this one saves.
+  const saved: unknown[] = []
+  on('store.get', (_, e) => ({ value: e.key === 'bookmarks' ? ['/x/docs/plan.md', '/y/docs/plan.md'] : undefined }))
+  on('store.set', (_, e) => { saved.push(e.value); return { value: undefined } })
+  seat(on, { '/x/a.md': '# A file', '/x/docs/plan.md': '# Plan X', '/y/docs/plan.md': '# Plan Y' })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    // The list is hidden until the bookmark icon's hover group lights it.
+    const icon = await ui.find({ key: 'bm-icon' })
+    const list = await ui.find({ key: 'bm-list' })
+    expect(list?.props.display).toBe('none')
+    // The hover reveal itself is the surface's (it does not reach the drawing a test reads),
+    // so it is checked in a real terminal; here the icon and the hidden list are both drawn.
+    expect(icon).toBeDefined()
+    // Same file names in two folders read apart by their folder; each entry bolds on hover.
+    const first = await ui.find({ key: 'bm:/x/docs/plan.md' })
+    expect(String(first?.props.label).trimEnd()).toBe('x/…/plan.md')
+    expect(first?.props.hotkey).toBe('1')
+    expect(String((await ui.find({ key: 'bm:/y/docs/plan.md' }))?.props.label).trimEnd()).toBe('y/…/plan.md')
+    expect((await ui.find({ key: 'bookmark' }))?.props.label).toBe('☆')
+    await ui.unmount()
+  }
+  let ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ key: 'key-bookmark' }))?.props.hotkey).toBe('b')
+  await ui.press({ key: 'bookmark' })
+  expect(saved.at(-1)).toEqual(['/x/docs/plan.md', '/y/docs/plan.md', '/x/a.md'])
+  await ui.unmount()
+  ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ key: 'bookmark' }))?.props.label).toBe('★')
+  // A click on the icon (or l) pins the list open; picking one opens it and closes the list.
+  await ui.press({ key: 'bookmarks' })
+  await ui.unmount()
+  ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ key: 'bm-list' }))?.props.display).toBe('flex')
+  await ui.press({ key: 'bm:/y/docs/plan.md' })
+  await ui.unmount()
+  ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /^Plan/ }))?.text).toBe('Plan Y')
+  expect((await ui.find({ key: 'bm-list' }))?.props.display).toBe('none')
+  await ui.press({ key: 'bookmark' })
+  expect(saved.at(-1)).toEqual(['/x/docs/plan.md', '/x/a.md'])
+  await ui.unmount()
+  // /view --bookmark toggles the current file as well.
+  const said = await $.command.run({ command: 'view', args: '--bookmark', ...typed })
+  expect(JSON.stringify(said)).toContain('Bookmarked /y/docs/plan.md')
+})
+
+test('every action has a key, and ? shows them', async ($, on) => {
+  const closed: string[] = []
+  on('ui.close', (_, e) => { closed.push(e.id); return { value: undefined } })
+  seat(on, { '/x/a.md': '# A file' })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  let ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const keys: Record<string, string> = { 'key-bookmark': 'b', 'key-bookmarks': 'l', 'key-help': '?', close: 'q' }
+  for (const [key, hotkey] of Object.entries(keys)) expect((await ui.find({ key }))?.props.hotkey).toBe(hotkey)
+  await ui.press({ key: 'help' })
+  await ui.unmount()
+  ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const help = (await ui.find({ key: 'help-list' }))?.text ?? ''
+  for (const word of ['b', 'l', '1-9', 'q', 'Tab', 'Enter', 'arrows', 'Home', 'End']) expect(help).toContain(word)
+  await ui.press({ key: 'close' })
+  expect(closed).toEqual(['file-viewer'])
+  await ui.unmount()
+})
+
+test('a long path is cut from the left so the controls keep their place', async ($, on) => {
+  expect(cutLeft('/a/very/long/path/to/the/file.md', 16)).toBe('…/to/the/file.md')
+  expect(cutLeft('/short.md', 16)).toBe('/short.md')
+  const long = '/x/' + 'folder/'.repeat(20) + 'a.md'
+  seat(on, { [long]: 'text' })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: long, ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const shown = (await ui.find({ key: 'path' }))?.text ?? ''
+  expect(shown.startsWith('…')).toBe(true)
+  expect(shown.endsWith('folder/a.md')).toBe(true)
+  expect(shown.length).toBeLessThanOrEqual(60 - 12)
+  await ui.unmount()
+})
+
+test('tables use the width inside the padding', async ($, on) => {
+  const wide = '| Q | Meaning | How |\n|---|---|---|\n| **Fire** | Did Claude actually use a skill at all in this run? | Skill tool calls in the transcript |'
+  seat(on, { '/x/a.md': wide })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: 100 }, surface: 'terminal' })
+  // 100 columns less one column of padding each side and the pane's 2.
+  expect((await ui.find({ key: 'table:0' }))?.props.width).toBe(96)
+  expect((await ui.find({ key: 'doc' }))?.props.paddingX).toBe(1)
+  await ui.unmount()
+})
+
+test('outside the fullscreen layout /view still shows the file and says how to dock it', async ($, on) => {
+  seat(on, { '/x/a.md': '# A' })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const classic = await $.command.run({ command: 'view', args: '/x/a.md', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 200 } })
+  expect(JSON.stringify(classic)).toContain('Showing /x/a.md inline above the prompt')
+  expect(JSON.stringify(classic)).toContain('/tui fullscreen')
+  const narrow = await $.command.run({ command: 'view', args: '/x/a.md', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 90 } })
+  expect(JSON.stringify(narrow)).toContain('at least 110 columns')
+  const docked = await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  expect(JSON.stringify(docked)).toContain('Showing /x/a.md beside the chat')
+  expect(JSON.stringify(docked)).not.toContain('/tui')
+})
+
+test('a full stop copied along with the path is forgiven, a real one is kept', async ($, on) => {
+  seat(on, { '/x/plan.md': 'text', '/x/odd.': 'text' })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect(JSON.stringify(await $.command.run({ command: 'view', args: '/x/plan.md.', ...typed }))).toContain('Showing /x/plan.md ')
+  expect(JSON.stringify(await $.command.run({ command: 'view', args: '/x/odd.', ...typed }))).toContain('Showing /x/odd. ')
+  expect(JSON.stringify(await $.command.run({ command: 'view', args: '/x/none.md.', ...typed }))).toContain('File not found: /x/none.md.')
+})
+
+test("the footer date follows the system's own format, and falls back when it cannot ask", async ($, on) => {
+  const asked: string[][] = []
+  let answer = { exitCode: 0, stdout: '06/05/26, 7:08:09 AM\n', stderr: '' }
+  seat(on, { '/x/a.md': 'text' })
+  on('process.run', (_, e) => { asked.push([...e.argv]); return { value: { ...answer, isStdoutTruncated: false, isStderrTruncated: false } } })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  let ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /modified/ }))?.text).toContain('modified 06/05/26, 7:08:09 AM')
+  expect(asked[0]?.[0]).toBe('/usr/bin/osascript')
+  expect(asked[0]?.at(-1)).toMatch(/^\d+$/)
+  await ui.unmount()
+})
+
+test('without a system formatter the date stays year-month-day', async ($, on) => {
+  seat(on, { '/x/b.md': 'text' })
+  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: 'no', isStdoutTruncated: false, isStderrTruncated: false } }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/b.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /modified/ }))?.text).toMatch(/modified \d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/)
 })

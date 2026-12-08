@@ -29,16 +29,20 @@ claude plugin install file-viewer --marketplace cam4phor/cat-is-cooked
 ```
 
 - Markdown (`.md`, `.markdown`, `.txt`) is rendered; other files are shown as plain text.
+- Headings are coloured by level (H1, H2 and H3 each in their own theme colour, H4 and below bold), so they read on light and dark themes. A `#` line inside a code fence stays code.
 - Images and other binary files (known by their name, or by a NUL byte near the start) show a short message instead of their bytes.
 - The pane refreshes about every 1.5 seconds when the file's modified time changes.
-- A dim footer gives the file's size and last-modified time, so you can see when it last changed.
+- A dim footer gives the file's size, its number of characters, a rough token estimate (about four characters to a token, not a real tokenizer count) and its last-modified time, so you can see when it last changed. On macOS the date and time use your System Settings format (the mod runs `osascript` to ask for it); elsewhere they show as year-month-day.
 - Tables that are too wide for the pane are redrawn as wrapped columns, or as a stacked list if even that does not fit.
+- Click a table cell to copy just that cell's text (a toast confirms it). Selecting with the mouse takes whole screen lines, so it would also take the neighbouring columns of a wrapped cell.
+- Bookmarks: the star at the top right of the pane (or `b`) adds or removes the current file; filled means bookmarked. Hover the bookmark icon at the top left to see the list (the entry under the pointer goes bold); click one to open it. A click on the icon (or `l`) keeps the list open. Bookmarks are kept across sessions; `/view --bookmark` toggles the current file too.
+- Keys, while the pane has the keyboard (click an empty part of it; Esc goes back to the prompt): `b` bookmark, `l` bookmark list, `1`-`9` open a bookmark, `q` close, `?` show the keys. The arrows, PageUp/PageDown and Home/End scroll; Tab walks the table cells and Enter copies one. Letters typed at the prompt stay in the prompt.
 - `/view --close` closes the pane; `/view` with no path reopens the last file.
 - Paths may be relative to the session's folder, start with `~`, be written as an `@path` mention, or be quoted (`/view "My Notes/plan.md"`) when they hold spaces.
 
 ## Needs
 
-- Claude Code's fullscreen layout, and a terminal at least **110 columns** wide. In a narrower window the pane waits until there is room.
+- The pane docks beside the chat in Claude Code's fullscreen layout, in a terminal at least **110 columns** wide. In the classic layout it shows inline above the prompt, and `/view` tells you to run `/tui fullscreen` (Claude Code relaunches in the fullscreen layout and keeps the conversation; `/tui default` switches back). In a narrower terminal `/view` says to widen it.
 - If nothing appears, another pane (for example the diff viewer) may be in the same spot. Close it.
 - A file longer than about 93 KB shows its last 93 KB (whole lines), with a note saying so, so a growing log stays readable. Files of any size open.
 
