@@ -402,3 +402,35 @@ test('the top-row buttons are padded to be easy to hit, and one of them closes',
   await ui.press({ key: 'close-chip' })
   expect(closed).toBe(1)
 })
+
+test('back and forward walk every file opened, bookmarked or not', async ($, on) => {
+  const files: Record<string, string> = { '/x/a.md': 'a', '/x/b.md': 'b', '/x/c.md': 'c', '/x/d.md': 'd' }
+  seat(on, files)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const view = (args: string) => $.command.run({ command: 'view', args, ...typed })
+  await view('/x/a.md')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const at = async () => (await ui.find({ key: 'path' }))?.text
+  const dim = async (key: string) => (await ui.find({ key }))?.props.dimColor
+  expect(await dim('back')).toBe(true)
+  await view('/x/b.md')
+  await view('/x/b.md')                       // the same file again is not a new step
+  await view('/x/c.md')
+  expect(await dim('back')).toBe(false)
+  expect(await dim('forward')).toBe(true)
+  await ui.press({ key: 'back' })
+  expect(await at()).toBe('/x/b.md')
+  await ui.press({ key: 'key-back' })
+  expect(await at()).toBe('/x/a.md')
+  await ui.press({ key: 'back' })             // nothing earlier: stays
+  expect(await at()).toBe('/x/a.md')
+  await ui.press({ key: 'forward' })
+  expect(await at()).toBe('/x/b.md')
+  await view('/x/d.md')                       // a new file drops the way forward
+  expect(await dim('forward')).toBe(true)
+  delete files['/x/b.md']                     // a file that is gone is stepped over
+  await ui.press({ key: 'back' })
+  expect(await at()).toBe('/x/a.md')
+  expect((await ui.find({ key: 'key-back' }))?.props.hotkey).toBe('[')
+  expect((await ui.find({ key: 'key-forward' }))?.props.hotkey).toBe(']')
+})
