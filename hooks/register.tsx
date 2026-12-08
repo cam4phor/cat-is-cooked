@@ -174,6 +174,16 @@ export const formatTime = (ms: number) => {
   return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`
 }
 
+// macOS keeps the person's date and time format in System Settings, which only its own
+// formatter reads. Short date (the one the setting changes) with seconds in the time.
+const SYSTEM_DATE = [
+  '/usr/bin/osascript', '-l', 'JavaScript', '-e',
+  'ObjC.import("Foundation"); function run(argv) { var f = $.NSDateFormatter.alloc.init; ' +
+    'f.dateStyle = $.NSDateFormatterShortStyle; f.timeStyle = $.NSDateFormatterMediumStyle; ' +
+    'return ObjC.unwrap(f.stringFromDate($.NSDate.dateWithTimeIntervalSince1970(Number(argv[0])))) }',
+]
+const systemDates = new Map<number, string>()
+
 // Characters as a person counts them (code points, not UTF-16 units), with a thousands comma.
 const grouped = (n: number) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
 
@@ -438,9 +448,20 @@ export const register: Register = on => {
       : null
     // Changes as the file does, so it doubles as the cue that the pane just redrew.
     const chars = `${formatCount(body)} characters${size > MAX_BYTES ? ' shown' : ''}`
+    // Asked once for each modified time; year-month-day wherever the system cannot be asked.
+    let when = systemDates.get(mtimeMs)
+    if (when === undefined) {
+      try {
+        const ran = await $.process.run([...SYSTEM_DATE, String(Math.floor(mtimeMs / 1000))], { timeoutMs: 3000 })
+        when = (ran.exitCode === 0 && ran.stdout.trim()) || formatTime(mtimeMs)
+      } catch {
+        when = formatTime(mtimeMs)
+      }
+      systemDates.set(mtimeMs, when)
+    }
     // A long file is only read in part, so its estimate comes from the size of the whole file.
     const tokens = formatTokens(size > MAX_BYTES ? size : Array.from(body).length)
-    const footer = <Text dimColor>{formatSize(size)} · {chars} · {tokens} · modified {formatTime(mtimeMs)}</Text>
+    const footer = <Text dimColor>{formatSize(size)} · {chars} · {tokens} · modified {when}</Text>
     const isMarkdown = /\.(md|markdown|txt)$/i.test(path)
     // What the document has: the pane less its edge and the padding.
     const width = columns - 4

@@ -338,3 +338,26 @@ test('a full stop copied along with the path is forgiven, a real one is kept', a
   expect(JSON.stringify(await $.command.run({ command: 'view', args: '/x/odd.', ...typed }))).toContain('Showing /x/odd. ')
   expect(JSON.stringify(await $.command.run({ command: 'view', args: '/x/none.md.', ...typed }))).toContain('File not found: /x/none.md.')
 })
+
+test("the footer date follows the system's own format, and falls back when it cannot ask", async ($, on) => {
+  const asked: string[][] = []
+  let answer = { exitCode: 0, stdout: '06/05/26, 7:08:09 AM\n', stderr: '' }
+  seat(on, { '/x/a.md': 'text' })
+  on('process.run', (_, e) => { asked.push([...e.argv]); return { value: { ...answer, isStdoutTruncated: false, isStderrTruncated: false } } })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  let ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /modified/ }))?.text).toContain('modified 06/05/26, 7:08:09 AM')
+  expect(asked[0]?.[0]).toBe('/usr/bin/osascript')
+  expect(asked[0]?.at(-1)).toMatch(/^\d+$/)
+  await ui.unmount()
+})
+
+test('without a system formatter the date stays year-month-day', async ($, on) => {
+  seat(on, { '/x/b.md': 'text' })
+  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: 'no', isStdoutTruncated: false, isStderrTruncated: false } }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/b.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /modified/ }))?.text).toMatch(/modified \d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/)
+})
