@@ -377,20 +377,26 @@ export const register: Register = on => {
     const toggleHelp = () => update($, overlays, o => ({ ...o, help: !o.help }))
     const toggleMark = () => toggleBookmark($, path)
     // Top row: the bookmark icon (hover shows the list, a click pins it), the path cut from
-    // the left, then the star and the key hint at the right, under the pane's close mark.
+    // the left, then star, key hint and close at the right. Symbols are one cell tall in a
+    // terminal, so each button is padded and shaded to give the pointer something to hit.
+    const chip = (key: string, symbol: string, onPress: () => unknown) => (
+      <Box key={`chip-${key}`} backgroundColor="userMessageBackground">
+        <Button key={key} plain label={`  ${symbol}  `} onPress={onPress} />
+      </Box>
+    )
     const header = (
       <Box flexDirection="row" justifyContent="space-between">
         <Box flexDirection="row">
-          <Box key="bm-icon" hover={{ scope: HOVER_SCOPE }}>
-            <Button key="bookmarks" plain label="🔖" onPress={toggleList} />
-          </Box>
+          <Box key="bm-icon" hover={{ scope: HOVER_SCOPE }}>{chip('bookmarks', '🔖', toggleList)}</Box>
           <Text> </Text>
-          <Box key="path"><Text dimColor>{cutLeft(path, columns - 12)}</Text></Box>
+          <Box key="path"><Text dimColor>{cutLeft(path, columns - 26)}</Text></Box>
         </Box>
         <Box flexDirection="row">
-          <Button key="bookmark" plain label={isMarked ? '★' : '☆'} onPress={toggleMark} />
+          {chip('bookmark', isMarked ? '★' : '☆', toggleMark)}
           <Text> </Text>
-          <Button key="help" plain dimColor label="?" onPress={toggleHelp} />
+          {chip('help', '?', toggleHelp)}
+          <Text> </Text>
+          {chip('close-chip', '✕', () => $.ui.close({ id: PANE }))}
         </Box>
       </Box>
     )
