@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren, RenderSurface } from 'claude-code'
 
-import type { Viewed, Touched } from '../types'
+import type { Viewed, Touched, Finder, Seen } from '../types'
 
 const PANE = 'file-viewer'
 const viewed = atom({ plugin: 'file-viewer', key: 'viewed' } as const, { path: '', mtimeMs: 0 }, {
@@ -51,11 +51,13 @@ export const fitTables = (md: string, width: number): string => {
   return out.join('\n')
 }
 
-type Segment =
+// Every block knows its lines in the file, [start, end) counted from 0, and its source.
+type Span = { start: number; end: number; raw: string }
+type Segment = Span & (
   | { kind: 'md'; text: string }
   | { kind: 'table'; head: string[]; rows: string[][] }
   | { kind: 'heading'; level: number; text: string }
-  | { kind: 'code'; text: string; code: string }
+  | { kind: 'code'; text: string; code: string })
 
 const FENCE = /^( *)(`{3,}|~{3,})/
 const HEADING = /^ {0,3}(#{1,6})\s+(.*?)(\s+#+)?\s*$/
@@ -64,18 +66,34 @@ const HEADING = /^ {0,3}(#{1,6})\s+(.*?)(\s+#+)?\s*$/
 const checkbox = (line: string) =>
   line.replace(/^(\s*(?:[-*+]|\d+\.)\s+)\[([ xX])\](?=\s|$)/, (_, lead: string, mark: string) => lead + (mark === ' ' ? '☐' : '☑'))
 
-// Split markdown into plain stretches, tables, ATX headings ("## Title") and fenced code
+// Split markdown into paragraphs, tables, ATX headings ("## Title") and fenced code
 // blocks. Inside a fence nothing else is split out, so a "#" comment there stays code.
+// Plain text splits at a blank line only when what follows starts at the margin, so an
+// indented continuation (a list item's second paragraph) stays with what it belongs to.
 export const segments = (md: string): Segment[] => {
   const lines = md.split('\n')
   const out: Segment[] = []
   let buf: string[] = []
-  const flush = () => { if (buf.length) out.push({ kind: 'md', text: buf.join('\n') }); buf = [] }
+  let from = 0
+  const flush = (end: number) => {
+    while (buf.length && (buf[buf.length - 1] ?? '').trim() === '') buf.pop()
+    if (buf.length) out.push({ kind: 'md', text: buf.join('\n'), start: from, end: from + buf.length, raw: lines.slice(from, from + buf.length).join('\n') })
+    buf = []
+    from = end
+  }
   for (let i = 0; i < lines.length; i++) {
     const line = lineAt(lines, i)
+    if (line.trim() === '') {
+      let j = i + 1
+      while (j < lines.length && lineAt(lines, j).trim() === '') j++
+      if (buf.length === 0 || /^\S/.test(lineAt(lines, j))) { flush(i + 1); from = i + 1; continue }
+      buf.push(line)
+      continue
+    }
+    if (buf.length === 0) from = i
     const open = FENCE.exec(line)
     if (open) {
-      flush()
+      flush(i)
       const [, indent = '', mark = ''] = open
       // The fence closes on the same character, at least as long, with nothing after it.
       const closes = (l: string) => {
@@ -85,27 +103,100 @@ export const segments = (md: string): Segment[] => {
       let end = i + 1
       while (end < lines.length && !closes(lineAt(lines, end))) end++
       const outdent = (l: string) => l.slice(Math.min(indent.length, l.length - l.trimStart().length))
+      const stop = Math.min(end + 1, lines.length)
       out.push({
         kind: 'code',
         text: lines.slice(i, end + 1).map(outdent).join('\n'),
         code: lines.slice(i + 1, end).map(outdent).join('\n'),
+        start: i, end: stop, raw: lines.slice(i, stop).join('\n'),
       })
       i = end
+      from = stop
       continue
     }
     const heading = HEADING.exec(line)
     const table = heading ? undefined : tableAt(lines, i)
     if (heading) {
-      flush()
-      out.push({ kind: 'heading', level: heading[1]?.length ?? 1, text: heading[2] ?? '' })
+      flush(i)
+      out.push({ kind: 'heading', level: heading[1]?.length ?? 1, text: heading[2] ?? '', start: i, end: i + 1, raw: line })
+      from = i + 1
     } else if (table) {
-      flush()
-      out.push({ kind: 'table', head: table.head, rows: table.rows })
+      flush(i)
+      out.push({ kind: 'table', head: table.head, rows: table.rows, start: i, end: table.end, raw: lines.slice(i, table.end).join('\n') })
       i = table.end - 1
+      from = table.end
     } else buf.push(checkbox(line))
   }
-  flush()
+  flush(lines.length)
   return out
+}
+
+// A section: a heading and everything up to the next heading of its level or higher.
+export const sectionEnd = (segs: Segment[], n: number): number => {
+  const head = segs[n]
+  if (!head || head.kind !== 'heading') return head?.end ?? 0
+  for (let k = n + 1; k < segs.length; k++) {
+    const s = segs[k]
+    if (s && s.kind === 'heading' && s.level <= head.level) return s.start
+  }
+  return segs[segs.length - 1]?.end ?? head.end
+}
+
+// The lines [start, end) as written, without the blank lines at the end.
+export const sourceOf = (body: string, start: number, end: number) =>
+  body.split('\n').slice(start, end).join('\n').replace(/\s+$/, '')
+
+// The lines holding `query`, any case, counted from 0.
+export const findLines = (body: string, query: string): number[] => {
+  const q = query.toLowerCase()
+  if (!q.trim()) return []
+  const hits: number[] = []
+  body.split('\n').forEach((l, k) => { if (l.toLowerCase().includes(q)) hits.push(k) })
+  return hits
+}
+
+// The block a line is drawn in: its paragraph, table, heading or code block when the
+// page is formatted (`segs`), its run of RAW_CHUNK lines when it is not.
+export const blockIndex = (segs: Segment[] | undefined, line: number) => {
+  if (!segs) return Math.floor(line / RAW_CHUNK)
+  const k = segs.findIndex(s => s.end > line)
+  return k < 0 ? Math.max(0, segs.length - 1) : k
+}
+
+// A short fingerprint of a block's source, to tell later whether it changed.
+export const fingerprint = (text: string) => {
+  let h = 5381
+  for (let k = 0; k < text.length; k++) h = ((h * 33) ^ text.charCodeAt(k)) >>> 0
+  return `${h.toString(36)}.${text.length}`
+}
+
+// Which blocks are new or changed against what was seen, and how many seen ones are gone.
+export const changesSince = (seen: string[], now: string[]) => {
+  const left = new Map<string, number>()
+  for (const f of seen) left.set(f, (left.get(f) ?? 0) + 1)
+  const changed: number[] = []
+  now.forEach((f, k) => {
+    const n = left.get(f) ?? 0
+    if (n > 0) left.set(f, n - 1)
+    else changed.push(k)
+  })
+  // An edited block shows up as one new and one gone: count it once, as changed.
+  const gone = [...left.values()].reduce((a, b) => a + b, 0)
+  return { changed, removed: Math.max(0, gone - changed.length) }
+}
+
+// The matched line cut to `width` around the match: before, the match, after.
+export const around = (line: string, query: string, width: number): [string, string, string] => {
+  const text = line.trim()
+  const at = text.toLowerCase().indexOf(query.toLowerCase())
+  if (at < 0) return [text.slice(0, width), '', '']
+  const room = Math.max(0, width - query.length)
+  const lead = Math.min(at, Math.floor(room / 3))
+  const before = (at - lead > 0 ? '…' : '') + text.slice(at - lead, at)
+  const afterRoom = Math.max(0, room - before.length)
+  const rest = text.slice(at + query.length)
+  const after = rest.length > afterRoom ? `${rest.slice(0, Math.max(0, afterRoom - 1))}…` : rest
+  return [before, text.slice(at, at + query.length), after]
 }
 
 // Text as one code block, fenced longer than any run of backticks inside it.
@@ -236,6 +327,15 @@ export const formatCount = (text: string) => grouped(Array.from(text).length)
 // and the text (code and non-English text run higher), so the footer marks it with "~".
 export const formatTokens = (characters: number) => `~${grouped(Math.ceil(characters / 4))} tokens`
 
+// The same estimate, short, for the outline: ~80, ~1.2k.
+export const shortTokens = (characters: number) => {
+  const n = Math.ceil(characters / 4)
+  return n < 1000 ? `~${n}` : `~${(n / 1000).toFixed(1)}k`
+}
+
+// Per file, the changed block "↓ next" last brought into view.
+const changeCursor = new Map<string, number>()
+
 // A copied cell's text for a toast: whole words up to 40 characters.
 export const preview = (text: string) => {
   if (text.length <= 40) return text
@@ -260,9 +360,20 @@ const bookmarks = atom({ plugin: 'file-viewer', key: 'bookmarks' } as const, [] 
 })
 // Which overlays are pinned open: the bookmark list (a click on its icon, or l) and the
 // key list (?). Hovering the icon shows the bookmark list without pinning it.
-const overlays = atom({ plugin: 'file-viewer', key: 'overlays' } as const, { list: false, help: false, raw: false }, {
-  shape: 'overlays-2',
+const overlays = atom({ plugin: 'file-viewer', key: 'overlays' } as const, { list: false, help: false, raw: false, outline: false }, {
+  shape: 'overlays-3',
 })
+const finder = atom({ plugin: 'file-viewer', key: 'finder' } as const, { isOpen: false, query: '', at: 0 } as Finder, {
+  shape: 'finder-1',
+})
+// What each file's blocks were when the person last looked: set on first opening this
+// session, and again by "seen". Blocks not among them are marked as changed.
+const seen = atom({ plugin: 'file-viewer', key: 'seen' } as const, {} as Seen, {
+  shape: 'seen-1',
+})
+const SEEN_FILES = 30
+// Lines per block in the raw view and in files that are not Markdown, so a jump lands close.
+const RAW_CHUNK = 20
 // The files Claude read or changed in this session, newest first.
 const recent = atom({ plugin: 'file-viewer', key: 'recent' } as const, [] as Touched[], {
   shape: 'recent-1',
@@ -282,6 +393,10 @@ export const cutLeft = (text: string, width: number) =>
   text.length <= width ? text : `…${text.slice(text.length - width + 1)}`
 
 const KEYS = [
+  '- **o** outline: every heading with its size in tokens; click one to jump there',
+  '- **/** find in this file, **Enter** or **n** next match, **p** the one before',
+  '- hover a heading for **⧉ copy** (the section as written) and **@ ask** (puts its file and lines in your prompt)',
+  '- a green bar marks paragraphs changed since you opened the file; **↓ next** visits them, **✓ seen** clears them',
   '- **c** copy the file path (or click it), **r** switch between the raw source and the formatted page',
   '- **[** back to the file before, **]** forward again (the arrows at the top left)',
   '- **b** bookmark or unbookmark this file (the star at the top right)',
@@ -316,6 +431,33 @@ export const placementNote = (isFullscreen: boolean, columns: number) =>
       ? `in a ${columns}-column terminal. It docks beside the chat when the terminal is at least 110 columns wide.`
       : 'beside the chat.'
 
+const isMarkdownPath = (p: string) => /\.(md|markdown|txt)$/i.test(p)
+
+// The text the pane draws: the whole file, or its end when it is too long.
+async function readBody($: EngineInterface, path: string) {
+  const { size, mtimeMs } = await $.fs.stat(path)
+  const body = size > MAX_BYTES
+    ? tail(await $.fs.read(path, { as: 'text', offset: size - MAX_BYTES, length: MAX_BYTES }))
+    : await $.fs.read(path)
+  return { size, mtimeMs, body }
+}
+
+const fingerprints = (body: string) => segments(body).map(s => fingerprint(s.raw))
+
+// Note what a Markdown file holds now, as what the person has seen. `always` for "seen";
+// otherwise only the first time this session, so changes since then stay marked.
+async function markSeen($: EngineInterface, path: string, always: boolean): Promise<void> {
+  if (!isMarkdownPath(path) || BINARY_EXT.test(path)) return
+  if (!always && (await read($, seen))[path]) return
+  try {
+    const { body } = await readBody($, path)
+    const prints = fingerprints(body)
+    await update($, seen, s => Object.fromEntries([...Object.entries(s).filter(([p]) => p !== path), [path, prints]].slice(-SEEN_FILES)))
+  } catch {
+    // unreadable now: nothing to compare against later
+  }
+}
+
 // Point the pane at a file: undefined once shown, else why not.
 async function show($: EngineInterface, path: string): Promise<string | undefined> {
   let mtimeMs = 0
@@ -331,6 +473,7 @@ async function show($: EngineInterface, path: string): Promise<string | undefine
     await update($, trail, t => ({ back: [...t.back, before].slice(-TRAIL_LENGTH), forward: [] }))
   }
   await update($, viewed, (): Viewed => ({ path, mtimeMs }))
+  await markSeen($, path, false)
   return undefined
 }
 
@@ -354,6 +497,7 @@ async function step($: EngineInterface, way: 'back' | 'forward'): Promise<void> 
     const kept = current ? [...now[other], current] : now[other]
     await update($, trail, t => ({ ...t, [way]: left, [other]: kept }))
     await update($, viewed, (): Viewed => ({ path: target, mtimeMs }))
+    await markSeen($, target, false)
     await $.ui.open({ id: PANE, title: baseName(target) })
     return
   }
@@ -515,38 +659,47 @@ export const register: Register = on => {
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text, Markdown, Button } = $.ui.resolve(e)
+    const { Box, Text, Markdown, Button, Input } = $.ui.resolve(e)
     const { path } = await read($, viewed)
     if (!path) return <Text dimColor>Nothing to show. Type /view path/to/file</Text>
 
     const columns = (e.props as { bodyColumns?: number }).bodyColumns ?? e.viewport?.columns ?? 80
     const marks = await read($, bookmarks)
     const pinned = await read($, overlays)
+    const find = await read($, finder)
     const isMarked = marks.includes(path)
     const open = (target: string) => openInPane($, target)
     const touched = await read($, recent)
-    const isMarkdown = /\.(md|markdown|txt)$/i.test(path)
+    const isMarkdown = isMarkdownPath(path)
+    const isFormatted = isMarkdown && !pinned.raw
     const copyPath = (surface: RenderSurface) => copyText($, path, surface, `Copied the path: ${baseName(path)}`)
     const toggleRaw = () => update($, overlays, o => ({ ...o, raw: !o.raw }))
     const toggleList = () => update($, overlays, o => ({ ...o, list: !o.list }))
     const toggleHelp = () => update($, overlays, o => ({ ...o, help: !o.help }))
+    const toggleOutline = () => update($, overlays, o => ({ ...o, outline: !o.outline }))
     const toggleMark = () => toggleBookmark($, path)
+    const jump = (key: string, block: 'start' | 'center') => $.ui.scroll({ to: { key }, in: PANE, block }).catch(() => undefined)
+    const openFind = async () => {
+      await update($, finder, f => ({ ...f, isOpen: true }))
+      await $.ui.focus({ requestId: PANE, key: 'find-input' }).catch(() => undefined)
+    }
+    const toggleFind = () => (find.isOpen ? update($, finder, f => ({ ...f, isOpen: false })) : openFind())
+    // Text for the prompt box, at the cursor, for the person to finish and send.
+    const ask = async (text: string) => {
+      const filled = await $.prompt.fill({ text, mode: 'insert' }).catch(() => ({ isFilled: false }))
+      $.ui.toast(filled.isFilled ? 'Added to your prompt. Esc goes back to it.' : 'Could not reach the prompt box')
+    }
     // Top row: the bookmark icon (hover shows the list, a click pins it), back and forward,
-    // then star, key hint and close at the right. Symbols are one cell tall in a
-    // terminal, so each button is padded and shaded to give the pointer something to hit.
-    const chip = (key: string, symbol: string, onPress: () => unknown) => (
+    // outline and find, then star, key hint and close at the right. Symbols are one cell
+    // tall in a terminal, so each button is padded and shaded to give the pointer something to hit.
+    const chip = (key: string, symbol: string, onPress: () => unknown, isOff = false) => (
       <Box key={`chip-${key}`} backgroundColor="userMessageBackground">
-        <Button key={key} plain label={`  ${symbol}  `} onPress={onPress} />
+        <Button key={key} plain dimColor={isOff} label={`  ${symbol}  `} onPress={onPress} />
       </Box>
     )
     const steps = await read($, trail)
     const goBack = () => step($, 'back')
     const goForward = () => step($, 'forward')
-    const arrow = (key: string, symbol: string, isOff: boolean, onPress: () => unknown) => (
-      <Box key={`chip-${key}`} backgroundColor="userMessageBackground">
-        <Button key={key} plain dimColor={isOff} label={`  ${symbol}  `} onPress={onPress} />
-      </Box>
-    )
     // The buttons have the first row to themselves; the path gets the whole of the second.
     const header = (
       <Box flexDirection="column">
@@ -554,9 +707,13 @@ export const register: Register = on => {
         <Box flexDirection="row">
           <Box key="bm-icon" hover={{ scope: HOVER_SCOPE }}>{chip('bookmarks', '🔖', toggleList)}</Box>
           <Text> </Text>
-          {arrow('back', '←', steps.back.length === 0, goBack)}
+          {chip('back', '←', goBack, steps.back.length === 0)}
           <Text> </Text>
-          {arrow('forward', '→', steps.forward.length === 0, goForward)}
+          {chip('forward', '→', goForward, steps.forward.length === 0)}
+          <Text> </Text>
+          {isFormatted && chip('outline', '≡', toggleOutline)}
+          {isFormatted && <Text> </Text>}
+          {chip('find', '⌕', toggleFind)}
         </Box>
         <Box flexDirection="row">
           {chip('bookmark', isMarked ? '★' : '☆', toggleMark)}
@@ -567,8 +724,11 @@ export const register: Register = on => {
         </Box>
       </Box>
       <Box key="path" flexDirection="row" justifyContent="space-between" paddingX={1}>
-        <Button key="copy-path" plain dimColor label={cutLeft(path, columns - 18)} onPress={press => copyPath(press.surface)} />
-        {isMarkdown && <Button key="raw" plain dimColor label={pinned.raw ? 'formatted' : 'raw'} onPress={toggleRaw} />}
+        <Button key="copy-path" plain dimColor label={cutLeft(path, columns - 26)} onPress={press => copyPath(press.surface)} />
+        <Box flexDirection="row" columnGap={2}>
+          <Button key="ask-file" plain dimColor label="@ ask" onPress={() => ask(`${path} `)} />
+          {isMarkdown && <Button key="raw" plain dimColor label={pinned.raw ? 'formatted' : 'raw'} onPress={toggleRaw} />}
+        </Box>
       </Box>
       </Box>
     )
@@ -611,6 +771,76 @@ export const register: Register = on => {
         ))}
       </Box>
     )
+    const help = pinned.help
+      ? <Box borderStyle="round" borderDimColor paddingX={1} marginTop={1}><Markdown key="help-list" text={KEYS} /></Box>
+      : null
+
+    const binary = <Text dimColor>{path}: a binary file (an image, archive or the like); the pane shows text only.</Text>
+    const bare = (content: RenderChildren) => (
+      <Box flexDirection="column">
+        {header}
+        {help}
+        <Box key="doc" overflowY="scroll" flexDirection="column" flexGrow={1} paddingX={1} marginTop={1}>{content}</Box>
+        {list}
+      </Box>
+    )
+    if (BINARY_EXT.test(path)) return bare(binary)
+    let size = 0
+    let mtimeMs = 0
+    let body = ''
+    try {
+      ;({ size, mtimeMs, body } = await readBody($, path))
+    } catch {
+      return bare(<Text dimColor>File not found: {path}</Text>)
+    }
+    if (looksBinary(body)) return bare(binary)
+    const isCut = size > MAX_BYTES
+    const lines = body.split('\n')
+    const segs = isFormatted ? segments(body) : []
+    // The block a line is drawn in: its paragraph, table, heading or code block when
+    // formatted, its run of RAW_CHUNK lines otherwise.
+    const blockOf = (line: number) => blockIndex(isFormatted ? segs : undefined, line)
+    const blockKey = (line: number) => `${isFormatted ? 'b' : 'r'}${blockOf(line)}`
+
+    // Find: the lines holding the text, and which one is current (-1 before the first jump).
+    const hits = find.isOpen ? findLines(body, find.query) : []
+    const at = find.at < 0 || hits.length === 0 ? -1 : find.at % hits.length
+    const hitLine = at >= 0 ? hits[at] : undefined
+    const moveFind = async (by: number) => {
+      if (hits.length === 0) return
+      const next = at < 0 ? (by > 0 ? 0 : hits.length - 1) : (at + by + hits.length) % hits.length
+      await update($, finder, f => ({ ...f, at: next }))
+      await jump(blockKey(hits[next] ?? 0), 'center')
+    }
+    // Enter empties the field, so the count says what it counts.
+    const count = !find.query.trim() ? ''
+      : hits.length === 0 ? 'none'
+      : at < 0 ? `${hits.length} ${hits.length === 1 ? 'line' : 'lines'}`
+      : `"${preview(find.query)}" ${at + 1}/${hits.length}`
+    const findBar = find.isOpen ? (
+      <Box key="findbar" flexDirection="row" marginTop={1} paddingX={1}>
+        <Box flexGrow={1}>
+          <Input key="find-input" label="find" placeholder="text in this file" value={find.query}
+            autoFocus submitLabel="next"
+            onInput={v => { void update($, finder, f => ({ ...f, query: v, at: -1 })) }}
+            onSubmit={() => { void moveFind(1) }} />
+        </Box>
+        <Text dimColor>{` ${count} `}</Text>
+        <Button key="find-prev" plain label=" ↑ " onPress={() => moveFind(-1)} />
+        <Button key="find-next" plain label=" ↓ " onPress={() => moveFind(1)} />
+        <Button key="find-close" plain dimColor label=" ✕ " onPress={toggleFind} />
+      </Box>
+    ) : null
+    const hitMark = (line: number) => {
+      const [before, match, after] = around(lineAt(lines, line), find.query, columns - 22)
+      return (
+        <Box key={`hit:${line}`} flexDirection="row">
+          <Text color="warning">{isCut ? '▶ ' : `▶ line ${line + 1}  `}</Text>
+          <Text>{before}</Text><Text inverse>{match}</Text><Text>{after}</Text>
+        </Box>
+      )
+    }
+
     // The keys, on hidden twins of the controls: a Button drawn with a hotkey shows it
     // ("b: ☆"), which crowds the top row.
     const keyOnly = (
@@ -622,46 +852,39 @@ export const register: Register = on => {
         <Button key="key-raw" plain hotkey="r" label="raw" onPress={toggleRaw} />
         <Button key="key-back" plain hotkey="[" label="back" onPress={goBack} />
         <Button key="key-forward" plain hotkey="]" label="forward" onPress={goForward} />
+        <Button key="key-outline" plain hotkey="o" label="outline" onPress={toggleOutline} />
+        <Button key="key-find" plain hotkey="/" label="find" onPress={openFind} />
+        <Button key="key-find-next" plain hotkey="n" label="next match" onPress={() => moveFind(1)} />
+        <Button key="key-find-prev" plain hotkey="p" label="previous match" onPress={() => moveFind(-1)} />
         <Button key="close" plain hotkey="q" label="close" onPress={() => $.ui.close({ id: PANE })} />
       </Box>
     )
-    const help = pinned.help
-      ? <Box borderStyle="round" borderDimColor paddingX={1} marginTop={1}><Markdown key="help-list" text={KEYS} /></Box>
-      : null
-    // The frame: top row, the key list when asked, any note, the padded scrolling
-    // document, the footer, and the bookmark list drawn over the document.
-    const frame = (note: RenderChildren, content: RenderChildren, footer: RenderChildren) => (
-      <Box flexDirection="column">
-        {header}
-        {help}
-        {note}
-        <Box key="doc" overflowY="scroll" flexDirection="column" flexGrow={1} paddingX={1} marginTop={1}>{content}</Box>
-        {footer}
-        {keyOnly}
-        {list}
-      </Box>
-    )
 
-    const binary = <Text dimColor>{path}: a binary file (an image, archive or the like); the pane shows text only.</Text>
-    if (BINARY_EXT.test(path)) return frame(null, binary, null)
-    let size = 0
-    let mtimeMs = 0
-    let body = ''
-    try {
-      ;({ size, mtimeMs } = await $.fs.stat(path))
-      // A file too long to draw whole shows its end, where a growing file's news is.
-      body = size > MAX_BYTES
-        ? tail(await $.fs.read(path, { as: 'text', offset: size - MAX_BYTES, length: MAX_BYTES }))
-        : await $.fs.read(path)
-    } catch {
-      return frame(null, <Text dimColor>File not found: {path}</Text>, null)
+    // Changes since the person last looked, by block.
+    const was = isFormatted ? (await read($, seen))[path] : undefined
+    const changes = was ? changesSince(was, segs.map(s => fingerprint(s.raw))) : { changed: [], removed: 0 }
+    const changed = new Set(changes.changed)
+    const nextChange = async () => {
+      if (changes.changed.length === 0) return
+      const k = ((changeCursor.get(path) ?? -1) + 1) % changes.changed.length
+      changeCursor.set(path, k)
+      await jump(`b${changes.changed[k] ?? 0}`, 'center')
     }
-    if (looksBinary(body)) return frame(null, binary, null)
-    const cutNote = size > MAX_BYTES
-      ? <Text dimColor>… showing the last {formatSize(MAX_BYTES)} of {formatSize(size)}</Text>
-      : null
+    const what = [
+      changes.changed.length ? `${changes.changed.length} changed` : '',
+      changes.removed ? `${changes.removed} removed` : '',
+    ].filter(Boolean).join(', ')
+    const changeBar = what ? (
+      <Box key="changes" flexDirection="row" columnGap={2}>
+        <Text color="diffAdded">{`▌ ${what} since you looked`}</Text>
+        {changes.changed.length > 0 && <Button key="next-change" plain label="↓ next" onPress={nextChange} />}
+        <Button key="seen" plain dimColor label="✓ seen" onPress={() => markSeen($, path, true)} />
+      </Box>
+    ) : null
+
+    const cutNote = isCut ? <Text dimColor>… showing the last {formatSize(MAX_BYTES)} of {formatSize(size)}</Text> : null
     // Changes as the file does, so it doubles as the cue that the pane just redrew.
-    const chars = `${formatCount(body)} characters${size > MAX_BYTES ? ' shown' : ''}`
+    const chars = `${formatCount(body)} characters${isCut ? ' shown' : ''}`
     // Asked once for each modified time; year-month-day wherever the system cannot be asked.
     let when = systemDates.get(mtimeMs)
     if (when === undefined) {
@@ -674,17 +897,49 @@ export const register: Register = on => {
       systemDates.set(mtimeMs, when)
     }
     // A long file is only read in part, so its estimate comes from the size of the whole file.
-    const tokens = formatTokens(size > MAX_BYTES ? size : Array.from(body).length)
-    const footer = <Text dimColor>{formatSize(size)} · {chars} · {tokens} · modified {when}</Text>
+    const tokens = formatTokens(isCut ? size : Array.from(body).length)
+    const footer = (
+      <Box key="footer" flexDirection="column">
+        {changeBar}
+        <Text dimColor>{formatSize(size)} · {chars} · {tokens} · modified {when}</Text>
+      </Box>
+    )
+    // The frame: top row, the key list, outline and find bar when asked, any note, the
+    // padded scrolling document, the footer, and the bookmark list drawn over the document.
+    const frame = (outline: RenderChildren, content: RenderChildren) => (
+      <Box flexDirection="column">
+        {header}
+        {help}
+        {outline}
+        {findBar}
+        {cutNote}
+        <Box key="doc" overflowY="scroll" flexDirection="column" flexGrow={1} paddingX={1} marginTop={1}>{content}</Box>
+        {footer}
+        {keyOnly}
+        {list}
+      </Box>
+    )
+
+    if (!isFormatted) {
+      // Runs of lines, each its own code block, so find can bring any of them into view.
+      const runs: string[] = []
+      for (let k = 0; k < lines.length; k += RAW_CHUNK) runs.push(lines.slice(k, k + RAW_CHUNK).join('\n'))
+      const hitRun = hitLine === undefined ? -1 : blockOf(hitLine)
+      return frame(null, runs.map((run, k) => (
+        <Box key={`r${k}`} flexDirection="column">
+          {k === hitRun && hitLine !== undefined && hitMark(hitLine)}
+          <Markdown text={fenced(run)} />
+        </Box>
+      )))
+    }
+
     // What the document has: the pane less its edge and the padding.
     const width = columns - 4
-    if (!isMarkdown || pinned.raw) return frame(cutNote, <Markdown text={fenced(body)} />, footer)
-
-    const drawTable = (head: string[], rows: string[][], n: number) => {
+    const drawTable = (head: string[], rows: string[][], n: number, room: number) => {
       const natural = head.map((h, k) => Math.max(plain(h).length, ...rows.map(r => plain(r[k] ?? '').length)))
-      const w = columnWidths(natural, width)
+      const w = columnWidths(natural, room)
       if (!w) return <Markdown key={`table:${n}`} text={fitTables([`| ${head.join(' | ')} |`, `|${head.map(() => '---').join('|')}|`, ...rows.map(r => `| ${r.join(' | ')} |`)].join('\n'), 0)} />
-      const line = '─'.repeat(Math.min(width, w.reduce((a, b) => a + b, 0) + 3 * (w.length - 1)))
+      const line = '─'.repeat(Math.min(room, w.reduce((a, b) => a + b, 0) + 3 * (w.length - 1)))
       // Terminal selection takes whole screen lines, so a cell that wraps cannot be selected
       // alone. Each body cell is a plain Button instead: a click copies just its text.
       const copyCell = (text: string, surface: RenderSurface) => copyText($, text, surface, `Copied: ${preview(text)}`)
@@ -704,7 +959,7 @@ export const register: Register = on => {
         </Box>
       )
       return (
-        <Box key={`table:${n}`} flexDirection="column" marginY={1} width={width}>
+        <Box key={`table:${n}`} flexDirection="column" width={room}>
           {row(head, true, `t${n}h`, -1)}
           <Text dimColor>{line}</Text>
           {rows.map((r, q) => (
@@ -722,7 +977,7 @@ export const register: Register = on => {
     const drawCode = (text: string, code: string, n: number) => {
       const key = `code:${blocks++}`
       return (
-        <Box key={`c${n}`} flexDirection="column" marginTop={1}>
+        <Box key={`c${n}`} flexDirection="column">
           <Box flexDirection="row" justifyContent="flex-end">
             <Button key={key} plain dimColor label="⧉ copy" onPress={press => copyText($, code, press.surface, `Copied: ${preview(code.split('\n')[0] ?? '')}`)} />
           </Box>
@@ -730,13 +985,63 @@ export const register: Register = on => {
         </Box>
       )
     }
-    const content = segments(body).map((seg, n) =>
-      seg.kind === 'md' ? <Markdown key={`m${n}`} text={seg.text} />
-      : seg.kind === 'code' ? drawCode(seg.text, seg.code, n)
-      : seg.kind === 'heading'
-        ? <Box key={`h${n}`} marginTop={n === 0 ? 0 : 1}><Text bold color={headingColor(seg.level)} underline={seg.level === 1}>{plain(seg.text)}</Text></Box>
-        : drawTable(seg.head, seg.rows, n),
-    )
-    return frame(cutNote, content, footer)
+    // A heading, and on hover the section's own buttons: copy it as written, or point
+    // Claude at it by file and lines.
+    const drawHeading = (seg: Segment & { kind: 'heading' }, n: number) => {
+      const source = sourceOf(body, seg.start, sectionEnd(segs, n))
+      const last = seg.start + source.split('\n').length
+      const title = plain(seg.text)
+      const scope = `file-viewer-h${n}`
+      return (
+        <Box key={`h${n}`} flexDirection="row" justifyContent="space-between" hover={{ scope }}>
+          <Text bold color={headingColor(seg.level)} underline={seg.level === 1}>{title}</Text>
+          <Box flexDirection="row" columnGap={2} flexShrink={0} display="none" hover={{ scope, display: 'flex' }}>
+            <Button key={`sec-copy:${n}`} plain dimColor label="⧉ copy" onPress={press => copyText($, source, press.surface, `Copied the section: ${preview(title)}`)} />
+            <Button key={`sec-ask:${n}`} plain dimColor label="@ ask"
+              onPress={() => ask(isCut ? `${path} (section "${title}") ` : `${path}:${seg.start + 1}-${last} (section "${title}") `)} />
+          </Box>
+        </Box>
+      )
+    }
+
+    // The outline: every heading, indented by level, with its section's rough size.
+    const heads = segs.flatMap((s, n) => (s.kind === 'heading' ? [{ seg: s, n }] : []))
+    const goTo = async (n: number) => {
+      await update($, overlays, o => ({ ...o, outline: false }))
+      await jump(`b${n}`, 'start')
+    }
+    const outline = pinned.outline ? (
+      <Box key="outline" flexDirection="column" borderStyle="round" borderDimColor paddingX={1} marginTop={1}
+        {...(heads.length > 12 ? { height: 14, overflowY: 'scroll' as const } : {})}>
+        {heads.length === 0 && <Text dimColor>No headings in this file.</Text>}
+        {heads.map(({ seg, n }) => (
+          <Box key={`ol-row:${n}`} flexDirection="row" justifyContent="space-between">
+            <Button key={`ol:${n}`} plain hover={{ bold: true }} label={`${'  '.repeat(seg.level - 1)}${plain(seg.text)}`} onPress={() => goTo(n)} />
+            <Text dimColor>{` ${shortTokens(sourceOf(body, seg.start, sectionEnd(segs, n)).length)}`}</Text>
+          </Box>
+        ))}
+      </Box>
+    ) : null
+
+    const hitBlock = hitLine === undefined ? -1 : blockOf(hitLine)
+    const content = segs.map((seg, n) => {
+      const drawn =
+        seg.kind === 'md' ? <Markdown key={`m${n}`} text={seg.text} />
+        : seg.kind === 'code' ? drawCode(seg.text, seg.code, n)
+        : seg.kind === 'heading' ? drawHeading(seg, n)
+        : drawTable(seg.head, seg.rows, n, changed.has(n) ? width - 2 : width)
+      // A paragraph sits right under its heading; every other block keeps a line above it.
+      const top = n === 0 || (seg.kind === 'md' && segs[n - 1]?.kind === 'heading') ? 0 : 1
+      return (
+        <Box key={`b${n}`} flexDirection="row" marginTop={top}>
+          {changed.has(n) && <Box key="gutter" width={1} flexShrink={0} backgroundColor="diffAdded" marginRight={1} />}
+          <Box flexDirection="column" flexGrow={1}>
+            {n === hitBlock && hitLine !== undefined && hitMark(hitLine)}
+            {drawn}
+          </Box>
+        </Box>
+      )
+    })
+    return frame(outline, content)
   })
 }

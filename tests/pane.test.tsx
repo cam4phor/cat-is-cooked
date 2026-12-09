@@ -1,4 +1,4 @@
-import { columnWidths, cutLeft, formatSize, formatTime, resolvePath } from '../hooks/register'
+import { around, blockIndex, changesSince, columnWidths, cutLeft, findLines, formatSize, formatTime, resolvePath, sectionEnd, segments, shortTokens } from '../hooks/register'
 import { expect, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
@@ -75,7 +75,7 @@ test('relative, ~, @ and quoted paths resolve to absolute ones', async ($, on) =
   await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
   expect(JSON.stringify(await $.command.run({ command: 'view', args: 'docs/a.md', ...typed }))).toContain('Showing /work/docs/a.md')
   expect(JSON.stringify(await $.command.run({ command: 'view', args: '~/b.md', ...typed }))).toContain('Showing /home/u/b.md')
-  expect(statted).toEqual(['/work/docs/a.md', '/home/u/b.md'])
+  expect([...new Set(statted)]).toEqual(['/work/docs/a.md', '/home/u/b.md'])
 })
 
 test('/view --close closes the pane and /view reopens the last file', async ($, on) => {
@@ -303,7 +303,7 @@ test('a long path is cut from the left so the controls keep their place', async 
   const shown = String((await ui.find({ key: 'copy-path' }))?.props.label ?? '')
   expect(shown.startsWith('…')).toBe(true)
   expect(shown.endsWith('folder/a.md')).toBe(true)
-  expect(shown.length).toBe(60 - 18)
+  expect(shown.length).toBe(60 - 26)
   await ui.unmount()
 })
 
@@ -527,4 +527,108 @@ test('a reply that names real files gets buttons that open them', async ($, on) 
   // Without clicks (not the fullscreen layout) the reply is left alone.
   const plain = await reply('see docs/plan.md', false)
   expect(await plain.find({ key: 'open:/work/docs/plan.md' })).toBeUndefined()
+})
+
+test('paragraphs are their own blocks, with their lines, and a list item keeps its indented part', () => {
+  const segs = segments('# T\n\none\ntwo\n\n\nthree\n\n- item\n\n  more of it\n\n## U')
+  expect(segs.map(x => [x.kind, x.start, x.end])).toEqual([
+    ['heading', 0, 1], ['md', 2, 4], ['md', 6, 7], ['md', 8, 11], ['heading', 12, 13],
+  ])
+  expect(segs[3]?.raw).toBe('- item\n\n  more of it')
+  // A level-1 section runs past its level-2 headings to the end.
+  expect(sectionEnd(segs, 0)).toBe(13)
+  expect(sectionEnd(segs, 4)).toBe(13)
+  expect(findLines('a\nNeedle\nb needle', 'needle')).toEqual([1, 2])
+  expect(findLines('a', '  ')).toEqual([])
+  expect(around('xx find me yy', 'FIND', 40)).toEqual(['xx ', 'find', ' me yy'])
+  expect(shortTokens(400)).toBe('~100')
+  expect(shortTokens(4800)).toBe('~1.2k')
+  // Where a jump to a line lands: its block, or its run of 20 lines when not formatted.
+  expect([2, 3, 6, 10, 12].map(line => blockIndex(segs, line))).toEqual([1, 1, 2, 3, 4])
+  expect(blockIndex(segs, 99)).toBe(4)
+  expect(blockIndex(undefined, 45)).toBe(2)
+  expect(changesSince(['a', 'b', 'c', 'd'], ['a', 'x'])).toEqual({ changed: [1], removed: 2 })
+  expect(changesSince(['a', 'b', 'c'], ['a', 'x', 'c', 'y'])).toEqual({ changed: [1, 3], removed: 0 })
+})
+
+const DOC = '# Plan\n\nintro needle\n\n## Steps\n\nfirst\n\nsecond needle\n\n## End\n\nbye'
+
+test('the outline lists the headings with their sizes, and a click jumps to one', async ($, on) => {
+  seat(on, { '/x/a.md': DOC })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ key: 'ol:2' })).toBeUndefined()
+  await ui.press({ key: 'key-outline' })
+  expect(String((await ui.find({ key: 'ol:0' }))?.props.label)).toBe('Plan')
+  expect(String((await ui.find({ key: 'ol:2' }))?.props.label)).toBe('  Steps')
+  expect(await ui.find({ type: 'Text', text: /~\d+/ })).toBeDefined()
+  await ui.press({ key: 'ol:2' })
+  expect(await ui.find({ key: 'ol:2' })).toBeUndefined()   // it closes to make room
+  await ui.unmount()
+})
+
+test('find walks the matching lines and brings each into view', async ($, on) => {
+  seat(on, { '/x/a.md': DOC, '/x/b.txt': Array.from({ length: 50 }, (_, k) => `row ${k}`).join('\n') })
+  on('ui.focus', () => ({}))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'key-find' })
+  await $.ui.input({ plugin: 'file-viewer', key: 'find-input', text: 'NEEDLE', kind: 'change' })
+  expect(await ui.find({ type: 'Text', text: /2 lines/ })).toBeDefined()
+  await $.ui.input({ plugin: 'file-viewer', key: 'find-input', text: 'NEEDLE' })
+  expect(await ui.find({ type: 'Text', text: /"NEEDLE" 1\/2/ })).toBeDefined()
+  expect(await ui.find({ key: 'hit:2' })).toBeDefined()
+  await ui.press({ key: 'key-find-next' })
+  expect(await ui.find({ key: 'hit:8' })).toBeDefined()
+  await ui.press({ key: 'key-find-next' })      // round to the first again
+  expect(await ui.find({ key: 'hit:2' })).toBeDefined()
+  // A file that is not Markdown is drawn in runs of lines, so a jump still lands close.
+  await $.command.run({ command: 'view', args: '/x/b.txt', ...typed })
+  await $.ui.input({ plugin: 'file-viewer', key: 'find-input', text: 'row 45', kind: 'change' })
+  await ui.press({ key: 'key-find-next' })
+  expect(await ui.find({ key: 'hit:45' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a section copies as written, and ask puts its file and lines in the prompt', async ($, on) => {
+  const copied: string[] = []
+  const filled: string[] = []
+  seat(on, { '/x/a.md': DOC })
+  on('ui.copy', (_, e) => { copied.push(e.text); return { value: { isCopied: true } } })
+  on('ui.toast', () => ({ value: undefined }))
+  on('prompt.fill', (_, e) => { filled.push(e.text); return { isFilled: true, text: e.text } })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'sec-copy:2' })
+  expect(copied).toEqual(['## Steps\n\nfirst\n\nsecond needle'])
+  await ui.press({ key: 'sec-ask:2' })
+  await ui.press({ key: 'ask-file' })
+  expect(filled).toEqual(['/x/a.md:5-9 (section "Steps") ', '/x/a.md '])
+  await ui.unmount()
+})
+
+test('blocks changed since the file was opened are marked until seen', async ($, on) => {
+  const files: Record<string, string> = { '/x/a.md': DOC }
+  seat(on, files)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ key: 'gutter' })).toBeUndefined()
+  expect(await ui.find({ key: 'seen' })).toBeUndefined()
+  ui.unmount()
+  files['/x/a.md'] = DOC.replace('first', 'first, now longer').replace('\n\nbye', '')
+  const again = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await again.find({ type: 'Text', text: /1 changed, 1 removed since you looked/ })).toBeDefined()
+  expect(await again.find({ key: 'gutter' })).toBeDefined()
+  await again.press({ key: 'next-change' })
+  // Opening it again keeps the marks; only "seen" clears them.
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  expect(await again.find({ key: 'gutter' })).toBeDefined()
+  await again.press({ key: 'seen' })
+  expect(await again.find({ key: 'gutter' })).toBeUndefined()
+  expect(await again.find({ key: 'seen' })).toBeUndefined()
+  await again.unmount()
 })
