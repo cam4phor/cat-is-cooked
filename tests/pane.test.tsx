@@ -300,10 +300,10 @@ test('a long path is cut from the left so the controls keep their place', async 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await $.command.run({ command: 'view', args: long, ...typed })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  const shown = (await ui.find({ key: 'path' }))?.text ?? ''
+  const shown = String((await ui.find({ key: 'copy-path' }))?.props.label ?? '')
   expect(shown.startsWith('…')).toBe(true)
   expect(shown.endsWith('folder/a.md')).toBe(true)
-  expect(shown.length).toBe(60 - 4)
+  expect(shown.length).toBe(60 - 18)
   await ui.unmount()
 })
 
@@ -410,7 +410,7 @@ test('back and forward walk every file opened, bookmarked or not', async ($, on)
   const view = (args: string) => $.command.run({ command: 'view', args, ...typed })
   await view('/x/a.md')
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  const at = async () => (await ui.find({ key: 'path' }))?.text
+  const at = async () => (await ui.find({ key: 'copy-path' }))?.props.label
   const dim = async (key: string) => (await ui.find({ key }))?.props.dimColor
   expect(await dim('back')).toBe(true)
   await view('/x/b.md')
@@ -443,5 +443,88 @@ test('the file name sits on its own row under the buttons', async ($, on) => {
   const toolbar = await ui.find({ key: 'toolbar' })
   expect(toolbar).toBeDefined()
   expect(toolbar?.text).not.toContain('a.md')
-  expect((await ui.find({ key: 'path' }))?.text).toBe('/x/a.md')
+  expect((await ui.find({ key: 'copy-path' }))?.props.label).toBe('/x/a.md')
+})
+
+test('each code block has a copy button that takes only the code', async ($, on) => {
+  const copied: string[] = []
+  seat(on, { '/x/a.md': 'run this:\n\n```sh\nnpm test\n  --watch\n```\n\n- item\n\n  ~~~~\n  ```\n  inner\n  ```\n  ~~~~\n' })
+  on('ui.copy', (_, e) => { copied.push(e.text); return { value: { isCopied: true } } })
+  on('ui.toast', () => ({ value: undefined }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'code:0' })
+  await ui.press({ key: 'code:1' })
+  expect(copied).toEqual(['npm test\n  --watch', '```\ninner\n```'])
+  expect(await ui.find({ key: 'code:2' })).toBeUndefined()
+})
+
+test('a click on the path copies it, and raw shows the source', async ($, on) => {
+  const copied: string[] = []
+  seat(on, { '/x/a.md': '# Title\n\n- [ ] todo\n- [x] done\n\n```\n- [ ] code stays\n```\n' })
+  on('ui.copy', (_, e) => { copied.push(e.text); return { value: { isCopied: true } } })
+  on('ui.toast', () => ({ value: undefined }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'copy-path' })
+  await ui.press({ key: 'key-copy-path' })
+  expect(copied).toEqual(['/x/a.md', '/x/a.md'])
+  const drawn = async () => (await ui.find({ key: 'doc' }))?.text ?? ''
+  expect(await drawn()).toContain('- ☐ todo')
+  expect(await drawn()).toContain('- ☑ done')
+  expect(await drawn()).toContain('- [ ] code stays')
+  await ui.press({ key: 'raw' })
+  expect(await drawn()).toContain('# Title')
+  expect(await drawn()).toContain('- [ ] todo')
+  await ui.press({ key: 'key-raw' })
+  expect(await drawn()).toContain('- ☐ todo')
+})
+
+test('files Claude reads or writes are listed, newest first, and failed calls are not', async ($, on) => {
+  seat(on, { '/x/a.md': 'a', '/x/b.md': 'b', '/x/c.md': 'c' })
+  on('tool.call', (_, e) => (('file_path' in e && e.file_path === '/x/no.md') ? { deny: 'no' } : { result: {} }) as never)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Read', file_path: '/x/a.md' })
+  await $.tool.call({ tool: 'Write', file_path: '/x/b.md', content: 'b' })
+  await $.tool.call({ tool: 'Read', file_path: '/x/no.md' })
+  await $.tool.call({ tool: 'Edit', file_path: '/x/c.md', old_string: 'c', new_string: 'c' })
+  await $.tool.call({ tool: 'Read', file_path: '/x/b.md' })
+  // /view with nothing viewed yet opens the file Claude touched last.
+  expect(JSON.stringify(await $.command.run({ command: 'view', args: '', ...typed }))).toContain('Showing /x/b.md')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const label = async (p: string) => String((await ui.find({ key: `recent:${p}` }))?.props.label ?? '').trim()
+  expect(await label('/x/b.md')).toBe('✎ b.md')     // written once, so it stays marked
+  expect(await label('/x/c.md')).toBe('✎ c.md')
+  expect(await label('/x/a.md')).toBe('a.md')
+  expect(await ui.find({ key: 'recent:/x/no.md' })).toBeUndefined()
+  await ui.press({ key: 'recent:/x/a.md' })
+  expect((await ui.find({ key: 'copy-path' }))?.props.label).toBe('/x/a.md')
+})
+
+test('a reply that names real files gets buttons that open them', async ($, on) => {
+  seat(on, { '/work/docs/plan.md': 'p', '/x/My Notes/a.md': 'n', '/work/README.md': 'r', '/home/u/t.txt': 't', '/work/pic.png': 'x' })
+  on('session.cwd', () => ({ value: '/work' }))
+  on('env.get', () => ({ value: '/home/u' }))
+  on('ui.render', ($$, e) => { const { Text } = $$.ui.resolve(e); return <Text>the reply</Text> })
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  const reply = (text: string, isFullscreen = true) => $.ui.mount({
+    plugin: 'file-viewer', component: 'AssistantMessage', requestId: 'm1', surface: 'terminal',
+    props: { text, isFirstOfReply: true }, viewport: { columns: 120, rows: 40, isFullscreen },
+  })
+  const text = 'See docs/plan.md:12, `/x/My Notes/a.md`, [read me](README.md) and ~/t.txt. Not /nope.md, pic.png or https://a.b/c.md'
+  const ui = await reply(text)
+  expect(await ui.find({ type: 'Text', text: /the reply/ })).toBeDefined()
+  for (const p of ['/work/docs/plan.md', '/x/My Notes/a.md', '/work/README.md', '/home/u/t.txt']) {
+    expect(await ui.find({ key: `open:${p}` })).toBeDefined()
+  }
+  for (const p of ['/nope.md', '/work/nope.md', '/work/pic.png']) expect(await ui.find({ key: `open:${p}` })).toBeUndefined()
+  await ui.press({ key: 'open:/work/docs/plan.md' })
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await pane.find({ key: 'copy-path' }))?.props.label).toBe('/work/docs/plan.md')
+  await ui.unmount()
+  // Without clicks (not the fullscreen layout) the reply is left alone.
+  const plain = await reply('see docs/plan.md', false)
+  expect(await plain.find({ key: 'open:/work/docs/plan.md' })).toBeUndefined()
 })

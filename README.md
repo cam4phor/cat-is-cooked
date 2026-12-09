@@ -40,6 +40,10 @@ claude plugin install file-viewer --marketplace cam4phor/cat-is-cooked
 - `/view --close` closes the pane; `/view` with no path reopens the last file.
 - Paths may be relative to the session's folder, start with `~`, be written as an `@path` mention, or be quoted (`/view "My Notes/plan.md"`) when they hold spaces.
 
+- Under a reply of Claude's that names a file, a `↗` button opens it in the pane (fullscreen layout).
+- Hovering the bookmark button also lists the files Claude read or changed (`✎`) in this session. `/view` with no path opens the latest one if you haven't viewed anything yet.
+- Each code block has a `⧉ copy` button. Click the path (or press `c`) to copy it. `raw` (or `r`) shows the source. Task lists show as `☐` and `☑`.
+
 `←` and `→` (or `[` and `]`) go back and forward through the files you opened in this session. The buttons on the top row are padded so they are easy to click; their symbols are as big as your terminal font. Bookmarks are shared by all your sessions; an open pane catches up within a couple of seconds.
 
 ## Needs

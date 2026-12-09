@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren, RenderSurface } from 'claude-code'
 
-import type { Viewed } from '../types'
+import type { Viewed, Touched } from '../types'
 
 const PANE = 'file-viewer'
 const viewed = atom({ plugin: 'file-viewer', key: 'viewed' } as const, { path: '', mtimeMs: 0 }, {
@@ -55,27 +55,44 @@ type Segment =
   | { kind: 'md'; text: string }
   | { kind: 'table'; head: string[]; rows: string[][] }
   | { kind: 'heading'; level: number; text: string }
+  | { kind: 'code'; text: string; code: string }
 
-const FENCE = /^ {0,3}(```|~~~)/
+const FENCE = /^( *)(`{3,}|~{3,})/
 const HEADING = /^ {0,3}(#{1,6})\s+(.*?)(\s+#+)?\s*$/
 
-// Split markdown into plain stretches, tables and ATX headings ("## Title"). Inside a
-// code fence nothing is split out, so a "#" comment there stays code.
+// "[ ]" and "[x]" at the start of a list item, as boxes the eye can scan.
+const checkbox = (line: string) =>
+  line.replace(/^(\s*(?:[-*+]|\d+\.)\s+)\[([ xX])\](?=\s|$)/, (_, lead: string, mark: string) => lead + (mark === ' ' ? '☐' : '☑'))
+
+// Split markdown into plain stretches, tables, ATX headings ("## Title") and fenced code
+// blocks. Inside a fence nothing else is split out, so a "#" comment there stays code.
 export const segments = (md: string): Segment[] => {
   const lines = md.split('\n')
   const out: Segment[] = []
   let buf: string[] = []
-  let fence = ''
   const flush = () => { if (buf.length) out.push({ kind: 'md', text: buf.join('\n') }); buf = [] }
   for (let i = 0; i < lines.length; i++) {
     const line = lineAt(lines, i)
-    const mark = FENCE.exec(line)?.[1]
-    if (fence) {
-      if (mark === fence) fence = ''
-      buf.push(line)
+    const open = FENCE.exec(line)
+    if (open) {
+      flush()
+      const [, indent = '', mark = ''] = open
+      // The fence closes on the same character, at least as long, with nothing after it.
+      const closes = (l: string) => {
+        const end = l.trim()
+        return end.length >= mark.length && end === (mark[0] ?? '').repeat(end.length)
+      }
+      let end = i + 1
+      while (end < lines.length && !closes(lineAt(lines, end))) end++
+      const outdent = (l: string) => l.slice(Math.min(indent.length, l.length - l.trimStart().length))
+      out.push({
+        kind: 'code',
+        text: lines.slice(i, end + 1).map(outdent).join('\n'),
+        code: lines.slice(i + 1, end).map(outdent).join('\n'),
+      })
+      i = end
       continue
     }
-    if (mark) { fence = mark; buf.push(line); continue }
     const heading = HEADING.exec(line)
     const table = heading ? undefined : tableAt(lines, i)
     if (heading) {
@@ -85,10 +102,36 @@ export const segments = (md: string): Segment[] => {
       flush()
       out.push({ kind: 'table', head: table.head, rows: table.rows })
       i = table.end - 1
-    } else buf.push(line)
+    } else buf.push(checkbox(line))
   }
   flush()
   return out
+}
+
+// Text as one code block, fenced longer than any run of backticks inside it.
+const fenced = (text: string) => {
+  const longest = Math.max(2, ...(text.match(/`+/g) ?? []).map(run => run.length))
+  const fence = '`'.repeat(longest + 1)
+  return `${fence}\n${text}\n${fence}`
+}
+
+// What in a reply looks like a file: `inline code`, [link](targets) and bare paths. Only
+// candidates; a button is drawn for those that turn out to be files.
+export const pathsIn = (text: string): string[] => {
+  const found: string[] = []
+  const add = (raw: string) => {
+    const path = raw.trim().replace(/^file:\/\//, '').replace(/[.,;:]+$/, '').replace(/(:\d+)+(-\d+)?$/, '').replace(/#.*$/, '')
+    const looksLike = /^(~\/|\.{0,2}\/)?[^\n<>|*?"]*\.[A-Za-z0-9]{1,8}$/.test(path)
+    // "//host/share" and URLs are never touched.
+    if (looksLike && !path.startsWith('//') && !/^[a-z]+:\/\//i.test(path) && !found.includes(path)) found.push(path)
+  }
+  const prose = text.replace(/^ *(`{3,}|~{3,})[\s\S]*?^ *\1 *$/gm, ' ')
+  const rest = prose
+    .replace(/`([^`\n]+)`/g, (_, inside: string) => { add(inside); return ' ' })
+    .replace(/\[[^\]\n]*\]\(<?([^)>\n]+)>?\)/g, (_, target: string) => { add(target); return ' ' })
+    .replace(/\b[a-z]+:\/\/\S+/gi, ' ')
+  for (const word of rest.split(/[\s()\[\]{}"']+/)) add(word.replace(/^\*+|\*+$/g, ''))
+  return found.slice(0, 20)
 }
 
 // Heading colours by level, from the theme so light and dark terminals both read well.
@@ -217,9 +260,15 @@ const bookmarks = atom({ plugin: 'file-viewer', key: 'bookmarks' } as const, [] 
 })
 // Which overlays are pinned open: the bookmark list (a click on its icon, or l) and the
 // key list (?). Hovering the icon shows the bookmark list without pinning it.
-const overlays = atom({ plugin: 'file-viewer', key: 'overlays' } as const, { list: false, help: false }, {
-  shape: 'overlays-1',
+const overlays = atom({ plugin: 'file-viewer', key: 'overlays' } as const, { list: false, help: false, raw: false }, {
+  shape: 'overlays-2',
 })
+// The files Claude read or changed in this session, newest first.
+const recent = atom({ plugin: 'file-viewer', key: 'recent' } as const, [] as Touched[], {
+  shape: 'recent-1',
+})
+const RECENT_LENGTH = 8
+const OPEN_BUTTONS = 4
 const HOVER_SCOPE = 'file-viewer-bookmarks'
 
 // The files opened in this session, either side of the one on screen, as a browser keeps them.
@@ -233,6 +282,7 @@ export const cutLeft = (text: string, width: number) =>
   text.length <= width ? text : `…${text.slice(text.length - width + 1)}`
 
 const KEYS = [
+  '- **c** copy the file path (or click it), **r** switch between the raw source and the formatted page',
   '- **[** back to the file before, **]** forward again (the arrows at the top left)',
   '- **b** bookmark or unbookmark this file (the star at the top right)',
   '- **l** show or hide the bookmark list (the bookmark at the top left), **1-9** open bookmark 1 to 9',
@@ -336,7 +386,75 @@ async function toggleBookmark($: EngineInterface, path: string): Promise<string>
   return isMarked ? `Removed the bookmark for ${path}` : `Bookmarked ${path}`
 }
 
+// Remember a file a tool call worked on. A file once changed keeps its mark.
+async function note($: EngineInterface, path: string, isWrite: boolean): Promise<void> {
+  await update($, recent, list => {
+    const before = list.find(f => f.path === path)
+    return [{ path, isWrite: isWrite || (before?.isWrite ?? false) }, ...list.filter(f => f.path !== path)].slice(0, RECENT_LENGTH)
+  })
+}
+
+async function copyText($: EngineInterface, text: string, surface: RenderSurface, said: string): Promise<void> {
+  const done = await $.ui.copy({ text, surface })
+  $.ui.toast(done.isCopied ? said : `Could not copy (${done.reason})`)
+}
+
+async function openInPane($: EngineInterface, path: string): Promise<void> {
+  await update($, overlays, o => ({ ...o, list: false }))
+  const failed = await show($, path)
+  if (failed) $.ui.toast(failed)
+  else await $.ui.open({ id: PANE, title: baseName(path) })
+}
+
 export const register: Register = on => {
+  // Note what Claude reads and changes. The call itself is passed on untouched.
+  on('tool.call', { tool: 'Read' }, async ($, e, next) => {
+    const ran = await next(e)
+    if (ran.deny === undefined && !ran.isError) await note($, e.file_path, false).catch(() => {})
+    return ran
+  })
+  on('tool.call', { tool: 'Write' }, async ($, e, next) => {
+    const ran = await next(e)
+    if (ran.deny === undefined && !ran.isError) await note($, e.file_path, true).catch(() => {})
+    return ran
+  })
+  on('tool.call', { tool: 'Edit' }, async ($, e, next) => {
+    const ran = await next(e)
+    if (ran.deny === undefined && !ran.isError) await note($, e.file_path, true).catch(() => {})
+    return ran
+  })
+
+  // Under a reply that names files, a button for each opens it here. The reply itself is
+  // drawn as ever. Only where a click can land: not outside the fullscreen terminal.
+  on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {
+    const row = await next(e)
+    if (e.viewport?.isFullscreen === false) return row
+    const candidates = pathsIn(e.props.text)
+    if (candidates.length === 0) return row
+    const cwd = await $.session.cwd()
+    const home = candidates.some(c => c.startsWith('~/')) ? await $.env.get('HOME') : undefined
+    const files: string[] = []
+    for (const candidate of candidates) {
+      const path = resolvePath(candidate, cwd, home)
+      if (!path || BINARY_EXT.test(path) || files.includes(path)) continue
+      const isFile = await $.fs.stat(path).then(st => st.kind === 'file', () => false)
+      if (isFile) files.push(path)
+      if (files.length === OPEN_BUTTONS) break
+    }
+    if (files.length === 0) return row
+    const { Box, Button } = $.ui.resolve(e)
+    return (
+      <Box flexDirection="column">
+        {row}
+        <Box flexDirection="row" flexWrap="wrap" paddingLeft={2} columnGap={3}>
+          {files.map(path => (
+            <Button key={`open:${path}`} plain dimColor label={`↗ ${baseName(path)}`} onPress={() => openInPane($, path)} />
+          ))}
+        </Box>
+      </Box>
+    )
+  })
+
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'view',
@@ -375,7 +493,8 @@ export const register: Register = on => {
     const home = isHomeRelative(typed) ? await $.env.get('HOME') : undefined
     const asked = resolvePath(typed, cwd, home)
     const current = await read($, viewed)
-    let path = asked || current.path
+    // With nothing typed and nothing viewed yet, the file Claude touched last.
+    let path = asked || current.path || (await read($, recent))[0]?.path || ''
     if (!path) return { text: 'Usage: /view path/to/file' }
     // A path copied from a sentence often brings its full stop or comma along.
     const trimmed = path.replace(/[.,;:]+$/, '')
@@ -404,12 +523,11 @@ export const register: Register = on => {
     const marks = await read($, bookmarks)
     const pinned = await read($, overlays)
     const isMarked = marks.includes(path)
-    const open = async (target: string) => {
-      await update($, overlays, o => ({ ...o, list: false }))
-      const failed = await show($, target)
-      if (failed) $.ui.toast(failed)
-      else await $.ui.open({ id: PANE, title: baseName(target) })
-    }
+    const open = (target: string) => openInPane($, target)
+    const touched = await read($, recent)
+    const isMarkdown = /\.(md|markdown|txt)$/i.test(path)
+    const copyPath = (surface: RenderSurface) => copyText($, path, surface, `Copied the path: ${baseName(path)}`)
+    const toggleRaw = () => update($, overlays, o => ({ ...o, raw: !o.raw }))
     const toggleList = () => update($, overlays, o => ({ ...o, list: !o.list }))
     const toggleHelp = () => update($, overlays, o => ({ ...o, help: !o.help }))
     const toggleMark = () => toggleBookmark($, path)
@@ -448,25 +566,46 @@ export const register: Register = on => {
           {chip('close-chip', '✕', () => $.ui.close({ id: PANE }))}
         </Box>
       </Box>
-      <Box key="path" paddingX={1}><Text dimColor>{cutLeft(path, columns - 4)}</Text></Box>
+      <Box key="path" flexDirection="row" justifyContent="space-between" paddingX={1}>
+        <Button key="copy-path" plain dimColor label={cutLeft(path, columns - 18)} onPress={press => copyPath(press.surface)} />
+        {isMarkdown && <Button key="raw" plain dimColor label={pinned.raw ? 'formatted' : 'raw'} onPress={toggleRaw} />}
+      </Box>
       </Box>
     )
     const labels = bookmarkLabels(marks, 40).map((l, k) => (k < 9 ? l : `   ${l}`))
     // The list is drawn over the document, and only the cells it writes cover what is
     // under it: so every row is padded with spaces to one width, instead of Box padding.
     const EMPTY = 'No bookmarks yet: ☆ or b adds this file.'
-    const inner = Math.max(EMPTY.length * (marks.length === 0 ? 1 : 0), ...labels.map(l => l.length + 3))
+    // Below the bookmarks, what Claude touched, the changed ones marked.
+    const names = bookmarkLabels(touched.map(f => f.path), 38)
+    const touchedLabels = touched.map((f, k) => `${f.isWrite ? '✎ ' : '  '}${names[k] ?? baseName(f.path)}`)
+    const TOUCHED = 'Claude touched'
+    const inner = Math.max(
+      EMPTY.length * (marks.length === 0 ? 1 : 0),
+      TOUCHED.length * (touched.length > 0 ? 1 : 0),
+      ...labels.map(l => l.length + 3),
+      ...touchedLabels.map(l => l.length + 2),
+    )
     const list = (
       <Box key="bm-list" position="absolute" top={1} left={0} flexDirection="column"
         borderStyle="round" borderDimColor
         {...(pinned.list ? { display: 'flex' } : { display: 'none', hover: { scope: HOVER_SCOPE, display: 'flex' } })}>
-        {marks.length === 0 && <Text dimColor>{` ${EMPTY} `}</Text>}
+        {marks.length === 0 && <Text dimColor>{` ${EMPTY.padEnd(inner - 2)} `}</Text>}
         {marks.map((p, k) => (
           <Box key={`bmrow:${p}`} flexDirection="row">
             <Text> </Text>
             <Button key={`bm:${p}`} plain dimColor={p !== path} hover={{ bold: true }}
               hotkey={k < 9 ? String(k + 1) : undefined}
               label={(labels[k] ?? baseName(p)).padEnd(inner - 3)} onPress={() => open(p)} />
+            <Text> </Text>
+          </Box>
+        ))}
+        {touched.length > 0 && <Text dimColor>{` ${TOUCHED}`.padEnd(inner)}</Text>}
+        {touched.map((f, k) => (
+          <Box key={`recentrow:${f.path}`} flexDirection="row">
+            <Text> </Text>
+            <Button key={`recent:${f.path}`} plain dimColor={f.path !== path} hover={{ bold: true }}
+              label={(touchedLabels[k] ?? baseName(f.path)).padEnd(inner - 2)} onPress={() => open(f.path)} />
             <Text> </Text>
           </Box>
         ))}
@@ -479,6 +618,8 @@ export const register: Register = on => {
         <Button key="key-bookmark" plain hotkey="b" label="bookmark" onPress={toggleMark} />
         <Button key="key-bookmarks" plain hotkey="l" label="bookmarks" onPress={toggleList} />
         <Button key="key-help" plain hotkey="?" label="keys" onPress={toggleHelp} />
+        <Button key="key-copy-path" plain hotkey="c" label="copy path" onPress={press => copyPath(press.surface)} />
+        <Button key="key-raw" plain hotkey="r" label="raw" onPress={toggleRaw} />
         <Button key="key-back" plain hotkey="[" label="back" onPress={goBack} />
         <Button key="key-forward" plain hotkey="]" label="forward" onPress={goForward} />
         <Button key="close" plain hotkey="q" label="close" onPress={() => $.ui.close({ id: PANE })} />
@@ -535,10 +676,9 @@ export const register: Register = on => {
     // A long file is only read in part, so its estimate comes from the size of the whole file.
     const tokens = formatTokens(size > MAX_BYTES ? size : Array.from(body).length)
     const footer = <Text dimColor>{formatSize(size)} · {chars} · {tokens} · modified {when}</Text>
-    const isMarkdown = /\.(md|markdown|txt)$/i.test(path)
     // What the document has: the pane less its edge and the padding.
     const width = columns - 4
-    if (!isMarkdown) return frame(cutNote, <Markdown text={'```\n' + body + '\n```'} />, footer)
+    if (!isMarkdown || pinned.raw) return frame(cutNote, <Markdown text={fenced(body)} />, footer)
 
     const drawTable = (head: string[], rows: string[][], n: number) => {
       const natural = head.map((h, k) => Math.max(plain(h).length, ...rows.map(r => plain(r[k] ?? '').length)))
@@ -547,10 +687,7 @@ export const register: Register = on => {
       const line = '─'.repeat(Math.min(width, w.reduce((a, b) => a + b, 0) + 3 * (w.length - 1)))
       // Terminal selection takes whole screen lines, so a cell that wraps cannot be selected
       // alone. Each body cell is a plain Button instead: a click copies just its text.
-      const copyCell = async (text: string, surface: RenderSurface) => {
-        const done = await $.ui.copy({ text, surface })
-        $.ui.toast(done.isCopied ? `Copied: ${preview(text)}` : `Could not copy (${done.reason})`)
-      }
+      const copyCell = (text: string, surface: RenderSurface) => copyText($, text, surface, `Copied: ${preview(text)}`)
       const row = (r: string[], isHead: boolean, key: string, q: number) => (
         <Box key={key} flexDirection="row">
           {w.map((cw, k) => {
@@ -580,8 +717,22 @@ export const register: Register = on => {
       )
     }
 
+    let blocks = 0
+    // A code block gets its own copy button: the code alone, with none of the pane's indent.
+    const drawCode = (text: string, code: string, n: number) => {
+      const key = `code:${blocks++}`
+      return (
+        <Box key={`c${n}`} flexDirection="column" marginTop={1}>
+          <Box flexDirection="row" justifyContent="flex-end">
+            <Button key={key} plain dimColor label="⧉ copy" onPress={press => copyText($, code, press.surface, `Copied: ${preview(code.split('\n')[0] ?? '')}`)} />
+          </Box>
+          <Markdown text={text} />
+        </Box>
+      )
+    }
     const content = segments(body).map((seg, n) =>
       seg.kind === 'md' ? <Markdown key={`m${n}`} text={seg.text} />
+      : seg.kind === 'code' ? drawCode(seg.text, seg.code, n)
       : seg.kind === 'heading'
         ? <Box key={`h${n}`} marginTop={n === 0 ? 0 : 1}><Text bold color={headingColor(seg.level)} underline={seg.level === 1}>{plain(seg.text)}</Text></Box>
         : drawTable(seg.head, seg.rows, n),
