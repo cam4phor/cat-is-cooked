@@ -36,13 +36,17 @@ claude plugin install file-viewer --marketplace cam4phor/cat-is-cooked
 - Tables that are too wide for the pane are redrawn as wrapped columns, or as a stacked list if even that does not fit.
 - Click a table cell to copy just that cell's text (a toast confirms it). Selecting with the mouse takes whole screen lines, so it would also take the neighbouring columns of a wrapped cell.
 - Bookmarks: the star at the top right of the pane (or `b`) adds or removes the current file; filled means bookmarked. Hover the bookmark icon at the top left to see the list (the entry under the pointer goes bold); click one to open it. A click on the icon (or `l`) keeps the list open. Bookmarks are kept across sessions; `/view --bookmark` toggles the current file too.
-- Keys, while the pane has the keyboard (click an empty part of it; Esc goes back to the prompt): `b` bookmark, `l` bookmark list, `1`-`9` open a bookmark, `q` close, `?` show the keys. The arrows, PageUp/PageDown and Home/End scroll; Tab walks the table cells and Enter copies one. Letters typed at the prompt stay in the prompt.
+- Keys, while the pane has the keyboard (click an empty part of it; Esc goes back to the prompt): `o` outline, `/` find, `n`/`p` next/previous match, `b` bookmark, `l` bookmark list, `1`-`9` open a bookmark, `q` close, `?` show the keys. The arrows, PageUp/PageDown and Home/End scroll; Tab walks the table cells and Enter copies one. Letters typed at the prompt stay in the prompt.
 - `/view --close` closes the pane; `/view` with no path reopens the last file.
 - Paths may be relative to the session's folder, start with `~`, be written as an `@path` mention, or be quoted (`/view "My Notes/plan.md"`) when they hold spaces.
 
 - Under a reply of Claude's that names a file, a `↗` button opens it in the pane (fullscreen layout).
 - Hovering the bookmark button also lists the files Claude read or changed (`✎`) in this session. `/view` with no path opens the latest one if you haven't viewed anything yet.
 - Each code block has a `⧉ copy` button. Click the path (or press `c`) to copy it. `raw` (or `r`) shows the source. Task lists show as `☐` and `☑`.
+- **Outline**: `≡` (or `o`) lists every heading with a rough token size for its section. Click one to jump to it.
+- **Find**: `⌕` (or `/`) opens a find bar. Type, then Enter (or `n`) goes to the next matching line and `p` to the one before. The match is shown above its paragraph with its line number.
+- **Sections**: hover a heading for `⧉ copy`, which copies the whole section as written in Markdown, and `@ ask`, which puts `path:lines (section "…")` in your prompt for you to finish. `@ ask` on the path row does the same for the whole file.
+- **Changes**: when a Markdown file changes after you open it (Claude edited it, say), a green bar marks each new or changed paragraph. The footer counts them: `↓ next` visits each one and `✓ seen` clears the marks. This is kept for the session only.
 
 `←` and `→` (or `[` and `]`) go back and forward through the files you opened in this session. The buttons on the top row are padded so they are easy to click; their symbols are as big as your terminal font. Bookmarks are shared by all your sessions; an open pane catches up within a couple of seconds.
 
