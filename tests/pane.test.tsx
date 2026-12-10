@@ -1,4 +1,4 @@
-import { openHistory, anchorLine, calloutOf, memoryPage, tilde, VERSION, around, asText, blockIndex, groupReplies, linksIn, slug, splitTarget, targetsIn, changesSince, columnWidths, cutLeft, findLines, formatSize, formatTime, resolvePath, sectionEnd, segments, shortTokens } from '../hooks/register'
+import { groupTargets, openHistory, anchorLine, calloutOf, memoryPage, tilde, VERSION, around, asText, blockIndex, groupReplies, linksIn, slug, splitTarget, targetsIn, changesSince, columnWidths, cutLeft, findLines, formatSize, formatTime, resolvePath, sectionEnd, segments, shortTokens } from '../hooks/register'
 import { expect, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
@@ -1212,4 +1212,78 @@ test('a fork from an odd id in the file is not followed', async ($, on) => {
   expect(await ui.find({ type: 'Markdown', text: /sneaky/ })).toBeDefined()
   await ui.unmount()
   expect(Object.keys(reads)).toEqual(['/p/s2.jsonl'])
+})
+
+test('groupTargets takes files and patterns, not folders', () => {
+  const got = groupTargets([
+    { tool: 'Read', input: { file_path: '/a/x.ts' } },
+    { tool: 'Read', input: { file_path: '/a/x.ts' } },
+    { tool: 'NotebookEdit', input: { notebook_path: '/a/n.ipynb' } },
+    { tool: 'Grep', input: { pattern: 'foo', path: '/a/src' } },
+    { tool: 'Glob', input: { pattern: '**/*.md', path: '/a/docs' } },
+    { tool: 'Bash', input: { command: 'ls', pattern: 'no' } },
+    { tool: 'Read', input: null },
+  ])
+  expect(got).toEqual({ files: ['/a/x.ts', '/a/n.ipynb'], patterns: ['foo', '**/*.md'] })
+})
+
+const groupOf = ($: any, calls: unknown[], extra: Record<string, unknown> = {}, isFullscreen = true) => $.ui.mount({
+  plugin: 'file-viewer', component: 'ToolGroup', requestId: 'g1', surface: 'terminal',
+  props: { calls, isActive: false, isExpanded: false, ...extra }, viewport: { columns: 120, rows: 40, isFullscreen },
+} as never)
+
+test('a folded row lists its files as buttons that open them', async ($, on) => {
+  const paths = Array.from({ length: 8 }, (_, k) => `/w/d${k}/f${k}.ts`)
+  seat(on, Object.fromEntries(paths.map(p => [p, 'x'])))
+  on('session.cwd', () => ({ value: '/w' }))
+  on('ui.render', ($$, e) => { const { Text } = $$.ui.resolve(e); return <Text>Read 8 files</Text> })
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  const calls = [...paths.map(file_path => ({ tool: 'Read', input: { file_path }, isRunning: false })),
+    { tool: 'Grep', input: { pattern: 'needle' }, isRunning: false }]
+  const ui = await groupOf($, calls)
+  expect(await ui.find({ type: 'Text', text: /Read 8 files/ })).toBeDefined()
+  for (let k = 0; k < 6; k++) expect(String((await ui.find({ key: `grp:${k}` }))?.props.label)).toBe(`↗ f${k}.ts`)
+  expect(await ui.find({ key: 'grp:6' })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /\+2 more/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /needle/ })).toBeDefined()
+  await ui.press({ key: 'grp:0' })
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await pane.find({ key: 'copy-path' }))?.props.label).toBe('/w/d0/f0.ts')
+})
+
+test('files that share a name show their folder, and a relative path is under the session folder', async ($, on) => {
+  seat(on, { '/w/a/index.ts': 'x', '/w/b/index.ts': 'x', '/w/src/z.ts': 'x' })
+  on('session.cwd', () => ({ value: '/w' }))
+  on('ui.render', ($$, e) => { const { Text } = $$.ui.resolve(e); return <Text>row</Text> })
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  const ui = await groupOf($, ['/w/a/index.ts', '/w/b/index.ts', 'src/z.ts'].map(file_path => ({ tool: 'Read', input: { file_path }, isRunning: false })))
+  expect(String((await ui.find({ key: 'grp:0' }))?.props.label)).toBe('↗ a/index.ts')
+  expect(String((await ui.find({ key: 'grp:1' }))?.props.label)).toBe('↗ b/index.ts')
+  expect(String((await ui.find({ key: 'grp:2' }))?.props.label)).toBe('↗ z.ts')
+  await ui.press({ key: 'grp:2' })
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await pane.find({ key: 'copy-path' }))?.props.label).toBe('/w/src/z.ts')
+})
+
+test('outside fullscreen the names show as text', async ($, on) => {
+  seat(on, {})
+  on('session.cwd', () => ({ value: '/w' }))
+  on('ui.render', ($$, e) => { const { Text } = $$.ui.resolve(e); return <Text>row</Text> })
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  const ui = await groupOf($, [{ tool: 'Read', input: { file_path: '/w/a.ts' }, isRunning: false }, { tool: 'Glob', input: { pattern: '*.md' }, isRunning: false }], {}, false)
+  expect(await ui.find({ key: 'grp:0' })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /a\.ts/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /\*\.md/ })).toBeDefined()
+})
+
+test('an expanded group is left alone', async ($, on) => {
+  seat(on, {})
+  on('ui.render', ($$, e) => { const { Text } = $$.ui.resolve(e); return <Text>row</Text> })
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  const calls = [{ tool: 'Read', input: { file_path: '/w/a.ts' }, isRunning: false }]
+  const open = await groupOf($, calls, { isExpanded: true })
+  expect(await open.find({ key: 'grp:0' })).toBeUndefined()
+  await open.unmount()
+  const none = await groupOf($, [{ tool: 'Bash', input: { command: 'ls' }, isRunning: false }])
+  expect(await none.find({ key: 'grp:0' })).toBeUndefined()
 })

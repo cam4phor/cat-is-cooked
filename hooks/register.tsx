@@ -582,6 +582,7 @@ const recent = atom({ plugin: 'file-viewer', key: 'recent' } as const, [] as Tou
 })
 const RECENT_LENGTH = 8
 const OPEN_BUTTONS = 4
+const GROUP_BUTTONS = 6
 const HOVER_SCOPE = 'file-viewer-bookmarks'
 
 // The files opened in this session, either side of the one on screen, as a browser keeps them.
@@ -1227,6 +1228,36 @@ async function openPage($: EngineInterface, page: string): Promise<void> {
 // its plans do.
 const isOwnFile = (path: string) => /\/\.claude\//.test(path) && !/\/\.claude\/plans\//.test(path)
 
+// The files and search patterns a group of tool calls holds. A file is a call's
+// "file_path" or "notebook_path"; "path" is not used, since on Grep and Glob it is a folder.
+export function groupTargets(calls: ReadonlyArray<{ tool: string; input: unknown }>): { files: string[]; patterns: string[] } {
+  const files: string[] = []
+  const patterns: string[] = []
+  for (const { tool, input } of calls) {
+    if (!input || typeof input !== 'object') continue
+    const i = input as Record<string, unknown>
+    for (const key of ['file_path', 'notebook_path']) {
+      const f = i[key]
+      if (typeof f === 'string' && f && !files.includes(f)) files.push(f)
+    }
+    const pattern = i.pattern
+    if ((tool === 'Glob' || tool === 'Grep') && typeof pattern === 'string' && pattern && !patterns.includes(pattern)) patterns.push(pattern)
+  }
+  return { files, patterns }
+}
+
+// Labels for paths: the base name, with the parent folder added where two share one.
+const groupLabels = (paths: string[]): string[] => {
+  const count = new Map<string, number>()
+  for (const p of paths) count.set(baseName(p), (count.get(baseName(p)) ?? 0) + 1)
+  return paths.map(p => {
+    const name = baseName(p)
+    if ((count.get(name) ?? 0) < 2) return name
+    const parent = p.split('/').filter(Boolean).slice(-2, -1)[0]
+    return parent ? `${clean(parent)}/${name}` : name
+  })
+}
+
 async function openInPane($: EngineInterface, path: string, where: { line?: number; anchor?: string } = {}): Promise<void> {
   const failed = await openAt($, path, where)
   if (failed) $.ui.toast(failed)
@@ -1297,6 +1328,44 @@ export const register: Register = on => {
             <Button key={`open:${path}`} plain dimColor label={`↗ ${baseName(path)}${line ? `:${line}` : anchor ? `#${clean(anchor)}` : ''}`}
               onPress={() => openInPane($, path, { line, anchor })} />
           ))}
+        </Box>
+      </Box>
+    )
+  })
+
+  // Under a folded run of tool calls ("Read 3 files"), which files and patterns it holds.
+  // Buttons where a click can land, dim text elsewhere. Nothing here touches the disk.
+  on('ui.render', { component: 'ToolGroup' }, async ($, e, next) => {
+    const row = await next(e)
+    if (e.props.isExpanded) return row
+    const { files, patterns } = groupTargets(e.props.calls)
+    if (files.length === 0 && patterns.length === 0) return row
+    const { Box, Text, Button } = $.ui.resolve(e)
+    const shown = files.slice(0, GROUP_BUTTONS)
+    const more = files.length - shown.length
+    const patternText = clean(patterns.join('  '))
+    if (e.viewport?.isFullscreen === false) {
+      const line = [...groupLabels(shown), ...(more > 0 ? [`+${more} more`] : []), ...(patternText ? [patternText] : [])].join('  ')
+      return (
+        <Box flexDirection="column">
+          {row}
+          <Box paddingLeft={2}><Text dimColor>{line}</Text></Box>
+        </Box>
+      )
+    }
+    const cwd = shown.some(f => !f.startsWith('/')) ? await $.session.cwd() : '/'
+    const paths = shown.map(f => resolvePath(f, cwd, undefined))
+    const labels = groupLabels(paths)
+    return (
+      <Box flexDirection="column">
+        {row}
+        <Box flexDirection="row" flexWrap="wrap" paddingLeft={2} columnGap={3}>
+          {paths.map((path, k) => (
+            <Button key={`grp:${k}`} plain dimColor label={`↗ ${labels[k]}`}
+              onPress={() => { openInPane($, path).catch(() => {}) }} />
+          ))}
+          {more > 0 ? <Text dimColor>{`+${more} more`}</Text> : null}
+          {patternText ? <Text dimColor>{patternText}</Text> : null}
         </Box>
       </Box>
     )
