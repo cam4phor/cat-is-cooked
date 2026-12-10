@@ -745,3 +745,19 @@ test('a file opens at path:line or path#heading, and its links lead on', async (
   expect(JSON.stringify(await $.command.run({ command: 'view', args: '/x/a.md#nope', ...typed }))).toContain('No heading')
   await ui.unmount()
 })
+
+test('a file with terminal escapes, Windows line ends or a broken link still draws, cleaned', async ($, on) => {
+  const files: Record<string, string> = {
+    '/x/a.log': 'plain\n\u001b[31mred\u001b[0m line\n\u001b]0;title\u0007done\u0001',
+    '/x/b.md': '# Title\r\n\r\nline one\r\nline two\r\n\r\nSee [x](%E0%A4%A.md) and [y](#%E0%A4%A).',
+  }
+  seat(on, files)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.log', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ key: 'doc' }))?.text).toBe('```\nplain\nred line\ndone�\n```')
+  await $.command.run({ command: 'view', args: '/x/b.md', ...typed })
+  expect((await ui.find({ key: 'doc' }))?.text).toContain('line one\nline two')
+  expect((await ui.find({ key: 'doc' }))?.text).not.toContain('\r')
+  await ui.unmount()
+})

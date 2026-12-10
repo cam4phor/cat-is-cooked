@@ -11,9 +11,25 @@ const viewed = atom({ plugin: 'file-viewer', key: 'viewed' } as const, { path: '
 
 const cells = (line: string) =>
   line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim())
-const isSep = (line: string) => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(line)
+const isSep = (line: string) => line.length < 4000 && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(line)
 const plain = (t: string) => t.replace(/\*\*|`/g, '')
 const lineAt = (lines: string[], i: number) => lines[i] ?? ''
+
+// Text safe to draw: terminal escape sequences (colours in a log, a title change) are
+// taken out, Windows line ends become plain ones, and any other control character shows
+// as U+FFFD. The engine refuses a drawing that holds one, which would blank the pane, and a
+// file's own escapes must never reach the terminal.
+export const clean = (text: string) => text
+  .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '')
+  .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)?/g, '')
+  .replace(/\u001b[@-Z\\-_]?/g, '')
+  .replace(/\r\n?/g, '\n')
+  .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '\ufffd')
+
+// "%20" and the like in a link, or the text as it is when it is not valid escaping.
+export const decoded = (text: string) => {
+  try { return decodeURIComponent(text) } catch { return text }
+}
 
 // A markdown table starting at line i: its header cells, its rows, and the index of
 // the first line after it. Undefined when line i does not start a table.
@@ -217,7 +233,7 @@ export const groupReplies = (messages: readonly Message[]): { uuid: string; text
     }
     if (!m.text.trim()) continue
     if (!open) open = { uuid: m.uuid ?? `reply-${out.length}`, parts: [] }
-    open.parts.push(m.text.trim())
+    open.parts.push(clean(m.text.trim()))
   }
   close()
   return out
@@ -265,7 +281,7 @@ export const splitTarget = (raw: string): { path: string; line?: number; anchor?
   const lined = /^(.*?)(?::(\d+)(?:[-:]\d+)?|#L(\d+)(?:-L?\d+)?)$/.exec(raw)
   if (lined && lined[1]) return { path: lined[1], line: Number(lined[2] ?? lined[3]) }
   const anchored = /^(.*?\.[A-Za-z0-9]{1,8})#([^#\s]+)$/.exec(raw)
-  if (anchored && anchored[1]) return { path: anchored[1], anchor: decodeURIComponent(anchored[2] ?? '') }
+  if (anchored && anchored[1]) return { path: anchored[1], anchor: decoded(anchored[2] ?? '') }
   return { path: raw }
 }
 
@@ -273,7 +289,8 @@ export const splitTarget = (raw: string): { path: string; line?: number; anchor?
 // (relative or absolute, with any #anchor) or a heading here (#anchor). Web links are left.
 export const linksIn = (text: string): { label: string; target: string }[] => {
   const found: { label: string; target: string }[] = []
-  for (const m of text.matchAll(/(?<!!)\[([^\]\n]+)\]\(<?([^)>\s]+)>?(?:\s+"[^"]*")?\)/g)) {
+  // Lengths are capped so a long run of "[a](" cannot make the search slow.
+  for (const m of text.matchAll(/(?<!!)\[([^\]\n]{1,500})\]\(<?([^)>\s]{1,2048})>?(?:\s+"[^"\n]{0,500}")?\)/g)) {
     const target = m[2] ?? ''
     if (!target || /^[a-z][a-z0-9+.-]*:/i.test(target) || target.startsWith('//')) continue
     if (!found.some(f => f.target === target)) found.push({ label: plain(m[1] ?? target), target })
@@ -314,7 +331,7 @@ export const targetsIn = (text: string): { path: string; line?: number; anchor?:
   const prose = text.replace(/^ *(`{3,}|~{3,})[\s\S]*?^ *\1 *$/gm, ' ')
   const rest = prose
     .replace(/`([^`\n]+)`/g, (_, inside: string) => { add(inside); return ' ' })
-    .replace(/\[[^\]\n]*\]\(<?([^)>\n]+)>?\)/g, (_, target: string) => { add(target); return ' ' })
+    .replace(/\[[^\]\n]{0,500}\]\(<?([^)>\n]{1,2048})>?\)/g, (_, target: string) => { add(target); return ' ' })
     .replace(/\b[a-z]+:\/\/\S+/gi, ' ')
   for (const word of rest.split(/[\s()\[\]{}"']+/)) add(word.replace(/^\*+|\*+$/g, ''))
   return found.slice(0, 20)
@@ -350,7 +367,7 @@ export const columnWidths = (natural: number[], width: number, floor = 8): numbe
   return w
 }
 
-const baseName = (p: string) => p.split('/').pop() || p
+const baseName = (p: string) => clean(p.split('/').pop() || p)
 
 // Fold "." and ".." out of an absolute path.
 const normalise = (p: string): string => {
@@ -515,7 +532,7 @@ const KEYS = [
 // Names for the list: the file name, or with its folders where two files share a name,
 // cut from the left to fit `width` so the end of the name stays readable.
 export const bookmarkLabels = (paths: string[], width: number): string[] =>
-  paths.map(p => {
+  paths.map(clean).map((p, _, paths) => {
     const parts = p.split('/').filter(Boolean)
     let depth = 1
     const tailOf = (q: string, d: number) => q.split('/').filter(Boolean).slice(-d).join('/')
@@ -540,9 +557,11 @@ const isMarkdownPath = (p: string) => /\.(md|markdown|txt)$/i.test(p)
 // The text the pane draws: the whole file, or its end when it is too long.
 async function readBody($: EngineInterface, path: string) {
   const { size, mtimeMs } = await $.fs.stat(path)
-  const body = size > MAX_BYTES
+  const read = size > MAX_BYTES
     ? tail(await $.fs.read(path, { as: 'text', offset: size - MAX_BYTES, length: MAX_BYTES }))
     : await $.fs.read(path)
+  // A NUL marks a binary file: keep it for that test; everything else is made safe to draw.
+  const body = looksBinary(read) ? read : clean(read)
   return { size, mtimeMs, body }
 }
 
@@ -749,7 +768,7 @@ export const register: Register = on => {
         {row}
         <Box flexDirection="row" flexWrap="wrap" paddingLeft={2} columnGap={3}>
           {files.map(({ path, line, anchor }) => (
-            <Button key={`open:${path}`} plain dimColor label={`↗ ${baseName(path)}${line ? `:${line}` : anchor ? `#${anchor}` : ''}`}
+            <Button key={`open:${path}`} plain dimColor label={`↗ ${baseName(path)}${line ? `:${line}` : anchor ? `#${clean(anchor)}` : ''}`}
               onPress={() => openInPane($, path, { line, anchor })} />
           ))}
         </Box>
@@ -949,7 +968,7 @@ export const register: Register = on => {
         </Box>
       ) : (
       <Box key="path" flexDirection="row" justifyContent="space-between" paddingX={1}>
-        <Button key="copy-path" plain dimColor label={cutLeft(path, columns - 26)} onPress={press => copyPath(press.surface)} />
+        <Button key="copy-path" plain dimColor label={cutLeft(clean(path), columns - 26)} onPress={press => copyPath(press.surface)} />
         <Box flexDirection="row" columnGap={2}>
           <Button key="ask-file" plain dimColor label="@ ask" onPress={() => ask(`${path} `)} />
           {isMarkdown && <Button key="raw" plain dimColor label={pinned.raw ? 'formatted' : 'raw'} onPress={toggleRaw} />}
@@ -1001,7 +1020,7 @@ export const register: Register = on => {
       ? <Box borderStyle="round" borderDimColor paddingX={1} marginTop={1}><Markdown key="help-list" text={KEYS} /></Box>
       : null
 
-    const binary = <Text dimColor>{path}: a binary file (an image, archive or the like); the pane shows text only.</Text>
+    const binary = <Text dimColor>{clean(path)}: a binary file (an image, archive or the like); the pane shows text only.</Text>
     const bare = (content: RenderChildren) => (
       <Box flexDirection="column">
         {header}
@@ -1021,7 +1040,7 @@ export const register: Register = on => {
     } else try {
       ;({ size, mtimeMs, body } = await readBody($, path))
     } catch {
-      return bare(<Text dimColor>File not found: {path}</Text>)
+      return bare(<Text dimColor>File not found: {clean(path)}</Text>)
     }
     if (looksBinary(body)) return bare(binary)
     const isCut = size > MAX_BYTES
@@ -1276,14 +1295,14 @@ export const register: Register = on => {
       for (const [k, link] of linksIn(seg.text).entries()) {
         const [file = '', anchor] = link.target.split('#')
         if (!file) {
-          const to = headLine.get(decodeURIComponent(anchor ?? '').toLowerCase())
+          const to = headLine.get(decoded(anchor ?? '').toLowerCase())
           if (to !== undefined) row.push({ label: `↓ ${link.label}`, key: `link:${n}:${k}`, go: () => jump(`b${to}`, 'start') })
           continue
         }
-        const target = resolvePath(decodeURIComponent(file), base, undefined)
+        const target = resolvePath(decoded(file), base, undefined)
         if (BINARY_EXT.test(target)) continue
         if (!(await $.fs.stat(target).then(st => st.kind === 'file', () => false))) continue
-        row.push({ label: `↗ ${link.label}`, key: `link:${n}:${k}`, go: () => openInPane($, target, anchor ? { anchor: decodeURIComponent(anchor) } : {}) })
+        row.push({ label: `↗ ${link.label}`, key: `link:${n}:${k}`, go: () => openInPane($, target, anchor ? { anchor: decoded(anchor) } : {}) })
       }
       if (row.length) hops.set(n, row)
     }
