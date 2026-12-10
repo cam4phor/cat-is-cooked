@@ -10,6 +10,8 @@ export type Seen = Record<string, string[]>
 export type ReplyAt = { uuid: string }
 // Where to land in a file opened as path:line or path#heading; line -1 for none.
 export type Goto = { path: string; line: number }
+// An instruction file the session loaded: where, which tier, who imported it, its size as loaded.
+export type Instruction = { path: string; kind: string; parent?: string; loadedChars: number }
 
 declare module 'claude-code' {
   interface PluginState {
@@ -24,6 +26,7 @@ declare module 'claude-code' {
       replyAt: Shaped<ReplyAt>
       replyTick: Shaped<number>
       goto: Shaped<Goto>
+      instructions: Shaped<Instruction[]>
     }
   }
 }

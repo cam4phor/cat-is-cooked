@@ -1,0 +1,51 @@
+# Changelog
+
+What each version of `file-viewer` added. After an update, the first session shows a one-line note of what is new; `/view --help` lists everything.
+
+## 0.8.0 (2026-12-10)
+- Code and other text files show with syntax colours and line numbers.
+- `f` (or `/view --full`) gives the pane the whole window; Esc goes back.
+- A new Markdown file Claude writes opens in the pane by itself. `/view --follow` turns this off or on.
+- `/view --memory` lists the instruction files the session loaded, with sizes, and warns when one was only partly loaded.
+- Front matter shows as a small box; `> [!NOTE]`-style callouts as coloured boxes.
+- A link to a missing file shows as `✗ name (missing)`.
+- `/view --help` lists every feature, key and flag.
+
+## 0.7.0 (2026-12-10)
+- `❝` (or `/view --reply`) reads Claude's replies in the pane; `‹` `›` step through them.
+- When Claude asks you a question, the pane shows the reply the question dialog can hide. `/view --questions` toggles it.
+- `⧉ text` copies a section or reply as plain text with its paragraphs joined.
+- `/view file.md:40` and `/view file.md#heading` open at that spot, marked `▶`.
+- Links in a file open in the pane (`↗` another file, `↓` a heading).
+- Security: escape codes and control characters are cleaned before drawing; broken links and crafted files no longer blank or slow the pane.
+
+## 0.6.1 (2026-12-10)
+- Fixed: the outline blanked the pane on files with many headings, and a clicked `⌕` did not take the keyboard.
+
+## 0.6.0 (2026-12-09)
+- `≡` (or `o`) outline with each section's size in tokens.
+- `⌕` (or `/`) find, with `n` and `p` for next and previous.
+- Hover a heading to copy its section or `@ ask` about it.
+- A green bar marks paragraphs changed since you opened the file.
+
+## 0.5.0 (2026-12-09)
+- `⧉ copy` on every code block; click the path (or `c`) to copy it; `raw` (or `r`) shows the source.
+- Task lists show as `☐` and `☑`.
+- `↗` buttons under Claude's replies open the files they name.
+- The bookmark list also shows the files Claude read or changed this session.
+
+## 0.4.0 – 0.4.1 (2026-12-08)
+- `←` `→` (or `[` `]`) go back and forward through the files you opened.
+- The file name has its own row under the buttons.
+
+## 0.3.0 – 0.3.1 (2026-12-07 – 2026-12-08)
+- Bookmarks (`☆`, `b`, `l`, `1`-`9`), kept in step across sessions.
+- Coloured headings, keyboard shortcuts (`?` lists them), padded top-row buttons and a close button.
+- Click a table cell to copy it.
+- The footer counts characters and rough tokens, and shows the date in your system's format on macOS.
+
+## 0.2.0 (2026-12-07)
+- `/view <path>` shows a file beside the chat and redraws it when it changes.
+- Relative, `~`, `@` and quoted paths; `/view --close`.
+- Images and binary files show a message instead of their bytes; a long file shows its end.
+- A footer with the file's size and modified time.

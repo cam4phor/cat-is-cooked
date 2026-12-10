@@ -1,4 +1,4 @@
-import { anchorLine, around, asText, blockIndex, groupReplies, linksIn, slug, splitTarget, targetsIn, changesSince, columnWidths, cutLeft, findLines, formatSize, formatTime, resolvePath, sectionEnd, segments, shortTokens } from '../hooks/register'
+import { anchorLine, calloutOf, memoryPage, VERSION, around, asText, blockIndex, groupReplies, linksIn, slug, splitTarget, targetsIn, changesSince, columnWidths, cutLeft, findLines, formatSize, formatTime, resolvePath, sectionEnd, segments, shortTokens } from '../hooks/register'
 import { expect, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
@@ -124,8 +124,10 @@ test('a file too long to draw shows its last whole lines', async ($, on) => {
   await $.command.run({ command: 'view', args: '/x/big.log', ...typed })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(ranges).toEqual([[105000, 95000]])
-  const md = (await ui.find({ type: 'Markdown' }))?.text ?? ''
+  const md = (await ui.find({ key: 'doc' }))?.text ?? ''
   expect(md).toContain('the newest line')
+  // Only the end is shown, so its lines are not numbered as if it were the start.
+  expect((await ui.find({ type: 'Code' }))?.props.startLine).toBeUndefined()
   expect(md).not.toContain('half a line')
   expect((await ui.find({ type: 'Text', text: /showing the last/ }))?.text).toContain('92.8 KB of 195.3 KB')
   expect((await ui.find({ type: 'Text', text: /modified/ }))?.text).toMatch(/· 22 characters shown · ~[\d,]{5,} tokens ·/)
@@ -227,7 +229,7 @@ test('bookmarks: a star toggles the current file, a hover-revealed list opens on
   const saved: unknown[] = []
   let kept: unknown = ['/x/docs/plan.md', '/y/docs/plan.md']
   on('store.get', (_, e) => ({ value: e.key === 'bookmarks' ? kept : undefined }))
-  on('store.set', (_, e) => { kept = e.value; saved.push(e.value); return { value: undefined } })
+  on('store.set', (_, e) => { if (e.key === 'bookmarks') { kept = e.value; saved.push(e.value) } return { value: undefined } })
   seat(on, { '/x/a.md': '# A file', '/x/docs/plan.md': '# Plan X', '/y/docs/plan.md': '# Plan Y' })
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
@@ -755,9 +757,108 @@ test('a file with terminal escapes, Windows line ends or a broken link still dra
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await $.command.run({ command: 'view', args: '/x/a.log', ...typed })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ key: 'doc' }))?.text).toBe('```\nplain\nred line\ndone�\n```')
+  expect((await ui.find({ key: 'doc' }))?.text).toBe('plain\nred line\ndone\ufffd')
+  // Code is drawn by the engine's highlighter, numbered from 1, its language from the name.
+  expect((await ui.find({ type: 'Code' }))?.props).toMatchObject({ startLine: 1, path: '/x/a.log' })
   await $.command.run({ command: 'view', args: '/x/b.md', ...typed })
   expect((await ui.find({ key: 'doc' }))?.text).toContain('line one\nline two')
   expect((await ui.find({ key: 'doc' }))?.text).not.toContain('\r')
   await ui.unmount()
+})
+
+test('front matter, callouts and the memory page are read right', () => {
+  const segs = segments('---\ntitle: "Plan"\ntags: a, b\n---\n\n# Head\n\ntext')
+  expect(segs[0]).toMatchObject({ kind: 'meta', pairs: [['title', 'Plan'], ['tags', 'a, b']], start: 0, end: 4 })
+  expect(segs.map(x => x.kind)).toEqual(['meta', 'heading', 'md'])
+  expect(segments('---\n\ntext')[0]?.kind).toBe('md')        // a rule, not front matter
+  expect(calloutOf('> [!WARNING] Careful\n> it **bites**')).toMatchObject({ label: '⚠ Warning', color: 'warning', title: 'Careful', body: 'it **bites**' })
+  expect(calloutOf('> just a quote')).toBeUndefined()
+  const page = memoryPage([
+    { path: '/w/CLAUDE.md', kind: 'project', loadedChars: 400, diskChars: 400, lines: 10 },
+    { path: '/h/.claude/projects/x/memory/MEMORY.md', kind: 'memory', loadedChars: 100, diskChars: 1000, lines: 300 },
+    { path: '/h/.claude/CLAUDE.md', kind: 'user', loadedChars: 40, parent: '/w/CLAUDE.md' },
+  ], true)
+  expect(page.indexOf('## User')).toBeLessThan(page.indexOf('## Project'))
+  expect(page).toContain('[MEMORY.md](/h/.claude/projects/x/memory/MEMORY.md) · 300 lines · ~25 tokens · ⚠ only 10% of it was loaded')
+  expect(page).toContain('imported by CLAUDE.md')
+  expect(page).toContain('[CLAUDE.md](/w/CLAUDE.md) · 10 lines')
+})
+
+test('front matter and a callout draw as blocks, and a missing link is marked', async ($, on) => {
+  seat(on, { '/x/a.md': '---\ntitle: Plan\n---\n\n> [!TIP]\n> Use **f**.\n\nSee [gone](gone.md).' })
+  on('ui.toast', () => ({ value: undefined }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /^title: $/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^✦ Tip$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Markdown', text: /\[!TIP\]/ })).toBeUndefined()
+  expect(String((await ui.find({ key: 'link:2:0' }))?.props.label)).toBe('✗ gone (missing)')
+  await ui.unmount()
+})
+
+test('a new Markdown file Claude writes opens in the pane, unless off or one of its own', async ($, on) => {
+  const files: Record<string, string> = { '/x/old.md': 'old' }
+  const opened: string[] = []
+  let follow: unknown
+  on('command.register', () => ({ value: { command: 'view' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('ui.open', (_, e) => { opened.push(e.title ?? ''); return { value: { isPlaced: true } } })
+  on('fs.stat', (_, e) => { if (!(e.path in files)) throw new Error('ENOENT'); return { value: { kind: 'file', size: 1, mtimeMs: 1, isLink: false } } })
+  on('fs.read', (_, e) => ({ value: files[e.path] ?? '' }))
+  on('store.get', (_, e) => ({ value: e.key === 'followWrites' ? follow : undefined }))
+  on('store.set', (_, e) => { if (e.key === 'followWrites') follow = e.value; return { value: undefined } })
+  on('tool.call', (_, e) => { if ('file_path' in e) files[e.file_path as string] = 'x'; return { result: {} } as never })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const write = (p: string) => $.tool.call({ tool: 'Write', file_path: p, content: 'x' })
+  await write('/x/report.md')
+  await write('/x/old.md')                                   // not new
+  await write('/x/code.ts')                                  // not Markdown
+  await write('/h/.claude/projects/p/memory/note.md')        // Claude's own
+  expect(opened).toEqual(['report.md'])
+  expect(JSON.stringify(await $.command.run({ command: 'view', args: '--follow', ...typed }))).toContain('no longer')
+  await write('/x/second.md')
+  expect(opened).toEqual(['report.md'])
+})
+
+test('/view --memory lists what the session loaded; f fills the window', async ($, on) => {
+  const opens: unknown[] = []
+  const files: Record<string, string> = { '/w/CLAUDE.md': 'a\nb', '/h/.claude/CLAUDE.md': 'u' }
+  on('command.register', () => ({ value: { command: 'view' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('fs.stat', (_, e) => { if (!(e.path in files)) throw new Error('ENOENT'); return { value: { kind: 'file', size: 1, mtimeMs: 1, isLink: false } } })
+  on('fs.read', (_, e) => ({ value: files[e.path] ?? '' }))
+  on('ui.open', (_, e) => { opens.push(e.placement ?? 'ordinary'); return { value: { isPlaced: true } } })
+  on('prompt.context', (_, e) => ({ blocks: e.blocks }))
+  on('session.cwd', () => ({ value: '/w' }))
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.prompt.context({ blocks: [], instructionFiles: [
+    { path: '/w/CLAUDE.md', kind: 'project', content: 'a\nb' },
+    { path: '/h/.claude/CLAUDE.md', kind: 'user', content: 'u' },
+  ] } as never)
+  await $.command.run({ command: 'view', args: '--memory', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /^Instructions this session loads$/ })).toBeDefined()
+  const links = await ui.findAll({ type: 'Button', text: /^↗ CLAUDE\.md$/ })
+  expect(links.length).toBe(2)
+  await ui.press({ key: 'key-full' })
+  expect(opens.at(-1)).toBe('full')
+  await ui.unmount()
+})
+
+test('/view --help lists everything; an update shows its note once', async ($, on) => {
+  const toasts: string[] = []
+  const kept: Record<string, unknown> = { seenVersion: '0.7.0' }
+  on('command.register', () => ({ value: { command: 'view' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('ui.toast', (_, e) => { toasts.push(String(e.text ?? e)); return { value: undefined } })
+  on('store.get', (_, e) => ({ value: kept[e.key] }))
+  on('store.set', (_, e) => { kept[e.key] = e.value; return { value: undefined } })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect(toasts).toHaveLength(1)
+  expect(toasts[0]).toContain(`file-viewer ${VERSION}:`)
+  expect(kept.seenVersion).toBe(VERSION)
+  const help = JSON.stringify(await $.command.run({ command: 'view', args: '--help', ...typed }))
+  for (const flag of ['--reply', '--memory', '--full', '--follow', '--questions', '--bookmark', '--close', 'outline']) expect(help).toContain(flag)
+  expect(help).not.toContain('**')
 })

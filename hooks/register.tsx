@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren, RenderSurface } from 'claude-code'
 
-import type { Viewed, Touched, Finder, Seen, ReplyAt, Goto } from '../types'
+import type { Viewed, Touched, Finder, Seen, ReplyAt, Goto, Instruction } from '../types'
 
 const PANE = 'file-viewer'
 const viewed = atom({ plugin: 'file-viewer', key: 'viewed' } as const, { path: '', mtimeMs: 0 }, {
@@ -73,6 +73,7 @@ type Segment = Span & (
   | { kind: 'md'; text: string }
   | { kind: 'table'; head: string[]; rows: string[][] }
   | { kind: 'heading'; level: number; text: string }
+  | { kind: 'meta'; pairs: [string, string][] }
   | { kind: 'code'; text: string; code: string })
 
 const FENCE = /^( *)(`{3,}|~{3,})/
@@ -91,13 +92,26 @@ export const segments = (md: string): Segment[] => {
   const out: Segment[] = []
   let buf: string[] = []
   let from = 0
+  // YAML front matter: "---" on the first line, closed by "---" or "..." within 60 lines.
+  if (lineAt(lines, 0).trim() === '---') {
+    const close = lines.slice(1, 61).findIndex(l => /^(---|\.\.\.)\s*$/.test(l))
+    if (close >= 0) {
+      const inner = lines.slice(1, close + 1)
+      const pairs = inner.flatMap(l => {
+        const m = /^([\w.-]+)\s*:\s*(.*)$/.exec(l)
+        return m ? [[m[1] ?? '', (m[2] ?? '').replace(/^["']|["']$/g, '')] as [string, string]] : []
+      })
+      out.push({ kind: 'meta', pairs, start: 0, end: close + 2, raw: lines.slice(0, close + 2).join('\n') })
+      from = close + 2
+    }
+  }
   const flush = (end: number) => {
     while (buf.length && (buf[buf.length - 1] ?? '').trim() === '') buf.pop()
     if (buf.length) out.push({ kind: 'md', text: buf.join('\n'), start: from, end: from + buf.length, raw: lines.slice(from, from + buf.length).join('\n') })
     buf = []
     from = end
   }
-  for (let i = 0; i < lines.length; i++) {
+  for (let i = from; i < lines.length; i++) {
     const line = lineAt(lines, i)
     if (line.trim() === '') {
       let j = i + 1
@@ -217,6 +231,9 @@ export const around = (line: string, query: string, width: number): [string, str
 
 // The pane's name for "Claude's reply" where a file's path would be.
 export const REPLY = 'claude:reply'
+// And for the list of instruction files this session loaded.
+export const MEMORY = 'claude:memory'
+const isPage = (p: string) => p === REPLY || p === MEMORY
 
 type Message = { role: 'user' | 'assistant'; text: string; uuid?: string; toolResults?: unknown[] }
 
@@ -303,6 +320,50 @@ export const anchorLine = (body: string, anchor: string): number | undefined => 
   const want = anchor.replace(/^#/, '').toLowerCase()
   const seg = segments(body).find(s => s.kind === 'heading' && slug(s.text) === want)
   return seg?.start
+}
+
+// A GitHub callout ("> [!NOTE]" and the quote under it): its kind and its text, quote
+// marks taken off. Undefined for any other stretch.
+const CALLOUTS: Record<string, { label: string; color: 'suggestion' | 'success' | 'merged' | 'warning' | 'error' }> = {
+  NOTE: { label: 'ℹ Note', color: 'suggestion' },
+  TIP: { label: '✦ Tip', color: 'success' },
+  IMPORTANT: { label: '❢ Important', color: 'merged' },
+  WARNING: { label: '⚠ Warning', color: 'warning' },
+  CAUTION: { label: '⛔ Caution', color: 'error' },
+}
+export const calloutOf = (text: string) => {
+  const m = /^>\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\][ \t]*(.*)$/im.exec(text.split('\n')[0] ?? '')
+  if (!m || !text.split('\n').every(l => l.trimStart().startsWith('>'))) return undefined
+  const kind = CALLOUTS[(m[1] ?? 'NOTE').toUpperCase()] ?? CALLOUTS.NOTE!
+  const rest = text.split('\n').slice(1).map(l => l.trimStart().replace(/^>\s?/, ''))
+  return { ...kind, title: m[2] ?? '', body: rest.join('\n').trim() }
+}
+
+// The instruction-files page: what each file is, its size, and a link that opens it.
+export const memoryPage = (files: { path: string; kind: string; parent?: string; loadedChars?: number; diskChars?: number; lines?: number }[], isExact: boolean) => {
+  const total = files.reduce((a, f) => a + (f.loadedChars ?? f.diskChars ?? 0), 0)
+  const out = [
+    '# Instructions this session loads',
+    '',
+    isExact
+      ? `${files.length} files · ${formatTokens(total)} in all, as the session read them at its start.`
+      : `${files.length} files · ${formatTokens(total)} in all, found on disk. The session's own list arrives with its next start (a new session or /clear).`,
+  ]
+  const order = ['managed', 'user', 'project', 'local', 'memory']
+  const kinds = [...new Set(files.map(f => f.kind))].sort((a, b) => order.indexOf(a) - order.indexOf(b))
+  for (const kind of kinds) {
+    out.push('', `## ${kind[0]?.toUpperCase()}${kind.slice(1)}`)
+    for (const f of files.filter(x => x.kind === kind)) {
+      const size = f.loadedChars ?? f.diskChars ?? 0
+      const facts = [f.lines !== undefined ? `${f.lines} lines` : '', formatTokens(size)]
+      // Loaded shorter than the file on disk: the rest never reached Claude.
+      const cut = f.loadedChars !== undefined && f.diskChars !== undefined && f.loadedChars < f.diskChars * 0.95
+        ? `⚠ only ${Math.round((100 * f.loadedChars) / f.diskChars)}% of it was loaded` : ''
+      // One line: the link (drawn as its path, and as a ↗ button under the section) and its facts.
+      out.push('', `[${baseName(f.path)}](${f.path}) · ${facts.filter(Boolean).join(' · ')}${f.parent ? ` · imported by ${baseName(f.parent)}` : ''}${cut ? ` · ${cut}` : ''}`)
+    }
+  }
+  return out.join('\n')
 }
 
 // Text as one code block, fenced longer than any run of backticks inside it.
@@ -490,6 +551,10 @@ const replyTick = atom({ plugin: 'file-viewer', key: 'replyTick' } as const, 0, 
 const goto = atom({ plugin: 'file-viewer', key: 'goto' } as const, { path: '', line: -1 } as Goto, { shape: 'goto-1' })
 // Whether a question from Claude opens its reply in the pane; kept across sessions.
 const FOLLOW_KEY = 'followQuestions'
+// Whether a new Markdown file Claude writes opens in the pane; kept across sessions.
+const FOLLOW_WRITES_KEY = 'followWrites'
+// The instruction files the session loaded, as its first prompt carried them.
+const instructions = atom({ plugin: 'file-viewer', key: 'instructions' } as const, [] as Instruction[], { shape: 'instructions-1' })
 const REPLY_ROWS = 400
 // Lines per block in the raw view and in files that are not Markdown, so a jump lands close.
 const RAW_CHUNK = 20
@@ -511,9 +576,36 @@ const TRAIL_LENGTH = 50
 export const cutLeft = (text: string, width: number) =>
   text.length <= width ? text : `…${text.slice(text.length - width + 1)}`
 
+// This build's version (bump it with .claude-plugin/plugin.json's; checked at release), and
+// the one-line note the first session after an update shows.
+export const VERSION = '0.8.0'
+export const WHATS_NEW = 'code files highlighted, f for full window, new files Claude writes open here, /view --memory, callouts'
+const SEEN_VERSION_KEY = 'seenVersion'
+
+// Everything the viewer does, for /view --help: the pane's own list, without its emphasis.
+const helpText = () => [
+  `Version ${VERSION}. /view <path> shows a file beside the chat.`,
+  '',
+  '/view <path>[:line|#heading]  open a file (at a line or heading)',
+  '/view                         reopen the last file',
+  '/view --reply                 Claude\'s latest reply in the pane',
+  '/view --memory                the instruction files this session loaded',
+  '/view --full                  the pane fills the window (Esc goes back)',
+  '/view --follow                new Markdown files Claude writes open here: off or on',
+  '/view --questions             the reply behind a question opens here: off or on',
+  '/view --bookmark              bookmark this file, or unbookmark it',
+  '/view --close                 close the pane',
+  '',
+  'In the pane:',
+  KEYS.replace(/\*\*/g, '').replace(/`/g, ''),
+].join('\n')
+
 const KEYS = [
   '- **❝** shows Claude\'s latest reply here (‹ › for earlier ones, ⧉ text copies it as plain text); it also opens by itself when Claude asks you a question',
   '- links in a file open here (↗ another file, ↓ a heading); `/view file.md:40` or `/view file.md#heading` opens at that spot',
+  '- **f** fills the window with the pane for reading (Esc goes back); `/view --full` does the same',
+  '- `/view --memory` lists the instruction files this session loads (CLAUDE.md, memory, imports) with their sizes',
+  '- a new Markdown file Claude writes opens here by itself; `/view --follow` turns that off or on',
   '- **o** outline: every heading with its size in tokens; click one to jump there',
   '- **/** find in this file, **Enter** or **n** next match, **p** the one before',
   '- hover a heading for **⧉ copy** (the section as written), **⧉ text** (plain text, paragraphs joined) and **@ ask** (puts its file and lines in your prompt)',
@@ -584,7 +676,7 @@ async function markSeen($: EngineInterface, path: string, always: boolean): Prom
 // Point the pane at a file: undefined once shown, else why not.
 async function show($: EngineInterface, path: string): Promise<string | undefined> {
   let mtimeMs = 0
-  if (path !== REPLY) try {
+  if (!isPage(path)) try {
     const st = await $.fs.stat(path)
     if (st.kind !== 'file') return `Not a file: ${path}`
     mtimeMs = st.mtimeMs
@@ -611,7 +703,7 @@ async function step($: EngineInterface, way: 'back' | 'forward'): Promise<void> 
     const target = left.pop()!
     if (target === current) continue
     let mtimeMs = 0
-    if (target !== REPLY) try {
+    if (!isPage(target)) try {
       const st = await $.fs.stat(target)
       if (st.kind !== 'file') continue
       mtimeMs = st.mtimeMs
@@ -667,7 +759,7 @@ async function copyText($: EngineInterface, text: string, surface: RenderSurface
   $.ui.toast(done.isCopied ? said : `Could not copy (${done.reason})`)
 }
 
-const titleOf = (path: string) => (path === REPLY ? "Claude's reply" : baseName(path))
+const titleOf = (path: string) => (path === REPLY ? "Claude's reply" : path === MEMORY ? 'Instructions' : baseName(path))
 
 // Bring an element of the pane into view. It may only appear with the redraw an update
 // just asked for, so a refusal is tried again a few times.
@@ -721,6 +813,46 @@ async function openAt($: EngineInterface, path: string, where: { line?: number; 
   return undefined
 }
 
+// The instruction files: the session's own list when it has one, else the usual places
+// on disk (each folder from here up, the user's, and this project's memory index).
+async function loadMemory($: EngineInterface) {
+  const known = await read($, instructions)
+  const sized = async (f: { path: string; kind: string; parent?: string; loadedChars?: number }) => {
+    const text = await $.fs.read(f.path).catch(() => undefined)
+    return text === undefined ? undefined : { ...f, diskChars: text.length, lines: text.split('\n').length }
+  }
+  if (known.length > 0) {
+    const files = await Promise.all(known.map(f => sized(f).then(x => x ?? f)))
+    return { files, isExact: true }
+  }
+  const cwd = await $.session.cwd()
+  const home = (await $.env.get('HOME')) ?? ''
+  const found: { path: string; kind: string }[] = []
+  const parts = cwd.split('/').filter(Boolean)
+  for (let k = parts.length; k >= 0; k--) {
+    const dir = '/' + parts.slice(0, k).join('/')
+    if (home && dir === home) break
+    for (const name of ['CLAUDE.md', '.claude/CLAUDE.md']) found.push({ path: `${dir === '/' ? '' : dir}/${name}`, kind: 'project' })
+    found.push({ path: `${dir === '/' ? '' : dir}/CLAUDE.local.md`, kind: 'local' })
+  }
+  if (home) {
+    found.push({ path: `${home}/.claude/CLAUDE.md`, kind: 'user' })
+    found.push({ path: `${home}/.claude/projects/${cwd.replace(/[^A-Za-z0-9]/g, '-')}/memory/MEMORY.md`, kind: 'memory' })
+  }
+  const files = (await Promise.all(found.map(f => sized(f)))).filter((f): f is NonNullable<typeof f> => f !== undefined)
+  return { files, isExact: false }
+}
+
+async function openPage($: EngineInterface, page: string): Promise<void> {
+  await update($, overlays, o => ({ ...o, list: false, raw: false }))
+  await show($, page)
+  await $.ui.open({ id: PANE, title: titleOf(page) })
+}
+
+// Files under Claude's own folder (memory notes, job scratch) never open by themselves;
+// its plans do.
+const isOwnFile = (path: string) => /\/\.claude\//.test(path) && !/\/\.claude\/plans\//.test(path)
+
 async function openInPane($: EngineInterface, path: string, where: { line?: number; anchor?: string } = {}): Promise<void> {
   const failed = await openAt($, path, where)
   if (failed) $.ui.toast(failed)
@@ -734,9 +866,29 @@ export const register: Register = on => {
     return ran
   })
   on('tool.call', { tool: 'Write' }, async ($, e, next) => {
+    const isNew = await $.fs.stat(e.file_path).then(() => false, () => true)
     const ran = await next(e)
-    if (ran.deny === undefined && !ran.isError) await note($, e.file_path, true).catch(() => {})
+    if (ran.deny === undefined && !ran.isError) {
+      await note($, e.file_path, true).catch(() => {})
+      // A new Markdown file (a report, a plan) opens in the pane, unless turned off.
+      if (isNew && isMarkdownPath(e.file_path) && !isOwnFile(e.file_path)) {
+        const follow = await $.store.get(FOLLOW_WRITES_KEY).catch(() => undefined)
+        if (follow !== false) await openInPane($, e.file_path).catch(() => {})
+      }
+    }
     return ran
+  })
+
+  // The instruction files behind CLAUDE.md, as the session's first prompt carries them,
+  // for the /view --memory page. Read only: the context goes on unchanged.
+  on('prompt.context', async ($, e, next) => {
+    if (e.instructionFiles) {
+      const files = e.instructionFiles.map((f): Instruction => ({
+        path: f.path, kind: f.kind, loadedChars: f.content.length, ...(f.parent ? { parent: f.parent } : {}),
+      }))
+      await update($, instructions, () => files).catch(() => {})
+    }
+    return next(e)
   })
   on('tool.call', { tool: 'Edit' }, async ($, e, next) => {
     const ran = await next(e)
@@ -799,8 +951,22 @@ export const register: Register = on => {
     await $.command.register({
       name: 'view',
       description: 'Show a file in the side pane: /view path/to/file.md (relative, ~ or absolute)',
-      argumentHint: '<path>[:line|#heading] | --reply | --questions | --bookmark | --close',
+      argumentHint: '<path>[:line|#heading] | --help | --reply | --memory | --full | --follow | --questions | --bookmark | --close',
     })
+    // Once per new version: a line on what it added (or, on a first install, how to start).
+    if (e.isInteractive) {
+      const seen = await $.store.get(SEEN_VERSION_KEY).catch(() => VERSION)
+      if (seen !== VERSION) {
+        await $.store.set(SEEN_VERSION_KEY, VERSION).catch(() => {})
+        try {
+          $.ui.toast(seen === undefined
+            ? 'file-viewer: /view <path> shows a file beside the chat · /view --help for all it does'
+            : `file-viewer ${VERSION}: ${WHATS_NEW} · /view --help`,
+          // The bar by the prompt: it waits until the screen is up, unlike a floating box.
+          { place: 'bar', key: 'whats-new', priority: 'low', timeoutMs: 15000 })
+        } catch { /* a surface without toasts */ }
+      }
+    }
     await loadBookmarks($)
     // Refresh the pane when the viewed file changes on disk.
     $.clock.every(1500, async () => {
@@ -828,6 +994,23 @@ export const register: Register = on => {
     if (typed === '--reply') {
       await openReply($, '')
       return { text: "Showing Claude's latest reply in the pane. ‹ and › step through the earlier ones." }
+    }
+    if (typed === '--help' || typed === '-h') return { text: helpText() }
+    if (typed === '--memory') {
+      await openPage($, MEMORY)
+      return { text: 'Showing the instruction files this session loads (CLAUDE.md, memory, imports).' }
+    }
+    if (typed === '--full') {
+      const { path: current } = await read($, viewed)
+      if (!current) return { text: 'Nothing to show yet: /view a file first.' }
+      await $.ui.open({ id: PANE, title: titleOf(current), placement: 'full', focus: true })
+      return { text: 'The pane fills the window. Esc goes back.' }
+    }
+    if (typed === '--follow') {
+      const now = (await $.store.get(FOLLOW_WRITES_KEY).catch(() => undefined)) !== false
+      await $.store.set(FOLLOW_WRITES_KEY, !now)
+      return { text: now ? 'New Markdown files Claude writes no longer open in the pane. /view --follow turns it back on.'
+        : 'New Markdown files Claude writes open in the pane again.' }
     }
     if (typed === '--questions') {
       const now = (await $.store.get(FOLLOW_KEY).catch(() => undefined)) !== false
@@ -875,7 +1058,7 @@ export const register: Register = on => {
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text, Markdown, Button, Input } = $.ui.resolve(e)
+    const { Box, Text, Markdown, Button, Input, Code } = $.ui.resolve(e)
     const { path } = await read($, viewed)
     if (!path) return <Text dimColor>Nothing to show. Type /view path/to/file</Text>
 
@@ -887,14 +1070,15 @@ export const register: Register = on => {
     const open = (target: string) => openInPane($, target)
     const touched = await read($, recent)
     const isReply = path === REPLY
-    const isMarkdown = isReply || isMarkdownPath(path)
+    const isMemory = path === MEMORY
+    const isMarkdown = isPage(path) || isMarkdownPath(path)
     const isFormatted = isMarkdown && !pinned.raw
     const copyPath = (surface: RenderSurface) => copyText($, path, surface, `Copied the path: ${baseName(path)}`)
     const toggleRaw = () => update($, overlays, o => ({ ...o, raw: !o.raw }))
     const toggleList = () => update($, overlays, o => ({ ...o, list: !o.list }))
     const toggleHelp = () => update($, overlays, o => ({ ...o, help: !o.help }))
     const toggleOutline = () => update($, overlays, o => ({ ...o, outline: !o.outline }))
-    const toggleMark = () => (isReply ? undefined : toggleBookmark($, path))
+    const toggleMark = () => (isPage(path) ? undefined : toggleBookmark($, path))
     const jump = (key: string, block: 'start' | 'center') => scrollTo($, key, block)
     // ❝ shows Claude's latest reply, and from there goes back to the file before.
     const toggleReply = () => (isReply ? step($, 'back') : openReply($, ''))
@@ -905,6 +1089,9 @@ export const register: Register = on => {
       const moved = await $.ui.focus({ requestId: PANE, key: 'find-input' }).catch(() => ({ deny: 'failed' }))
       if ('deny' in moved && moved.deny !== undefined) $.ui.toast('Click the find field to type in it')
     }
+    // f: the whole window for reading, and back. Esc leaves it too.
+    const isFull = (e.props as { placement?: string }).placement === 'full'
+    const toggleFull = () => $.ui.open({ id: PANE, title: titleOf(path), ...(isFull ? {} : { placement: 'full' as const, focus: true as const }) })
     const toggleFind = () => (find.isOpen ? update($, finder, f => ({ ...f, isOpen: false })) : openFind())
     // Text for the prompt box, at the cursor, for the person to finish and send.
     const ask = async (text: string) => {
@@ -947,14 +1134,18 @@ export const register: Register = on => {
           {chip('reply', '❝', toggleReply)}
         </Box>
         <Box flexDirection="row">
-          {!isReply && chip('bookmark', isMarked ? '★' : '☆', toggleMark)}
-          {!isReply && <Text> </Text>}
+          {!isPage(path) && chip('bookmark', isMarked ? '★' : '☆', toggleMark)}
+          {!isPage(path) && <Text> </Text>}
           {chip('help', '?', toggleHelp)}
           <Text> </Text>
           {chip('close-chip', '✕', () => $.ui.close({ id: PANE }))}
         </Box>
       </Box>
-      {isReply ? (
+      {isMemory ? (
+        <Box key="path" flexDirection="row" paddingX={1}>
+          <Text dimColor>Instruction files: CLAUDE.md, memory and their imports</Text>
+        </Box>
+      ) : isReply ? (
         <Box key="path" flexDirection="row" justifyContent="space-between" paddingX={1}>
           <Box flexDirection="row" columnGap={2}>
             <Button key="reply-prev" plain dimColor={replyIndex <= 0} label="‹" onPress={() => toReply(replyIndex - 1)} />
@@ -1029,11 +1220,15 @@ export const register: Register = on => {
         {list}
       </Box>
     )
-    if (!isReply && BINARY_EXT.test(path)) return bare(binary)
+    if (!isPage(path) && BINARY_EXT.test(path)) return bare(binary)
     let size = 0
     let mtimeMs = 0
     let body = ''
-    if (isReply) {
+    if (isMemory) {
+      const { files, isExact } = await loadMemory($)
+      body = memoryPage(files, isExact)
+      size = Array.from(body).length
+    } else if (isReply) {
       if (!replyText) return bare(<Text dimColor>Claude has not replied yet in this session.</Text>)
       body = replyText
       size = Array.from(body).length
@@ -1046,7 +1241,7 @@ export const register: Register = on => {
     const isCut = size > MAX_BYTES
     // Opened as path:line or path#heading: that line is marked until another file opens.
     const landed = await read($, goto)
-    const landing = !isReply && landed.path === path && landed.line >= 0 ? landed.line : undefined
+    const landing = !isPage(path) && landed.path === path && landed.line >= 0 ? landed.line : undefined
     const landMark = (line: number) => (
       <Text key={`land:${line}`} color="suggestion">{`▶ line ${line + 1}`}</Text>
     )
@@ -1111,6 +1306,7 @@ export const register: Register = on => {
         <Button key="key-find" plain hotkey="/" label="find" onPress={openFind} />
         <Button key="key-find-next" plain hotkey="n" label="next match" onPress={() => moveFind(1)} />
         <Button key="key-find-prev" plain hotkey="p" label="previous match" onPress={() => moveFind(-1)} />
+        <Button key="key-full" plain hotkey="f" label="full window" onPress={toggleFull} />
         <Button key="close" plain hotkey="q" label="close" onPress={() => $.ui.close({ id: PANE })} />
       </Box>
     )
@@ -1141,7 +1337,7 @@ export const register: Register = on => {
     // Changes as the file does, so it doubles as the cue that the pane just redrew.
     const chars = `${formatCount(body)} characters${isCut ? ' shown' : ''}`
     // Asked once for each modified time; year-month-day wherever the system cannot be asked.
-    let when = isReply ? '' : systemDates.get(mtimeMs)
+    let when = isPage(path) ? '' : systemDates.get(mtimeMs)
     if (when === undefined) {
       try {
         const ran = await $.process.run([...SYSTEM_DATE, String(Math.floor(mtimeMs / 1000))], { timeoutMs: 3000 })
@@ -1156,7 +1352,7 @@ export const register: Register = on => {
     const footer = (
       <Box key="footer" flexDirection="column">
         {changeBar}
-        <Text dimColor>{isReply ? `${chars} · ${tokens}` : `${formatSize(size)} · ${chars} · ${tokens} · modified ${when}`}</Text>
+        <Text dimColor>{isPage(path) ? `${chars} · ${tokens}` : `${formatSize(size)} · ${chars} · ${tokens} · modified ${when}`}</Text>
       </Box>
     )
     // The frame: top row, the key list, outline and find bar when asked, any note, the
@@ -1176,7 +1372,9 @@ export const register: Register = on => {
     )
 
     if (!isFormatted) {
-      // Runs of lines, each its own code block, so find can bring any of them into view.
+      // Runs of lines, each drawn by the engine's own highlighter with line numbers, so
+      // find and path:line can bring any of them into view. A file shown only in part
+      // is not numbered: its first line is not the file's.
       const runs: string[] = []
       for (let k = 0; k < lines.length; k += RAW_CHUNK) runs.push(lines.slice(k, k + RAW_CHUNK).join('\n'))
       const hitRun = hitLine === undefined ? -1 : blockOf(hitLine)
@@ -1185,7 +1383,7 @@ export const register: Register = on => {
         <Box key={`r${k}`} flexDirection="column">
           {k === landRun && landing !== undefined && landMark(landing)}
           {k === hitRun && hitLine !== undefined && hitMark(hitLine)}
-          <Markdown text={fenced(run)} />
+          <Code source={run} {...(isPage(path) ? { language: 'markdown' } : { path })} {...(isCut ? {} : { startLine: k * RAW_CHUNK + 1 })} />
         </Box>
       )))
     }
@@ -1263,6 +1461,30 @@ export const register: Register = on => {
       )
     }
 
+    // Front matter: a small dim block of its keys and values, not a stray rule and text.
+    const drawMeta = (pairs: [string, string][], n: number) => (
+      <Box key={`meta${n}`} flexDirection="column" borderStyle="round" borderDimColor paddingX={1}>
+        {pairs.length === 0 && <Text dimColor>front matter</Text>}
+        {pairs.map(([k, v], q) => (
+          <Box key={`meta${n}:${q}`} flexDirection="row">
+            <Text dimColor bold>{`${k}: `}</Text>
+            <Text dimColor>{v}</Text>
+          </Box>
+        ))}
+      </Box>
+    )
+    // A paragraph, or a GitHub callout drawn as a coloured box with its kind.
+    const drawProse = (text: string, n: number) => {
+      const callout = calloutOf(text)
+      if (!callout) return <Markdown key={`m${n}`} text={text} />
+      return (
+        <Box key={`m${n}`} flexDirection="column" borderStyle="round" borderColor={callout.color} paddingX={1}>
+          <Text bold color={callout.color}>{callout.title ? `${callout.label} · ${plain(callout.title)}` : callout.label}</Text>
+          {callout.body && <Markdown text={callout.body} />}
+        </Box>
+      )
+    }
+
     // The outline: every heading, indented by level, with its section's rough size.
     const heads = segs.flatMap((s, n) => (s.kind === 'heading' ? [{ seg: s, n }] : []))
     const goTo = async (n: number) => {
@@ -1301,7 +1523,10 @@ export const register: Register = on => {
         }
         const target = resolvePath(decoded(file), base, undefined)
         if (BINARY_EXT.test(target)) continue
-        if (!(await $.fs.stat(target).then(st => st.kind === 'file', () => false))) continue
+        if (!(await $.fs.stat(target).then(st => st.kind === 'file', () => false))) {
+          row.push({ label: `✗ ${link.label} (missing)`, key: `link:${n}:${k}`, go: () => $.ui.toast(`Not found: ${clean(target)}`) })
+          continue
+        }
         row.push({ label: `↗ ${link.label}`, key: `link:${n}:${k}`, go: () => openInPane($, target, anchor ? { anchor: decoded(anchor) } : {}) })
       }
       if (row.length) hops.set(n, row)
@@ -1311,7 +1536,8 @@ export const register: Register = on => {
     const landBlock = landing === undefined ? -1 : blockOf(landing)
     const content = segs.map((seg, n) => {
       const drawn =
-        seg.kind === 'md' ? <Markdown key={`m${n}`} text={seg.text} />
+        seg.kind === 'meta' ? drawMeta(seg.pairs, n)
+        : seg.kind === 'md' ? drawProse(seg.text, n)
         : seg.kind === 'code' ? drawCode(seg.text, seg.code, n)
         : seg.kind === 'heading' ? drawHeading(seg, n)
         : drawTable(seg.head, seg.rows, n, changed.has(n) ? width - 2 : width)
