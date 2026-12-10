@@ -277,6 +277,8 @@ export const groupReplies = (messages: readonly Message[]): { uuid: string; text
 export const asText = (md: string): string => {
   const out: string[] = []
   let inCode = ''
+  // How many quote marks the open fence's line had: its code lines lose that many, no more.
+  let codeDepth = 0
   // Whether a line of prose goes on the one before: not after code or a blank line.
   let joins = false
   const inline = (t: string) => t
@@ -284,15 +286,20 @@ export const asText = (md: string): string => {
     .replace(/\*\*|__|`/g, '')
     .replace(/(^|\W)[*_](\S[^*_]*\S|\S)[*_](?=\W|$)/g, '$1$2')
   for (const source of md.split('\n')) {
-    // A quote's marks come off first, so code quoted in a prompt is found and kept as code.
-    const line = source.replace(/^\s*(> ?)+/, '')
-    const fence = FENCE.exec(line)
     if (inCode) {
-      if (fence && line.trim().startsWith(inCode)) { inCode = ''; continue }
-      out.push(line)
+      // Code keeps its own ">" (a prompt, a redirect): only the quote around the fence comes off.
+      let code = source
+      for (let d = 0; d < codeDepth; d++) code = code.replace(/^\s*> ?/, '')
+      const close = FENCE.exec(code)
+      if (close && code.trim().startsWith(inCode)) { inCode = ''; continue }
+      out.push(code)
       continue
     }
-    if (fence) { inCode = fence[2] ?? '```'; joins = false; continue }
+    // A quote's marks come off first, so code quoted in a prompt is found and kept as code.
+    const marks = /^(\s*> ?)*/.exec(source)?.[0] ?? ''
+    const line = source.slice(marks.length)
+    const fence = FENCE.exec(line)
+    if (fence) { inCode = fence[2] ?? '```'; codeDepth = (marks.match(/>/g) ?? []).length; joins = false; continue }
     const quote = line.trim()
     if (!quote) { if (out.length && out[out.length - 1] !== '') out.push(''); joins = false; continue }
     const heading = HEADING.exec(quote)
@@ -354,7 +361,7 @@ export const inlineRuns = (text: string, style: Style = {}): Run[] => {
 // A paragraph's lines as the pane draws them: each trimmed, a hard break's backslash gone.
 const proseLines = (lines: string[]) => lines.map(l => l.trim().replace(/\\$/, '')).join('\n')
 // A quote's line without its marks.
-const quoteLine = (line: string) => line.replace(/^\s*(>\s?)+/, '').trim().replace(/\\$/, '')
+const quoteLine = (line: string) => checkbox(line.replace(/^\s*(>\s?)+/, '').trim()).replace(/\\$/, '')
 // Inline Markdown as the plain text the pane draws for it, with a web link's address after
 // its label, as asText writes one.
 export const inlineText = (text: string): string => {
@@ -421,12 +428,15 @@ export const proseBlocks = (text: string): Block[] => {
 // blank line parts two paragraphs).
 type ItemNode = { marker: string; parts: (string | ItemNode)[] }
 export const itemTree = (lines: string[]): ItemNode => {
-  const first = ITEM.exec(lineAt(lines, 0))
-  const root: ItemNode = { marker: first?.[2] ?? '-', parts: [lineAt(lines, 0).slice(first?.[0].length ?? 0).trim()] }
+  // Task boxes ("[ ]", "[x]") as ☐ and ☑, as segments() draws them in a file.
+  const top = checkbox(lineAt(lines, 0))
+  const first = ITEM.exec(top)
+  const root: ItemNode = { marker: first?.[2] ?? '-', parts: [top.slice(first?.[0].length ?? 0).trim()] }
   const stack = [{ node: root, indent: indentOf(lineAt(lines, 0)), col: widthOf(first?.[0] ?? '') }]
   let blank = false
-  for (const line of lines.slice(1)) {
-    if (!line.trim()) { blank = true; continue }
+  for (const source of lines.slice(1)) {
+    if (!source.trim()) { blank = true; continue }
+    const line = checkbox(source)
     const ind = indentOf(line)
     const m = ITEM.exec(line)
     if (m && ind > (stack[0]?.indent ?? 0)) {

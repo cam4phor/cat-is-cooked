@@ -217,6 +217,29 @@ test('plain text starts a new line after a closing fence, quoted or not', () => 
   expect(asText('```\ncode\n```\nafter')).toBe('code\nafter')
 })
 
+test('plain text keeps > inside fenced code', () => {
+  expect(asText('```\n>>> print(1)\necho hi > out.txt\n```')).toBe('>>> print(1)\necho hi > out.txt')
+  expect(asText('```\n> out.txt\n```')).toBe('> out.txt')
+  // Code in a quote loses the quote's own mark only.
+  expect(asText('> ```\n> >>> x\n> ```')).toBe('>>> x')
+})
+
+test('task items draw and copy with their boxes', async ($, on) => {
+  expect(blockText(proseBlocks('- [ ] x')[0]!)).toBe('☐ x')
+  expect(blockText(proseBlocks('> - [x] y')[0]!)).toBe('- ☑ y')
+  seat(on, { '/x/a.md': '- [ ] x\n- [x] y\n\n> - [ ] quoted\n\n> [!NOTE]\n> - [X] noted' })
+  const { copied } = clipboard(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  for (const key of ['blk:0:0', 'blk:0:1', 'blk:1:0', 'blk:2:0']) await ui.press({ key })
+  expect(copied).toEqual(['☐ x', '☑ y', '- ☐ quoted', '- ☑ noted'])
+  const doc = (await ui.find({ key: 'doc' }))?.text ?? ''
+  for (const shown of ['☐ x', '☑ y', '☐ quoted', '☑ noted']) expect(doc).toContain(shown)
+  expect(doc).not.toContain('[ ]')
+  await ui.unmount()
+})
+
 test('prose splits into paragraphs, list items and quotes, and each copies as plain text', () => {
   const blocks = proseBlocks('Intro line\nsecond line\n- one\n  more of one\n  - one a\n\n  one again\n- two\n> said\nlazily\n\nafter\n\n    code\n***\nTitle\n===')
   expect(blocks.map(b => [b.kind, b.start, b.end])).toEqual([
@@ -288,6 +311,29 @@ test('a list nested past six levels is drawn as Markdown', async ($, on) => {
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await blockKeys(ui)).toEqual(['blk:0:1'])
   expect((await ui.find({ type: 'Markdown', text: /level 8/ }))?.text).toBe(deep)
+  await ui.unmount()
+})
+
+// Every element and string in a drawn tree, as the engine counts toward its 20,000.
+const nodeCount = (node: unknown): number =>
+  typeof node === 'string' ? 1
+  : node && typeof node === 'object' ? 1 + ((node as { children?: unknown[] }).children ?? []).reduce((a: number, c) => a + nodeCount(c), 0)
+  : 0
+
+test('a table that takes most of the nodes leaves cards only the rest', async ($, on) => {
+  // About 12,000 nodes of table from about 13 KB of source, and items that, given the cards'
+  // whole share, would pass 20,000 nodes; the characters stay inside the limit.
+  const table = ['| A | B | C | D |', '|---|---|---|---|', ...Array.from({ length: 600 }, (_, k) => `| a${k} | b | c | d |`)].join('\n')
+  const items = Array.from({ length: 3000 }, (_, k) => `- ${k % 10}`).join('\n')
+  seat(on, { '/x/a.md': `${table}\n\n${items}` })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ key: 'doc' })).toBeDefined()
+  const tree = await ui.drawn()
+  expect(JSON.stringify(tree).includes('not drawn')).toBe(false)
+  expect(nodeCount(tree)).toBeLessThan(20000)
+  expect((await blockKeys(ui)).length).toBeGreaterThan(0)   // cards still get what is left
   await ui.unmount()
 })
 
