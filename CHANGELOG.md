@@ -2,6 +2,11 @@
 
 What each version of `file-viewer` added. After an update, the first session shows a one-line note of what is new; `/view --help` lists everything.
 
+## 0.8.1 (2026-12-10)
+- Paths under your home folder show from `~` in the pane and in `/view` messages: shorter, and a screenshot or stream doesn't show your user name. Copying a path still copies it whole.
+- Links written from `~` open.
+- The README has badges and demo GIFs.
+
 ## 0.8.0 (2026-12-10)
 - Code and other text files show with syntax colours and line numbers.
 - `f` (or `/view --full`) gives the pane the whole window; Esc goes back.

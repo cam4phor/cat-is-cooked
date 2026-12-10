@@ -1,6 +1,24 @@
-# cat-is-cooked
+<h1 align="center">cat-is-cooked</h1>
 
-**Claude Code just got a second screen. `cat` is cooked.**
+<p align="center"><b>Claude Code just got a second screen. <code>cat</code> is cooked.</b></p>
+
+<p align="center">
+  <a href="https://github.com/cam4phor/cat-is-cooked/blob/main/CHANGELOG.md"><img alt="version" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fcam4phor%2Fcat-is-cooked%2Fmain%2F.claude-plugin%2Fplugin.json&query=%24.version&label=version&color=D97757"></a>
+  <img alt="Claude Code mod" src="https://img.shields.io/badge/Claude%20Code-mod-D97757?logo=claude&logoColor=white">
+  <img alt="tested on Ghostty" src="https://img.shields.io/badge/tested%20on-Ghostty-3551F3">
+  <a href="LICENSE"><img alt="MIT licence" src="https://img.shields.io/github/license/cam4phor/cat-is-cooked?color=blue"></a>
+  <a href="https://github.com/cam4phor/cat-is-cooked/stargazers"><img alt="stars" src="https://img.shields.io/github/stars/cam4phor/cat-is-cooked?style=flat&color=yellow"></a>
+</p>
+
+<p align="center">
+  <a href="#what-it-does">What it does</a> ·
+  <a href="#see-it">See it</a> ·
+  <a href="#install">Install</a> ·
+  <a href="#use">Use</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
+
+<p align="center"><img src="docs/media/hero.gif" alt="Claude writes a plan; it opens in the pane beside the chat, and Claude's later edits are marked with green bars" width="900"></p>
 
 The plugin is called `file-viewer`. It is a Claude Code mod that adds `/view <path>`: it shows a file in a pane beside the chat and redraws it when the file changes on disk.
 
@@ -10,13 +28,25 @@ I use it to keep a plan, report or design doc open while Claude keeps editing it
 
 | | |
 | --- | --- |
-| **Read** | Markdown rendered, code with syntax colours and line numbers, wide tables wrapped, front matter and `> [!NOTE]` callouts drawn as boxes. Redraws when the file changes. |
-| **Move around** | Outline (`o`), find (`/`), open at a line or heading (`/view file.md:40`, `#heading`), follow links, back and forward (`[` `]`), full window (`f`). |
-| **Keep up with Claude** | New Markdown files Claude writes open by themselves; a green bar marks what Claude changed; `❝` reads Claude's replies; questions show the reply the dialog hides. |
-| **Copy and ask** | Copy a code block, a table cell, a section (as Markdown or plain text) or the path; `@ ask` puts a section's lines in your prompt. |
-| **Organise** | Bookmarks shared across sessions, a list of files Claude touched, and `/view --memory` for the instruction files the session loaded. |
+| 📖 **Read** | Markdown rendered, code with syntax colours and line numbers, wide tables wrapped, front matter and `> [!NOTE]` callouts drawn as boxes. Redraws when the file changes. |
+| 🧭 **Move around** | Outline (`o`), find (`/`), open at a line or heading (`/view file.md:40`, `#heading`), follow links, back and forward (`[` `]`), full window (`f`). |
+| 🤖 **Keep up with Claude** | New Markdown files Claude writes open by themselves; a green bar marks what Claude changed; `❝` reads Claude's replies; questions show the reply the dialog hides. |
+| 📋 **Copy and ask** | Copy a code block, a table cell, a section (as Markdown or plain text) or the path; `@ ask` puts a section's lines in your prompt. |
+| 🔖 **Organise** | Bookmarks shared across sessions, a list of files Claude touched, and `/view --memory` for the instruction files the session loaded. |
 
 Type `?` in the pane or `/view --help` for every key and flag. [CHANGELOG.md](CHANGELOG.md) lists what each version added.
+
+## See it
+
+<table>
+<tr>
+<td width="50%"><img src="docs/media/navigate.gif" alt="Outline, jump to a heading, find with n for next"><br><b>Outline and find.</b> <code>o</code> lists the headings with their sizes; <code>/</code> finds, <code>n</code> goes to the next match.</td>
+<td width="50%"><img src="docs/media/reply.gif" alt="Claude's reply shown formatted in the pane, with its outline"><br><b>Read Claude's reply.</b> <code>❝</code> shows the last reply in the pane, with the outline, find and section copy.</td>
+</tr>
+<tr>
+<td colspan="2"><img src="docs/media/read.gif" alt="A code file with line numbers, then a note with front matter, a callout and a table, then the full window"><br><b>Code, callouts and the full window.</b> Code gets colours and line numbers; front matter and <code>&gt; [!WARNING]</code> notes draw as boxes; <code>f</code> fills the window.</td>
+</tr>
+</table>
 
 > **Tested only on [Ghostty](https://ghostty.org).** It should work in other terminals that run Claude Code's fullscreen layout, but I have not tried any. Reports are welcome.
 
@@ -50,6 +80,7 @@ claude plugin install file-viewer --marketplace cam4phor/cat-is-cooked
 - Bookmarks: the star at the top right of the pane (or `b`) adds or removes the current file; filled means bookmarked. Hover the bookmark icon at the top left to see the list (the entry under the pointer goes bold); click one to open it. A click on the icon (or `l`) keeps the list open. Bookmarks are kept across sessions; `/view --bookmark` toggles the current file too.
 - Keys, while the pane has the keyboard (click an empty part of it; Esc goes back to the prompt): `f` full window, `o` outline, `/` find, `n`/`p` next/previous match, `b` bookmark, `l` bookmark list, `1`-`9` open a bookmark, `q` close, `?` show the keys. The arrows, PageUp/PageDown and Home/End scroll; Tab walks the table cells and Enter copies one. Letters typed at the prompt stay in the prompt.
 - `/view --close` closes the pane; `/view` with no path reopens the last file.
+- Paths under your home folder are shown from `~` (copying one still copies it whole).
 - Paths may be relative to the session's folder, start with `~`, be written as an `@path` mention, or be quoted (`/view "My Notes/plan.md"`) when they hold spaces.
 
 - Under a reply of Claude's that names a file, a `↗` button opens it in the pane (fullscreen layout).
