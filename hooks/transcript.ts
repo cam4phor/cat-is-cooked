@@ -10,6 +10,9 @@ export type Node = { uuid: string; parent?: string; turn?: Turn }
 export type Parent = { id: string; via: 'compact' | 'clear' | 'fork' | 'launch' }
 export type Parsed = { nodes: Node[]; parents: Parent[]; title?: string; leaf?: string }
 
+// Session ids go into a file path: only UUID-like ones are ever followed or opened.
+export const isSessionId = (id: string) => /^[A-Za-z0-9-]{1,64}$/.test(id)
+
 const VIA = ['compact', 'clear', 'fork', 'launch'] as const
 const ARG_KEYS = ['file_path', 'path', 'pattern', 'command']
 
@@ -66,7 +69,7 @@ export function parseLines(text: string, selfId: string): Parsed {
     else if (e.type === 'ai-title' && str(e.aiTitle)) ai = e.aiTitle
     else if (e.type === 'last-prompt' && str(e.leafUuid)) leaf = e.leafUuid
     else if (e.type === 'derived-from' && !parents && Array.isArray(e.sessions)) {
-      const list = e.sessions.filter((s: any) => s && s.id !== selfId && (VIA as readonly string[]).includes(s.via))
+      const list = e.sessions.filter((s: any) => s && typeof s.id === 'string' && isSessionId(s.id) && s.id !== selfId && (VIA as readonly string[]).includes(s.via))
       parents = list.map((s: any) => ({ id: String(s.id), via: s.via }))
     }
     const uuid = str(e.uuid)

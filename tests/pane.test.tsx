@@ -1,4 +1,4 @@
-import { anchorLine, calloutOf, memoryPage, tilde, VERSION, around, asText, blockIndex, groupReplies, linksIn, slug, splitTarget, targetsIn, changesSince, columnWidths, cutLeft, findLines, formatSize, formatTime, resolvePath, sectionEnd, segments, shortTokens } from '../hooks/register'
+import { openHistory, anchorLine, calloutOf, memoryPage, tilde, VERSION, around, asText, blockIndex, groupReplies, linksIn, slug, splitTarget, targetsIn, changesSince, columnWidths, cutLeft, findLines, formatSize, formatTime, resolvePath, sectionEnd, segments, shortTokens } from '../hooks/register'
 import { expect, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
@@ -897,7 +897,7 @@ const jsonl = (...lines: string[]) => lines.join('\n') + '\n'
 // The host's fs for transcripts: bytes as base64, text decoded (a cut character as U+FFFD).
 // `page` is the page size the viewer reads, through FILE_VIEWER_PAGE_BYTES; `fails` makes
 // the text reads it matches reject. Both can change during a test.
-type HistoryOptions = { page?: number; transcriptPath?: string; scratchpadDir?: string; fails?: (offset: number) => boolean }
+type HistoryOptions = { page?: number; transcriptPath?: string; scratchpadDir?: string; list?: unknown[]; fails?: (offset: number) => boolean }
 const history = (on: On, files: Record<string, string>, options: HistoryOptions = {}) => {
   const reads: Record<string, number> = {}
   const { transcriptPath = '/p/s1.jsonl' } = options
@@ -907,7 +907,7 @@ const history = (on: On, files: Record<string, string>, options: HistoryOptions 
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.cwd', () => ({ value: '/w' }))
   on('session.info', () => ({ value: { transcriptPath, scratchpadDir: options.scratchpadDir } }) as never)
-  on('fs.list', () => ({ value: [] }))
+  on('fs.list', () => ({ value: options.list ?? [] }) as never)
   on('env.get', (_, e) => ({ value: e.name === 'FILE_VIEWER_PAGE_BYTES' && options.page ? String(options.page) : undefined }))
   on('fs.stat', (_, e) => {
     const text = files[e.path]
@@ -1141,4 +1141,75 @@ test("put back keeps a reply's own quote lines", async ($, on) => {
   expect(filled[0]).toContain('\n\n> quoted line\n\n')
   expect(filled[0]).toContain('```\n> in code\n```')
   await ui.unmount()
+})
+
+// /view --sessions: the project's sessions with the days left before cleanup.
+const sessionsSetup = (on: On, files: Record<string, string>, mtimes: Record<string, number>, days?: number) => {
+  const list = [
+    ...Object.keys(files).map(p => ({ name: p.split('/').pop()!, kind: 'file', size: files[p]!.length, mtimeMs: mtimes[p] ?? Date.now() })),
+    { name: 'subagents', kind: 'directory', size: 0, mtimeMs: Date.now() },
+  ]
+  const reads = history(on, files, { list })
+  on('settings.read', () => ({ value: days === undefined ? {} : { cleanupPeriodDays: days } }) as never)
+  return reads
+}
+
+test('/view --sessions lists sessions and opens one', async ($, on) => {
+  const day = 86_400_000
+  sessionsSetup(on, {
+    '/p/s1.jsonl': jsonl(Pr('u1', null, 'this one prompt', 1)),
+    '/p/s2.jsonl': jsonl(Pr('v1', null, 'the other prompt', 1), Re('v2', 'v1', 'an answer', 2)),
+  }, { '/p/s1.jsonl': Date.now(), '/p/s2.jsonl': Date.now() - 25 * day })
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '--sessions', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ key: 'sess:s1' })).toBeDefined()
+  expect(await ui.find({ key: 'sess:s2' })).toBeDefined()
+  expect(await ui.find({ key: 'sess:subagents' })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /cleanupPeriodDays/ }))?.text).toContain('now 30, the default')
+  expect((await ui.find({ type: 'Text', text: /this one prompt/ }))?.text).toContain('(this one)')
+  await ui.press({ key: 'sess:s2' })
+  expect((await ui.find({ type: 'Markdown', text: /the other prompt/ }))?.text).toContain('the other prompt')
+  await ui.unmount()
+})
+
+test('a session link with an odd id reads no file', async ($, on) => {
+  const reads = sessionsSetup(on, { '/p/s1.jsonl': jsonl(Pr('u1', null, 'hello', 1)) }, {})
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '--history', ...typed })
+  const before = { ...reads }
+  for (const bad of ['../x', 'a/b', 'a)b', '']) {
+    expect(await openHistory($ as never, bad)).toMatch(/Not a session id/)
+  }
+  expect(reads).toEqual(before)
+  expect(Object.keys(reads)).toEqual(['/p/s1.jsonl'])
+})
+
+test('a fork link opens its session, and an odd id in the file is no link', async ($, on) => {
+  const reads = history(on, {
+    '/p/s1.jsonl': jsonl(From('s0', 'fork'), Pr('u1', null, 'the fork', 1)),
+    '/p/s0.jsonl': jsonl(Pr('v1', null, 'the original prompt', 1)),
+    '/p/s2.jsonl': jsonl(From('../x', 'fork'), Pr('w1', null, 'sneaky', 1)),
+  })
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '--history', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'link:0:0' })
+  expect((await ui.find({ type: 'Markdown', text: /the original prompt/ }))?.text).toContain('the original prompt')
+  await ui.unmount()
+  expect(Object.keys(reads).some(p => p.includes('..'))).toBe(false)
+})
+
+test('a fork from an odd id in the file is not followed', async ($, on) => {
+  const reads = history(on, {
+    '/p/s2.jsonl': jsonl(From('../x', 'fork'), Pr('w1', null, 'sneaky', 1)),
+    '/x.jsonl': jsonl(Pr('z1', null, 'outside', 1)),
+  }, { transcriptPath: '/p/s2.jsonl' })
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '--history', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Markdown', text: /forked from/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Markdown', text: /sneaky/ })).toBeDefined()
+  await ui.unmount()
+  expect(Object.keys(reads)).toEqual(['/p/s2.jsonl'])
 })

@@ -2,6 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren, RenderSurface } from 'claude-code'
 
 import type { Viewed, Touched, Finder, Seen, ReplyAt, Goto, Instruction } from '../types'
+import { SESSIONS, isSessionId, metaFrom, sessionRows, sessionsBanner, DEFAULT_PERIOD, type SessionMeta } from './sessions'
 import { parseLines, walkBack, historyMarkdown, compactHeading, dayOf, hhmm, type Turn, type Parent } from './transcript'
 
 const PANE = 'file-viewer'
@@ -245,9 +246,10 @@ export const MEMORY = 'claude:memory'
 // And for a session's whole conversation: this one, or another by its id.
 export const HISTORY = 'claude:history'
 export const SESSION_PREFIX = 'claude:session:'
+export { SESSIONS }
 const isHistoryPage = (p: string) => p === HISTORY || p.startsWith(SESSION_PREFIX)
 const sessionIdOf = (p: string) => (p.startsWith(SESSION_PREFIX) ? p.slice(SESSION_PREFIX.length) : undefined)
-const isPage = (p: string) => p === REPLY || p === MEMORY || isHistoryPage(p)
+const isPage = (p: string) => p === REPLY || p === MEMORY || p === SESSIONS || isHistoryPage(p)
 
 type Message = { role: 'user' | 'assistant'; text: string; uuid?: string; toolResults?: unknown[] }
 
@@ -323,7 +325,7 @@ export const linksIn = (text: string): { label: string; target: string }[] => {
   // Lengths are capped so a long run of "[a](" cannot make the search slow.
   for (const m of text.matchAll(/(?<!!)\[([^\]\n]{1,500})\]\(<?([^)>\s]{1,2048})>?(?:\s+"[^"\n]{0,500}")?\)/g)) {
     const target = m[2] ?? ''
-    if (!target || /^[a-z][a-z0-9+.-]*:/i.test(target) || target.startsWith('//')) continue
+    if (!target || (/^[a-z][a-z0-9+.-]*:/i.test(target) && !target.startsWith(SESSION_PREFIX)) || target.startsWith('//')) continue
     if (!found.some(f => f.target === target)) found.push({ label: plain(m[1] ?? target), target })
   }
   return found
@@ -607,6 +609,7 @@ const helpText = () => [
   '/view --reply                 Claude\'s latest reply in the pane',
   '/view --memory                the instruction files this session loaded',
   '/view --history               this whole session, what compaction hid included',
+  '/view --sessions              this project\'s sessions, with the days left before cleanup deletes each',
   '/view --full                  the pane fills the window (Esc goes back)',
   '/view --follow                new Markdown files Claude writes open here: off or on',
   '/view --questions             the reply behind a question opens here: off or on',
@@ -622,6 +625,7 @@ const KEYS = [
   '- links in a file open here (↗ another file, ↓ a heading); `/view file.md:40` or `/view file.md#heading` opens at that spot',
   '- **f** fills the window with the pane for reading (Esc goes back); `/view --full` does the same',
   '- `/view --history` shows this whole session, from before each compaction too; **↑ earlier** at the top reads further back',
+  '- `/view --sessions` lists this project\'s sessions with the days left before Claude Code deletes each; click one to read it',
   '- `/view --memory` lists the instruction files this session loads (CLAUDE.md, memory, imports) with their sizes',
   '- a new Markdown file Claude writes opens here by itself; `/view --follow` turns that off or on',
   '- **o** outline: every heading with its size in tokens; click one to jump there',
@@ -817,6 +821,7 @@ async function putBack($: EngineInterface, source: string): Promise<void> {
 
 const titleOf = (path: string) => (path === REPLY ? "Claude's reply" : path === MEMORY ? 'Instructions'
   : path === HISTORY ? 'This session'
+  : path === SESSIONS ? 'Sessions'
   : path.startsWith(SESSION_PREFIX) ? clean(readers.get(path)?.title ?? path.slice(SESSION_PREFIX.length))
   : baseName(path))
 
@@ -1119,6 +1124,7 @@ async function scrollToEnd($: EngineInterface): Promise<void> {
 // compaction, so what it hid is on screen first; with none, or `atEnd`, at the end.
 // Says where it opened.
 export async function openHistory($: EngineInterface, sessionId?: string, atEnd = false): Promise<string> {
+  if (sessionId !== undefined && !isSessionId(sessionId)) return 'Not a session id.'
   const page = sessionId ? `${SESSION_PREFIX}${sessionId}` : HISTORY
   await readers.get(page)?.busy
   const own = await $.session.info().then(i => i.transcriptPath ?? '', () => '')
@@ -1150,6 +1156,65 @@ export async function openHistory($: EngineInterface, sessionId?: string, atEnd 
   await openPage($, page)
   await scrollToEnd($)
   return 'at its end'
+}
+
+// The project's sessions: each file's title and times from its first 64 KiB and last 256 KiB,
+// cached until the file changes. Only the newest SESSION_READS are read; a read that fails
+// leaves that row with the fallback title.
+const SESSION_HEAD = 64 * 1024
+const SESSION_TAIL = 256 * 1024
+const SESSION_READS = 200
+const sessionCache = new Map<string, { title: string; start?: string; end?: string }>()
+
+// Whole lines of a part cut from a file: the partial line at a cut edge is dropped.
+const wholeLines = (text: string, cutStart: boolean, cutEnd: boolean) => {
+  let out = text
+  if (cutEnd) out = out.slice(0, out.lastIndexOf('\n') + 1)
+  if (cutStart) out = out.slice(out.indexOf('\n') + 1)
+  return out
+}
+
+async function sessionMeta($: EngineInterface, dir: string, id: string, size: number, mtimeMs: number, isRead: boolean): Promise<SessionMeta> {
+  const path = `${dir}/${id}.jsonl`
+  const base = { id, path, size, mtimeMs }
+  if (!isRead) return { ...base, title: '(not read)' }
+  const key = `${id}:${mtimeMs}`
+  const hit = sessionCache.get(key)
+  if (hit) return { ...base, ...hit }
+  try {
+    let head: string
+    let tail: string
+    if (size <= SESSION_HEAD + SESSION_TAIL) {
+      head = tail = await $.fs.read(path, { as: 'text', offset: 0, length: size })
+    } else {
+      head = wholeLines(await $.fs.read(path, { as: 'text', offset: 0, length: SESSION_HEAD }), false, true)
+      tail = wholeLines(await $.fs.read(path, { as: 'text', offset: size - SESSION_TAIL, length: SESSION_TAIL }), true, false)
+    }
+    const m = metaFrom(head, tail)
+    const found = { title: m.title ?? m.firstPrompt ?? '(untitled)', start: m.start, end: m.end }
+    sessionCache.set(key, found)
+    if (sessionCache.size > 2000) sessionCache.delete(sessionCache.keys().next().value as string)
+    return { ...base, ...found }
+  } catch {
+    return { ...base, title: '(untitled)' }
+  }
+}
+
+async function loadSessions($: EngineInterface): Promise<{ list: SessionMeta[]; current: string; period: number; isDefault: boolean }> {
+  const own = await $.session.info().then(i => i.transcriptPath ?? '', () => '')
+  const dir = own ? dirOf(own) : ''
+  const setting = await $.settings.read({ key: 'cleanupPeriodDays' }).catch(() => undefined)
+  const isSet = typeof setting === 'number' && isFinite(setting) && setting > 0
+  const entries = dir ? await $.fs.list(dir).catch(() => []) : []
+  const files = entries
+    .filter(f => f.kind === 'file' && f.name.endsWith('.jsonl') && isSessionId(f.name.slice(0, -6)))
+    .sort((a, b) => b.mtimeMs - a.mtimeMs)
+  const list: SessionMeta[] = []
+  for (let i = 0; i < files.length; i += 8) {
+    list.push(...await Promise.all(files.slice(i, i + 8).map((f, k) =>
+      sessionMeta($, dir, f.name.slice(0, -6), f.size, f.mtimeMs, i + k < SESSION_READS))))
+  }
+  return { list, current: idOf(own), period: isSet ? (setting as number) : DEFAULT_PERIOD, isDefault: !isSet }
 }
 
 async function openPage($: EngineInterface, page: string): Promise<void> {
@@ -1260,7 +1325,7 @@ export const register: Register = on => {
     await $.command.register({
       name: 'view',
       description: 'Show a file in the side pane: /view path/to/file.md (relative, ~ or absolute)',
-      argumentHint: '<path>[:line|#heading] | --help | --reply | --history | --memory | --full | --follow | --questions | --bookmark | --close',
+      argumentHint: '<path>[:line|#heading] | --help | --reply | --history | --sessions | --memory | --full | --follow | --questions | --bookmark | --close',
     })
     // Once per new version: a line on what it added (or, on a first install, how to start).
     if (e.isInteractive) {
@@ -1345,6 +1410,10 @@ export const register: Register = on => {
       const where = await openHistory($)
       return { text: `Showing this session in the pane ${where}, what compaction hid included. ↑ earlier at the top reads further back.` }
     }
+    if (typed === '--sessions') {
+      await openPage($, SESSIONS)
+      return { text: 'Showing this project\'s sessions in the pane, with the days left before Claude Code deletes each.' }
+    }
     // Every known flag is handled above: a leftover --word is a typo, not a file.
     if (typed.startsWith('--') && !typed.includes('/')) {
       return { text: `Unknown option ${typed}. /view --help lists them.` }
@@ -1398,6 +1467,7 @@ export const register: Register = on => {
     const touched = await read($, recent)
     const isReply = path === REPLY
     const isMemory = path === MEMORY
+    const isSessions = path === SESSIONS
     const isHistory = isHistoryPage(path)
     const reader = isHistory ? readers.get(path) : undefined
     if (isHistory) await read($, histTick)
@@ -1474,6 +1544,10 @@ export const register: Register = on => {
       {isMemory ? (
         <Box key="path" flexDirection="row" paddingX={1}>
           <Text dimColor>Instruction files: CLAUDE.md, memory and their imports</Text>
+        </Box>
+      ) : isSessions ? (
+        <Box key="path" flexDirection="row" paddingX={1}>
+          <Text dimColor>Sessions of this project, and the days each has left before cleanup</Text>
         </Box>
       ) : isHistory ? (
         <Box key="path" flexDirection="row" paddingX={1}>
@@ -1555,6 +1629,22 @@ export const register: Register = on => {
       </Box>
     )
     if (!isPage(path) && BINARY_EXT.test(path)) return bare(binary)
+    if (isSessions) {
+      const { list, current, period, isDefault } = await loadSessions($)
+      const rows = sessionRows(list, period, current, Date.now())
+      const banner = sessionsBanner(rows, period, isDefault)
+      if (!rows.length) return bare(<Text dimColor>No sessions found for this project.</Text>)
+      return bare(
+        <Box flexDirection="column">
+          {banner && <Text key="sess-banner" color="warning">{clean(banner)}</Text>}
+          {rows.map(row => (
+            <Button key={`sess:${row.id}`} plain onPress={() => openHistory($, row.id)}>
+              <Text color={row.isClose ? 'warning' : undefined} dimColor={!row.isClose && !row.isCurrent}>{clean(`↗ ${row.label}`)}</Text>
+            </Button>
+          ))}
+        </Box>,
+      )
+    }
     let size = 0
     let mtimeMs = 0
     let body = ''
@@ -1880,6 +1970,11 @@ export const register: Register = on => {
       if (seg.kind !== 'md') continue
       const row: Hop[] = []
       for (const [k, link] of linksIn(seg.text).entries()) {
+        if (link.target.startsWith(SESSION_PREFIX)) {
+          const id = link.target.slice(SESSION_PREFIX.length)
+          if (isSessionId(id)) row.push({ label: `↗ ${link.label}`, key: `link:${n}:${k}`, go: () => openHistory($, id) })
+          continue
+        }
         const [file = '', anchor] = link.target.split('#')
         if (!file) {
           const to = headLine.get(decoded(anchor ?? '').toLowerCase())
