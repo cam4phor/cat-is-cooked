@@ -777,6 +777,31 @@ async function copyText($: EngineInterface, text: string, surface: RenderSurface
   $.ui.toast(done.isCopied ? said : `Could not copy (${done.reason})`)
 }
 
+// A part of the history goes into the prompt: as text when short, else as a file in the
+// session's scratchpad (or the temp folder) that the prompt points at. Never sent.
+export const PUT_BACK_INLINE = 4000
+async function putBack($: EngineInterface, source: string): Promise<void> {
+  const text = source.replace(/^> ?/gm, '')
+  const toast = (said: string) => { try { $.ui.toast(clean(said)) } catch { /* nothing to tell */ } }
+  const fill = (what: string) => $.prompt.fill({ text: what, mode: 'insert' }).catch(() => ({ isFilled: false }))
+  if (Array.from(text).length <= PUT_BACK_INLINE) {
+    const filled = await fill(`From earlier in this session:\n\n${text}\n\n`)
+    toast(filled.isFilled ? 'Added to your prompt. Esc goes back to it.' : 'Could not reach the prompt box')
+    return
+  }
+  try {
+    const dir = ((await $.session.info()).scratchpadDir ?? (await $.env.get('TMPDIR')) ?? '/tmp').replace(/\/+$/, '') || '/tmp'
+    const now = new Date()
+    const stamp = [now.getHours(), now.getMinutes(), now.getSeconds()].map(n => String(n).padStart(2, '0')).join('')
+    const path = `${dir}/earlier-${stamp}.md`
+    await $.fs.write(path, text)
+    const filled = await fill(`@${path} `)
+    toast(filled.isFilled ? `Put back as a file: ${showPath(path)}` : 'Could not reach the prompt box')
+  } catch (error) {
+    toast(`Could not write the file (${error instanceof Error ? error.message : 'error'})`)
+  }
+}
+
 const titleOf = (path: string) => (path === REPLY ? "Claude's reply" : path === MEMORY ? 'Instructions'
   : path === HISTORY ? 'This session'
   : path.startsWith(SESSION_PREFIX) ? clean(readers.get(path)?.title ?? path.slice(SESSION_PREFIX.length))
@@ -1778,9 +1803,11 @@ export const register: Register = on => {
           <Box flexDirection="row" columnGap={2} flexShrink={0} display="none" hover={{ scope, display: 'flex' }}>
             <Button key={`sec-copy:${n}`} plain dimColor label="⧉ copy" onPress={press => copyText($, source, press.surface, `Copied the section: ${preview(title)}`)} />
             <Button key={`sec-text:${n}`} plain dimColor label="⧉ text" onPress={press => copyText($, asText(source), press.surface, `Copied the section as plain text: ${preview(title)}`)} />
-            <Button key={`sec-ask:${n}`} plain dimColor label="@ ask"
-              onPress={() => ask(isReply ? `About the "${title}" part of your reply: `
-                : isCut ? `${path} (section "${title}") ` : `${path}:${seg.start + 1}-${last} (section "${title}") `)} />
+            {isHistory
+              ? <Button key={`sec-back:${n}`} plain dimColor label="↩ put back" onPress={() => putBack($, source)} />
+              : <Button key={`sec-ask:${n}`} plain dimColor label="@ ask"
+                onPress={() => ask(isReply ? `About the "${title}" part of your reply: `
+                  : isCut ? `${path} (section "${title}") ` : `${path}:${seg.start + 1}-${last} (section "${title}") `)} />}
           </Box>
         </Box>
       )

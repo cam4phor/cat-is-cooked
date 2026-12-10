@@ -897,7 +897,7 @@ const jsonl = (...lines: string[]) => lines.join('\n') + '\n'
 // The host's fs for transcripts: bytes as base64, text decoded (a cut character as U+FFFD).
 // `page` is the page size the viewer reads, through FILE_VIEWER_PAGE_BYTES; `fails` makes
 // the text reads it matches reject. Both can change during a test.
-type HistoryOptions = { page?: number; transcriptPath?: string; fails?: (offset: number) => boolean }
+type HistoryOptions = { page?: number; transcriptPath?: string; scratchpadDir?: string; fails?: (offset: number) => boolean }
 const history = (on: On, files: Record<string, string>, options: HistoryOptions = {}) => {
   const reads: Record<string, number> = {}
   const { transcriptPath = '/p/s1.jsonl' } = options
@@ -906,7 +906,7 @@ const history = (on: On, files: Record<string, string>, options: HistoryOptions 
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.cwd', () => ({ value: '/w' }))
-  on('session.info', () => ({ value: { transcriptPath } }) as never)
+  on('session.info', () => ({ value: { transcriptPath, scratchpadDir: options.scratchpadDir } }) as never)
   on('fs.list', () => ({ value: [] }))
   on('env.get', (_, e) => ({ value: e.name === 'FILE_VIEWER_PAGE_BYTES' && options.page ? String(options.page) : undefined }))
   on('fs.stat', (_, e) => {
@@ -1080,5 +1080,53 @@ test('a line too large to read is skipped with a note', async ($, on) => {
   expect(await ui.find({ type: 'Markdown', text: /first prompt/ })).toBeDefined()   // the walk went on past it
   expect(await ui.find({ type: 'Markdown', text: /yyyy/ })).toBeUndefined()
   expect((await ui.find({ type: 'Text', text: /too large to show/ }))?.text).toBe('One entry too large to show was skipped.')
+  await ui.unmount()
+})
+
+// Put back: a part of the history goes into the prompt.
+const putBack = async ($: any, on: On, file: string, scratch: string | undefined = '/scratch') => {
+  const filled: string[] = []
+  const written: { path: string; text: string }[] = []
+  const toasts: string[] = []
+  history(on, { '/p/s1.jsonl': file }, { scratchpadDir: scratch })
+  on('prompt.fill', (_, e) => { filled.push(e.text); return { isFilled: true, text: e.text } })
+  on('fs.write', (_, e) => { written.push({ path: e.path, text: e.text }); return { value: { version: 1 } } as never })
+  on('ui.toast', (_, e) => { toasts.push(e.text); return { value: undefined } })
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '--history', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  return { ui, filled, written, toasts }
+}
+
+test('put back inserts a short section as text', async ($, on) => {
+  const { ui, filled } = await putBack($, on, jsonl(Pr('u1', null, 'why is the sky blue', 1), Re('a1', 'u1', 'scattering', 2)))
+  expect(await ui.find({ key: 'sec-ask:1' })).toBeUndefined()   // no meaningless "claude:history:a-b" ask
+  await ui.press({ key: 'sec-back:1' })
+  expect(filled).toHaveLength(1)
+  expect(filled[0]).toMatch(/^From earlier in this session:\n\n/)
+  expect(filled[0]).toContain('why is the sky blue')
+  expect(filled[0]).not.toContain('> ')
+  expect(filled[0]).toMatch(/\n\n$/)
+  await ui.unmount()
+})
+
+test('put back hands a long section over as a file', async ($, on) => {
+  const { ui, filled, written, toasts } = await putBack($, on, jsonl(Pr('u1', null, 'q', 1), Re('a1', 'u1', 'x'.repeat(5000), 2)))
+  await ui.press({ key: 'sec-back:1' })
+  expect(written).toHaveLength(1)
+  expect(written[0]!.path).toMatch(/^\/scratch\/earlier-\d{6}\.md$/)
+  expect(written[0]!.text).toContain('x'.repeat(5000))
+  expect(filled).toEqual([`@${written[0]!.path} `])
+  expect(toasts.join('\n')).toContain(`Put back as a file: ${written[0]!.path}`)
+  await ui.unmount()
+})
+
+test('put back is not offered on ordinary files', async ($, on) => {
+  seat(on, { '/x/a.md': DOC })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ key: 'sec-copy:2' })).toBeDefined()
+  expect(await ui.find({ key: 'sec-back:2' })).toBeUndefined()
   await ui.unmount()
 })
