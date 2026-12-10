@@ -146,6 +146,7 @@ Success: opening any of those shows the diagram drawn in the pane, with a one-cl
 5. **Budget order.**
    - One pass, top to bottom, in the same order as the click-to-copy cards; history pages go newest first, as they already do.
    - A diagram's cost is its characters plus one node per line plus 4.
-   - A diagram that doesn't fit shows its code with `the pane is full`.
-   - Diagrams don't reserve space ahead of cards.
+   - A diagram that doesn't fit shows its code with `the pane is full`. Once there is no room even for that row, it is a plain code block.
+   - Every block is charged up front, a diagram as the plain code block it can fall back to, so nodes past the limit can't blank the pane.
+   - Diagrams take their share before paragraph cards do (ruling R15, revised from "no reserve ahead of cards"). The two lose differently: a diagram that loses falls back to its code, while a paragraph that loses still draws, as Markdown, and only loses its click target. So the budget goes to the one whose loss shows.
 6. **The code-block drawing.** Touching it is allowed. Non-Mermaid code blocks must look and behave exactly as before. The Mermaid row and the warning line are drawn by the new diagram block, which reuses the code drawing for its code view.

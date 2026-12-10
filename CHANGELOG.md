@@ -5,10 +5,10 @@ What each version of `file-viewer` added. After an update, the first session sho
 ## 0.11.0 (2026-12-10)
 - Mermaid diagrams: a ```` ```mermaid ```` fence in Markdown, in the history or in a reply is drawn as a box-drawing diagram. A row under each one shows its kind and `◇ diagram` / `‹› code` / `⧉ copy`. Flowchart/graph, state, sequence, class, ER and xychart are drawn.
 - A left-to-right (or right-to-left) flowchart that is too wide is drawn top-down, and its row says "drawn top-down to fit".
-- A diagram that can't be drawn shows its code under a dim `Couldn't draw this diagram: <reason>`: a syntax error, `<kind> diagrams aren't drawn yet` (pie, gantt and the others), too wide for the pane (`f` gives it the whole window), too long (over 20 KB), too big to draw, or the pane is full.
+- A diagram that can't be drawn shows its code under a dim `Couldn't draw this diagram: <reason>`: a syntax error, the first line doesn't name a diagram kind, `<kind> diagrams aren't drawn yet` (pie, gantt and the others), too wide for the pane (`f` gives it the whole window), too long (over 20 KB), too big to draw, the pane is full, or drawn before (reopen the file to draw it again). Past what the pane can hold, diagrams show as plain code.
 - A file with many diagrams fills them in one at a time (`drawing…`), so the pane never stalls.
-- `.mmd` and `.mermaid` files open as a diagram. `r` (or the `raw` chip) shows the code with line numbers; `/view file.mmd:40` and find (`/`) open the code.
-- Large ER and class schemas (about 90 entities with attributes or more) are "too big to draw", by design: it keeps every draw under about half a second.
+- `.mmd` and `.mermaid` files open as a diagram. `r` (or the `raw` chip) shows the code with line numbers; `/view file.mmd:40` and find (`/`) open the code of that file only. Find already open when a diagram file opens shows its code too.
+- Very large ER diagrams (about 150 or more linked entities with attributes) are "too big to draw", by design: it keeps every draw under about half a second. Most other very large ER and class diagrams reach the 20 KB limit first.
 - The engine is the text renderer of beautiful-mermaid (MIT, Craft Docs), a port of mermaid-ascii (MIT, Alexander Grooff), vendored with fixes for hangs on deep chains and on back edges to the top row, and a work limit (`hooks/vendor/beautiful-mermaid/VENDORED.md`). It runs offline; nothing is installed or sent anywhere.
 
 ## 0.10.0 (2026-12-10)
