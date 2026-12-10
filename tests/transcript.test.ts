@@ -83,3 +83,37 @@ test("the cut line goes where Claude's memory starts", () => {
   expect(md).toMatch(/> second/)
   expect(compactHeading(turns[4] as never)).toContain('(auto)')
 })
+
+test('the cut line finds a head that is a thinking-only entry', () => {
+  const lines = [
+    L({ type: 'user', uuid: 'p1', timestamp: T(1), message: { content: 'first' } }),
+    L({ type: 'assistant', uuid: 'r1', parentUuid: 'p1', timestamp: T(2), message: { content: [{ type: 'text', text: 'one' }] } }),
+    L({ type: 'assistant', uuid: 'th', parentUuid: 'r1', timestamp: T(3), message: { content: [{ type: 'thinking', thinking: 'hm' }] } }),
+    L({ type: 'assistant', uuid: 'r2', parentUuid: 'th', timestamp: T(4), message: { content: [{ type: 'text', text: 'two' }] } }),
+    L({ type: 'system', subtype: 'compact_boundary', uuid: 'c1', parentUuid: 'r2', timestamp: T(5),
+      compactMetadata: { trigger: 'auto', preTokens: 142000, postTokens: 18000, preservedSegment: { headUuid: 'th', anchorUuid: 'x', tailUuid: 'r2' } } }),
+  ]
+  const nodes = parseLines(lines.join('\n'), 'self').nodes
+  const { shown } = walkBack(nodes, 'c1')
+  const md = historyMarkdown(shown, [], Date.now())
+  const cut = md.indexOf('✂ Compacted')
+  expect(cut).toBeGreaterThan(md.indexOf('**Claude**'))
+  expect(cut).toBeLessThan(md.indexOf('two'))
+  expect(md.indexOf('one')).toBeLessThan(cut)
+  expect(md.indexOf('first')).toBeLessThan(cut)
+  expect(md.split("*kept in Claude's memory*").length).toBe(2)
+  expect(md.indexOf("*kept in Claude's memory*")).toBeGreaterThan(cut)
+  expect(md.indexOf("*kept in Claude's memory*")).toBeLessThan(md.indexOf('two'))
+})
+
+test('a head after the boundary keeps the cut at the boundary', () => {
+  const turns: Turn[] = [
+    { kind: 'prompt', uuid: 'p1', at: T(1), text: 'first' },
+    { kind: 'compact', uuid: 'c', at: T(2), trigger: 'auto', pre: 2000, post: 1000, keptFrom: 'later' },
+    { kind: 'prompt', uuid: 'later', at: T(3), text: 'after' },
+  ]
+  const md = historyMarkdown(turns, [], Date.now())
+  expect(md.indexOf('first')).toBeLessThan(md.indexOf('✂ Compacted'))
+  expect(md.indexOf('✂ Compacted')).toBeLessThan(md.indexOf('after'))
+  expect(md).not.toContain("kept in Claude's memory")
+})

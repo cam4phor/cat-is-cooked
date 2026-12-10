@@ -1,10 +1,11 @@
 // Pure transcript parsing: JSONL lines in, nodes/turns/Markdown out. No I/O.
 
-export type Turn =
+export type Turn = (
   | { kind: 'prompt'; uuid: string; at: string; text: string }
   | { kind: 'reply'; uuid: string; at: string; text: string; tools: string[] }
   | { kind: 'compact'; uuid: string; at: string; trigger: string; pre: number; post: number; keptFrom?: string }
   | { kind: 'summary'; uuid: string; at: string; text: string }
+) & { aliases?: string[] } // aliases: uuids of turn-less path nodes just before this turn
 export type Node = { uuid: string; parent?: string; turn?: Turn }
 export type Parent = { id: string; via: 'compact' | 'clear' | 'fork' | 'launch' }
 export type Parsed = { nodes: Node[]; parents: Parent[]; title?: string; leaf?: string }
@@ -79,17 +80,24 @@ export function walkBack(nodes: Node[], from: string | undefined, strays: Set<st
   const shown: Turn[] = []
   const rewound: string[] = []
   let target = from
+  let pending: string[] = [] // turn-less path nodes seen since the last shown turn (newest first)
+  const flush = () => {
+    const last = shown[shown.length - 1]
+    if (last && pending.length) last.aliases = [...pending].reverse()
+    pending = []
+  }
   for (let i = nodes.length - 1; i >= 0; i--) {
     const n = nodes[i]
     if (!n) continue
     if (target !== undefined && n.uuid === target) {
-      if (n.turn) shown.push(n.turn)
+      if (n.turn) { flush(); shown.push(n.turn) } else pending.push(n.uuid)
       if (strays.has(n.uuid) && !rewound.includes(n.uuid)) rewound.push(n.uuid)
       target = n.parent
     } else if (n.turn?.kind === 'prompt' && n.parent) {
       strays.add(n.parent)
     }
   }
+  flush()
   return { shown: shown.reverse(), next: target, rewoundAt: rewound.reverse() }
 }
 
@@ -115,11 +123,12 @@ export function historyMarkdown(turns: Turn[], rewoundAt: string[], _now: number
   const keptMark = new Set<string>()
   turns.forEach((t, i) => {
     if (t.kind !== 'compact' || !t.keptFrom) return
-    const ki = turns.findIndex(x => x.uuid === t.keptFrom)
-    if (ki < 0 || ki >= i) return
-    cutBefore.set(t.keptFrom, [...(cutBefore.get(t.keptFrom) ?? []), t])
+    const ki = turns.findIndex(x => x.uuid === t.keptFrom || x.aliases?.includes(t.keptFrom!))
+    const head = turns[ki]
+    if (!head || ki >= i) return
+    cutBefore.set(head.uuid, [...(cutBefore.get(head.uuid) ?? []), t])
     placed.add(t.uuid)
-    keptMark.add(t.keptFrom)
+    keptMark.add(head.uuid)
   })
 
   const out: string[] = []
