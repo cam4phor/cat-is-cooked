@@ -244,6 +244,7 @@ function deduplicateSubgraphNodes(
 function isAncestorOrSelf(candidate: AsciiSubgraph, target: AsciiSubgraph): boolean {
   let current: AsciiSubgraph | null = target
   while (current !== null) {
+    spendWork(1) // claude-file-viewer edit: a walk up the nesting, per node per subgraph
     if (current === candidate) return true
     current = current.parent
   }

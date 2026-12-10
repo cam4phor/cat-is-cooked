@@ -1161,8 +1161,15 @@ export function drawSubgraphLabel(sg: AsciiSubgraph, graph: AsciiGraph): [Canvas
 
 /** Sort subgraphs by nesting depth (shallowest first) for correct layered rendering. */
 function sortSubgraphsByDepth(subgraphs: AsciiSubgraph[]): AsciiSubgraph[] {
+  // claude-file-viewer edit: each depth is worked out once (it was a walk up the nesting per comparison). Same order.
+  const depths = new Map<AsciiSubgraph, number>()
   function getDepth(sg: AsciiSubgraph): number {
-    return sg.parent === null ? 0 : 1 + getDepth(sg.parent)
+    let d = depths.get(sg)
+    if (d === undefined) {
+      d = sg.parent === null ? 0 : 1 + getDepth(sg.parent)
+      depths.set(sg, d)
+    }
+    return d
   }
   const sorted = [...subgraphs]
   sorted.sort((a, b) => getDepth(a) - getDepth(b))

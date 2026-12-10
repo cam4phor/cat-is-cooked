@@ -244,10 +244,10 @@ export function mergeCanvases(
   }
 
   const merged = mkCanvas(maxX, maxY)
-  // claude-file-viewer edit: work budget (reads every cell of the base and of each overlay)
-  let read = base.length * (base[0]?.length ?? 0)
+  // claude-file-viewer edit: work budget (copies every cell of the base, and reads every cell of each overlay)
+  let read = 0
   for (const overlay of overlays) read += overlay.length * (overlay[0]?.length ?? 0)
-  spendWork(read * MERGE_CELL_COST)
+  spendWork(base.length * (base[0]?.length ?? 0) * COPY_CELL_COST + read * MERGE_CELL_COST)
 
   // Copy base
   for (let x = 0; x <= maxX; x++) {

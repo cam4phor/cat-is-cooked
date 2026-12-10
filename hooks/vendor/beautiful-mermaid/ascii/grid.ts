@@ -17,7 +17,7 @@ import { analyzeEdgeBundles, processBundles } from './edge-bundling'
 import { drawBox } from './draw'
 import { maxLineWidth, lineCount } from './multiline-utils'
 import { getShapeDimensions } from './shapes/index'
-import { spendWork } from './work'
+import { spendWork, MAP_STEP_COST, SUBGRAPH_SCAN_COST } from './work'
 
 // ============================================================================
 // Grid coordinate → drawing coordinate conversion
@@ -37,14 +37,23 @@ export function gridToDrawingCoord(
     ? { x: c.x + dir.x, y: c.y + dir.y }
     : c
 
+  // claude-file-viewer edit: prefix sums once the sizes are final, not a loop per call. Called once per node and per
+  // path point, the loop made layout quadratic: 5,000 boxes in a row took 0.8 s here.
+  const sums = gridSums.get(graph)
   let x = 0
-  for (let col = 0; col < target.x; col++) {
-    x += graph.columnWidth.get(col) ?? 0
-  }
-
   let y = 0
-  for (let row = 0; row < target.y; row++) {
-    y += graph.rowHeight.get(row) ?? 0
+  if (sums && sums.cols === graph.columnWidth.size && sums.rows === graph.rowHeight.size) {
+    x = prefixAt(sums.colPrefix, target.x)
+    y = prefixAt(sums.rowPrefix, target.y)
+  } else {
+    for (let col = 0; col < target.x; col++) {
+      spendWork(1)
+      x += graph.columnWidth.get(col) ?? 0
+    }
+    for (let row = 0; row < target.y; row++) {
+      spendWork(1)
+      y += graph.rowHeight.get(row) ?? 0
+    }
   }
 
   const colW = graph.columnWidth.get(target.x) ?? 0
@@ -53,6 +62,32 @@ export function gridToDrawingCoord(
     x: x + Math.floor(colW / 2) + graph.offsetX,
     y: y + Math.floor(rowH / 2) + graph.offsetY,
   }
+}
+
+// claude-file-viewer edit: prefix sums of column widths and row heights, built by freezeGridSums() once createMapping
+// has finished sizing the grid (nothing writes the sizes after that). prefix[k] is the sum of sizes 0..k-1.
+const gridSums = new WeakMap<AsciiGraph, { cols: number; rows: number; colPrefix: number[]; rowPrefix: number[] }>()
+
+function prefixOf(sizes: Map<number, number>): number[] {
+  let maxKey = -1
+  for (const k of sizes.keys()) if (k > maxKey) maxKey = k
+  spendWork(maxKey + 2)
+  const prefix = [0]
+  for (let k = 0; k <= maxKey; k++) prefix.push(prefix[k]! + (sizes.get(k) ?? 0))
+  return prefix
+}
+
+/** The sum of sizes 0..n-1: what the original loop added up. */
+function prefixAt(prefix: number[], n: number): number {
+  if (!(n > 0)) return 0
+  return prefix[Math.min(n, prefix.length - 1)]!
+}
+
+function freezeGridSums(graph: AsciiGraph): void {
+  gridSums.set(graph, {
+    cols: graph.columnWidth.size, rows: graph.rowHeight.size,
+    colPrefix: prefixOf(graph.columnWidth), rowPrefix: prefixOf(graph.rowHeight),
+  })
 }
 
 /** Convert a path of grid coords to drawing coords. */
@@ -79,6 +114,7 @@ export function reserveSpotInGrid(
   requested: GridCoord,
   effectiveDir?: 'LR' | 'TD',
 ): GridCoord {
+  spendWork(MAP_STEP_COST) // claude-file-viewer edit: a collision retries one block over, once per block in the way
   // Determine direction for collision handling
   const dir = effectiveDir ?? getEffectiveDirection(graph, node)
 
@@ -176,7 +212,7 @@ export function increaseGridSizeForPath(graph: AsciiGraph, path: GridCoord[]): v
 
 function isNodeInAnySubgraph(graph: AsciiGraph, node: AsciiNode): boolean {
   return graph.subgraphs.some(sg => {
-    spendWork(sg.nodes.length + 1) // claude-file-viewer edit: work budget
+    spendWork(sg.nodes.length + SUBGRAPH_SCAN_COST) // claude-file-viewer edit: work budget
     return sg.nodes.includes(node)
   })
 }
@@ -189,7 +225,7 @@ export function getNodeSubgraph(graph: AsciiGraph, node: AsciiNode): AsciiSubgra
   // Find the innermost (most deeply nested) subgraph containing the node
   let innermost: AsciiSubgraph | null = null
   for (const sg of graph.subgraphs) {
-    spendWork(sg.nodes.length + 1) // claude-file-viewer edit: called per node and per edge
+    spendWork(sg.nodes.length + SUBGRAPH_SCAN_COST) // claude-file-viewer edit: called per node and per edge
     if (sg.nodes.includes(node)) {
       // Check if this subgraph is deeper (more nested) than current innermost
       if (!innermost || isAncestorOrSelf(innermost, sg)) {
@@ -204,6 +240,7 @@ export function getNodeSubgraph(graph: AsciiGraph, node: AsciiNode): AsciiSubgra
 function isAncestorOrSelf(candidate: AsciiSubgraph, target: AsciiSubgraph): boolean {
   let current: AsciiSubgraph | null = target
   while (current !== null) {
+    spendWork(1) // claude-file-viewer edit: a walk up the nesting, per containing subgraph, per lookup
     if (current === candidate) return true
     current = current.parent
   }
@@ -233,6 +270,7 @@ function hasIncomingEdgeFromOutsideSubgraph(graph: AsciiGraph, node: AsciiNode):
   if (!nodeSg) return false
 
   let hasExternalEdge = false
+  spendWork(graph.edges.length) // claude-file-viewer edit: work budget (this scans every edge, per node)
   for (const edge of graph.edges) {
     if (edge.to === node) {
       const sourceSg = getNodeSubgraph(graph, edge.from)
@@ -249,6 +287,7 @@ function hasIncomingEdgeFromOutsideSubgraph(graph: AsciiGraph, node: AsciiNode):
   for (const otherNode of nodeSg.nodes) {
     if (otherNode === node || !otherNode.gridCoord) continue
     let otherHasExternal = false
+    spendWork(graph.edges.length) // claude-file-viewer edit: every edge, per node in the subgraph
     for (const edge of graph.edges) {
       if (edge.to === otherNode) {
         const sourceSg = getNodeSubgraph(graph, edge.from)
@@ -272,6 +311,7 @@ function hasIncomingEdgeFromOutsideSubgraph(graph: AsciiGraph, node: AsciiNode):
 
 function calculateSubgraphBoundingBox(graph: AsciiGraph, sg: AsciiSubgraph): void {
   if (sg.nodes.length === 0) return
+  spendWork(sg.children.length + sg.nodes.length) // claude-file-viewer edit: called for every subgraph, recursing into all below it
 
   let minX = 1_000_000
   let minY = 1_000_000
@@ -316,6 +356,7 @@ function ensureSubgraphSpacing(graph: AsciiGraph): void {
   const rootSubgraphs = graph.subgraphs.filter(sg => sg.parent === null && sg.nodes.length > 0)
 
   for (let i = 0; i < rootSubgraphs.length; i++) {
+    spendWork(rootSubgraphs.length) // claude-file-viewer edit: every pair of root subgraphs
     for (let j = i + 1; j < rootSubgraphs.length; j++) {
       const sg1 = rootSubgraphs[i]!
       const sg2 = rootSubgraphs[j]!
@@ -426,6 +467,7 @@ export function createMapping(graph: AsciiGraph): void {
     if (!nodeSg) return true  // external nodes: keep as roots
 
     // Check if this subgraph node has incoming edges from outside its subgraph
+    spendWork(graph.edges.length) // claude-file-viewer edit: every edge, per root in a subgraph
     for (const edge of graph.edges) {
       if (edge.to === node) {
         const sourceSg = getNodeSubgraph(graph, edge.from)
@@ -489,6 +531,7 @@ export function createMapping(graph: AsciiGraph): void {
   let placedCount = externalRootNodes.length + subgraphRootNodes.length
   while (placedCount < graph.nodes.length) {
     const prevCount = placedCount
+    spendWork(graph.nodes.length) // claude-file-viewer edit: a pass over every node; a chain declared in reverse places one per pass
     for (const node of graph.nodes) {
       if (node.gridCoord === null) continue  // skip unplaced nodes
       const gc = node.gridCoord
@@ -560,6 +603,7 @@ export function createMapping(graph: AsciiGraph): void {
   }
 
   // Convert grid coords → drawing coords and generate box drawings
+  freezeGridSums(graph) // claude-file-viewer edit: the grid's sizes are final from here
   for (const node of graph.nodes) {
     node.drawingCoord = gridToDrawingCoord(graph, node.gridCoord!)
     node.drawing = drawBox(node, graph)
@@ -576,12 +620,23 @@ export function createMapping(graph: AsciiGraph): void {
 // Graph traversal helpers
 // ============================================================================
 
-/** Get all edges originating from a node. */
-function getEdgesFromNode(graph: AsciiGraph, node: AsciiNode): AsciiGraph['edges'] {
-  return graph.edges.filter(e => e.from.name === node.name)
-}
+// claude-file-viewer edit: children by source name, built once per edge list. getChildren used to filter every
+// edge on each call, and layout calls it per node per pass: a fork of 1,500 states spent 0.2 s here. Same order.
+const childIndex = new WeakMap<AsciiGraph['edges'], { length: number; byName: Map<string, AsciiNode[]> }>()
 
 /** Get all direct children of a node (targets of outgoing edges). */
 function getChildren(graph: AsciiGraph, node: AsciiNode): AsciiNode[] {
-  return getEdgesFromNode(graph, node).map(e => e.to)
+  let index = childIndex.get(graph.edges)
+  if (!index || index.length !== graph.edges.length) {
+    spendWork(graph.edges.length)
+    const byName = new Map<string, AsciiNode[]>()
+    for (const e of graph.edges) {
+      const list = byName.get(e.from.name)
+      if (list) list.push(e.to)
+      else byName.set(e.from.name, [e.to])
+    }
+    index = { length: graph.edges.length, byName }
+    childIndex.set(graph.edges, index)
+  }
+  return (index.byName.get(node.name) ?? []).slice()
 }

@@ -16,6 +16,7 @@ import type { XYChart } from '../xychart/types'
 import type { AsciiConfig, AsciiTheme, ColorMode, CharRole, Canvas, RoleCanvas } from './types'
 import { colorizeText } from './ansi'
 import { getSeriesColor, CHART_ACCENT_FALLBACK } from '../xychart/colors'
+import { spendWork, noProgress, COLUMN_COST, TEXT_CELL_COST, WRITE_COST } from './work'
 
 // ============================================================================
 // Constants
@@ -150,6 +151,9 @@ function renderVertical(
     const t = (v - yRange.min) / (yRange.max - yRange.min || 1)
     return Math.round(t * (plotH - 1))
   }
+  // claude-file-viewer edit: data is drawn clamped to the axis range, so bars and lines stop at the plot's edge.
+  // Unclamped, a value far outside the range looped once per row up to it (1e7 on a 0..1 axis took 30 s).
+  const dataRow = (v: number): number => valueToRow(clampToRange(v, yRange))
   const bandCenter = (i: number): number => plotLeft + Math.floor(bandW * (i + 0.5))
 
   // 1. Title
@@ -225,7 +229,7 @@ function renderVertical(
     const usable = Math.max(1, bandW - 2)
     const singleBarW = Math.max(1, Math.min(Math.floor(usable / barCount), 8))
     const groupW = singleBarW * barCount + (barCount - 1)
-    const baseRow = valueToRow(Math.max(0, yRange.min))
+    const baseRow = dataRow(Math.max(0, yRange.min))
 
     for (let bIdx = 0; bIdx < barEntries.length; bIdx++) {
       const entry = barEntries[bIdx]!
@@ -234,7 +238,7 @@ function renderVertical(
         const cx = bandCenter(i)
         const groupLeft = cx - Math.floor(groupW / 2)
         const bx = groupLeft + bIdx * (singleBarW + 1)
-        const valRow = valueToRow(entry.data[i]!)
+        const valRow = dataRow(entry.data[i]!)
         const fromRow = Math.min(baseRow, valRow)
         const toRow = Math.max(baseRow, valRow)
 
@@ -257,7 +261,7 @@ function renderVertical(
   for (const entry of lineEntries) {
     if (entry.data.length === 0) continue
     const hexColor = seriesColors[entry.globalIdx]!
-    drawStaircaseLine(canvas, roles, entry.data, bandCenter, valueToRow, plotTop, plotH, plotLeft, bandW * dataCount, ch, hexColors, hexColor)
+    drawStaircaseLine(canvas, roles, entry.data, bandCenter, dataRow, plotTop, plotH, plotLeft, bandW * dataCount, ch, hexColors, hexColor)
   }
 
   return canvasToString(canvas, roles, hexColors, colorMode, theme)
@@ -306,6 +310,7 @@ function renderHorizontal(
     const t = (v - yRange.min) / (yRange.max - yRange.min || 1)
     return plotLeft + Math.round(t * (plotW - 1))
   }
+  const dataCol = (v: number): number => valueToCol(clampToRange(v, yRange)) // claude-file-viewer edit: see dataRow
   const bandMid = (i: number): number => plotTop + Math.floor(bandH * (i + 0.5))
 
   // Title
@@ -371,7 +376,7 @@ function renderHorizontal(
     const barCount = barEntries.length
     const singleBarH = 1
     const groupH = singleBarH * barCount + (barCount - 1)
-    const baseCol = valueToCol(Math.max(0, yRange.min))
+    const baseCol = dataCol(Math.max(0, yRange.min))
 
     for (let bIdx = 0; bIdx < barEntries.length; bIdx++) {
       const entry = barEntries[bIdx]!
@@ -380,7 +385,7 @@ function renderHorizontal(
         const my = bandMid(i)
         const groupTop = my - Math.floor(groupH / 2)
         const by = groupTop + bIdx * (singleBarH + 1)
-        const valCol = valueToCol(entry.data[i]!)
+        const valCol = dataCol(entry.data[i]!)
         const fromCol = Math.min(baseCol, valCol)
         const toCol = Math.max(baseCol, valCol)
 
@@ -402,7 +407,7 @@ function renderHorizontal(
   for (const entry of lineEntries) {
     if (entry.data.length === 0) continue
     const hexColor = seriesColors[entry.globalIdx]!
-    drawHorizontalStaircaseLine(canvas, roles, entry.data, bandMid, valueToCol, plotTop, plotH, plotLeft, plotW, ch, hexColors, hexColor)
+    drawHorizontalStaircaseLine(canvas, roles, entry.data, bandMid, dataCol, plotTop, plotH, plotLeft, plotW, ch, hexColors, hexColor)
   }
 
   return canvasToString(canvas, roles, hexColors, colorMode, theme)
@@ -670,15 +675,23 @@ function drawLegend(
 // Canvas utilities
 // ============================================================================
 
+// claude-file-viewer edit: work budget. Each canvas charges a unit per cell (and COLUMN_COST per column), each write a unit.
+function chargeCanvas(width: number, height: number): void {
+  spendWork(Math.max(0, width) * (Math.max(0, height) + COLUMN_COST))
+}
+
 function createCanvas(width: number, height: number): Canvas {
+  chargeCanvas(width, height)
   return Array.from({ length: width }, () => Array.from({ length: height }, () => ' '))
 }
 
 function createRoleCanvas(width: number, height: number): RoleCanvas {
+  chargeCanvas(width, height)
   return Array.from({ length: width }, () => Array.from<CharRole | null>({ length: height }).fill(null))
 }
 
 function createHexCanvas(width: number, height: number): HexCanvas {
+  chargeCanvas(width, height)
   return Array.from({ length: width }, () => Array.from<string | null>({ length: height }).fill(null))
 }
 
@@ -687,6 +700,7 @@ function set(
   char: string, role: CharRole,
   hexCanvas?: HexCanvas, hex?: string | null,
 ): void {
+  spendWork(WRITE_COST) // claude-file-viewer edit: work budget
   if (col >= 0 && col < canvas.length && row >= 0 && row < canvas[0]!.length) {
     canvas[col]![row] = char
     roles[col]![row] = role
@@ -721,6 +735,7 @@ function canvasToString(
   if (canvas.length === 0) return ''
   const height = canvas[0]!.length
   const width = canvas.length
+  spendWork(width * height * TEXT_CELL_COST) // claude-file-viewer edit: work budget
   const lines: string[] = []
 
   for (let row = 0; row < height; row++) {
@@ -839,6 +854,9 @@ function getCategoryLabels(chart: XYChart, count: number): string[] {
 function niceTickValues(min: number, max: number): number[] {
   const range = max - min
   if (range <= 0) return [min]
+  // claude-file-viewer edit: an infinite or NaN range (e.g. -1e308 --> 1e308) has no tick step; label its finite ends.
+  const ends = () => { const e = [min, max].filter(Number.isFinite); return e.length ? e : [0] }
+  if (!Number.isFinite(range)) return ends()
 
   const rawInterval = range / 6
   const magnitude = Math.pow(10, Math.floor(Math.log10(rawInterval)))
@@ -848,16 +866,27 @@ function niceTickValues(min: number, max: number): number[] {
   else if (residual <= 3) niceInterval = 2 * magnitude
   else if (residual <= 7) niceInterval = 5 * magnitude
   else niceInterval = 10 * magnitude
+  if (!(niceInterval > 0 && Number.isFinite(niceInterval))) return ends() // claude-file-viewer edit: range / 6 underflowed
 
   const start = Math.ceil(min / niceInterval) * niceInterval
   const ticks: number[] = []
   for (let v = start; v <= max + niceInterval * 0.001; v += niceInterval) {
+    // claude-file-viewer edit: past 2^53 a step can be under half the gap between doubles, and v stops moving.
+    if (v + niceInterval === v) noProgress()
+    spendWork(1)
     ticks.push(Math.round(v * 1e10) / 1e10)
   }
-  return ticks
+  return ticks.length ? ticks : ends() // claude-file-viewer edit: no ticks crashed the gutter width (Math.max of nothing)
 }
 
 function formatTickValue(v: number): string {
   if (Number.isInteger(v)) return String(v)
   return v.toFixed(Math.abs(v) < 10 ? 1 : 0)
+}
+
+/** `v` within the axis range (either way round). NaN stays NaN, and draws nothing. claude-file-viewer edit. */
+function clampToRange(v: number, range: { min: number; max: number }): number {
+  const lo = Math.min(range.min, range.max)
+  const hi = Math.max(range.min, range.max)
+  return v < lo ? lo : v > hi ? hi : v
 }

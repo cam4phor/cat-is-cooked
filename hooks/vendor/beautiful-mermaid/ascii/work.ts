@@ -11,23 +11,28 @@
 //   - making a canvas cell: 1 (8–11 ns), plus COLUMN_COST per column array;
 //   - turning a cell into text: TEXT_CELL_COST (12–19 ns, plus ~5 ns for the
 //     wrapper to trim and measure that text);
-//   - copying a cell when a canvas grows: COPY_CELL_COST (~13 ns);
-//   - reading a cell to merge canvases: MERGE_CELL_COST (8–10 ns);
+//   - copying a cell (a canvas grows, or a merge copies its base):
+//     COPY_CELL_COST (~13-15 ns);
+//   - reading an overlay cell to merge canvases: MERGE_CELL_COST (5–10 ns);
 //   - an A* step: PATH_STEP_COST (2.6–4.2 µs, the most on wide grids);
-//   - a Map entry in a repeated layout scan: MAP_STEP_COST (~275 ns), and an
-//     array element: 1.
+//   - a character written by the sequence, class, ER or xychart renderer:
+//     WRITE_COST (~65 ns);
+//   - a Map entry in a repeated layout scan: MAP_STEP_COST (~275 ns), a
+//     subgraph scanned for a node: SUBGRAPH_SCAN_COST (~100 ns), and an array
+//     element or step: 1.
+// A NaN charge, and a loop that stops advancing (noProgress), also throw.
 //
-// Whole diagrams then cost 8–11.5 ns a unit, whatever their kind, so
-// WORK_LIMIT is at most about 0.5 s of drawing: at the limit's cliff the
-// slowest shape (65 nested subgraphs) took 474 ms in the test suite, and
-// sequence, class, ER, state, subgraph and flowchart shapes 272–430 ms.
-// Everyday diagrams use far less: a 60-node chain about 3.7M units, a
-// 100-node chain 10.0M, 120 ER entities 9.7M. The plan's large diagram (a
-// 120-node chain with 50 cross edges) needs 34.58M, 83% of the limit.
+// Whole diagrams then cost 0.85–1.13 times the plan's large diagram's time
+// per unit (9.0 ns), whatever their kind, so WORK_LIMIT is about 0.4 s of
+// drawing: unloaded, every shape at the limit's cliff drew in 229–431 ms.
+// Tests check the cliffs in units, which are deterministic. Everyday
+// diagrams use far less: a 60-node chain about 4.0M units, a 100-node chain
+// 10.9M, 120 ER entities 9.7M. The plan's large diagram (a 120-node chain
+// with 50 cross edges) needs 36.38M, 83.6% of the limit.
 // ============================================================================
 
 /** Units per render, or per withWorkBudget call. */
-export const WORK_LIMIT = 41_500_000
+export const WORK_LIMIT = 43_500_000
 /** Units charged per A* step. */
 export const PATH_STEP_COST = 448
 /** Units charged per canvas column, on top of its cells (a column is one array). */
@@ -38,8 +43,12 @@ export const MAP_STEP_COST = 32
 export const TEXT_CELL_COST = 3
 /** Units charged per cell copied when a canvas grows, on top of the new canvas's own cells. */
 export const COPY_CELL_COST = 2
-/** Units charged per cell read when canvases are merged (the base and every overlay). */
+/** Units charged per overlay cell read when canvases are merged (the base's cells are copied: COPY_CELL_COST). */
 export const MERGE_CELL_COST = 1
+/** Units charged per character written by the sequence, class, ER and xychart renderers (~65 ns each). */
+export const WRITE_COST = 7
+/** Units charged per subgraph scanned for a node, on top of one per node in it (~100 ns a subgraph). */
+export const SUBGRAPH_SCAN_COST = 10
 export const WORK_LIMIT_MESSAGE = 'mermaid: work limit'
 
 let left = WORK_LIMIT
@@ -64,10 +73,15 @@ export function withWorkBudget<T>(limit: number, fn: () => T): T {
   }
 }
 
-/** Charge `units` of work, throwing once the budget is spent. */
+/** Charge `units` of work, throwing once the budget is spent. A NaN charge spends it all (it would otherwise turn the budget off). */
 export function spendWork(units: number): void {
   left -= units
-  if (left < 0) throw new Error(WORK_LIMIT_MESSAGE)
+  if (!(left >= 0)) throw new Error(WORK_LIMIT_MESSAGE)
+}
+
+/** For a loop that has stopped making progress (a floating-point step too small to change its value): give up as if out of work. */
+export function noProgress(): never {
+  throw new Error(WORK_LIMIT_MESSAGE)
 }
 
 /** Units left in the current budget. */

@@ -1,5 +1,6 @@
 import type { MermaidGraph, MermaidNode, MermaidEdge, MermaidSubgraph, Direction, NodeShape, EdgeStyle } from './types'
 import { normalizeBrTags } from './multiline-utils'
+import { spendWork } from './ascii/work' // claude-file-viewer edit: work budget
 
 // ============================================================================
 // Mermaid parser — flowcharts and state diagrams
@@ -331,6 +332,7 @@ function registerStateNode(
   }
   if (compositeStack.length > 0) {
     const current = compositeStack[compositeStack.length - 1]!
+    spendWork(current.nodeIds.length + 1) // claude-file-viewer edit: work budget (a scan per node added)
     if (!current.nodeIds.includes(node.id)) {
       current.nodeIds.push(node.id)
     }
@@ -349,6 +351,7 @@ function ensureStateNode(
     // Track in composite if applicable
     if (compositeStack.length > 0) {
       const current = compositeStack[compositeStack.length - 1]!
+      spendWork(current.nodeIds.length + 1) // claude-file-viewer edit: work budget (a scan per node added)
       if (!current.nodeIds.includes(id)) {
         current.nodeIds.push(id)
       }
@@ -621,6 +624,7 @@ function registerNode(
 function trackInSubgraph(subgraphStack: MermaidSubgraph[], nodeId: string): void {
   if (subgraphStack.length > 0) {
     const current = subgraphStack[subgraphStack.length - 1]!
+    spendWork(current.nodeIds.length + 1) // claude-file-viewer edit: work budget (a scan per node added)
     if (!current.nodeIds.includes(nodeId)) {
       current.nodeIds.push(nodeId)
     }

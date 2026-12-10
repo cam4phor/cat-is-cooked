@@ -13,7 +13,7 @@
 import { parseClassDiagram } from '../class/parser'
 import type { ClassDiagram, ClassNode, ClassMember, ClassRelationship, RelationshipType } from '../class/types'
 import type { Canvas, AsciiConfig, RoleCanvas, CharRole, AsciiTheme, ColorMode } from './types'
-import { spendWork, MAP_STEP_COST } from './work'
+import { spendWork, MAP_STEP_COST, WRITE_COST } from './work'
 import { mkCanvas, mkRoleCanvas, canvasToString, increaseSize, increaseRoleCanvasSize, setRole } from './canvas'
 import { drawMultiBox } from './draw'
 import { splitLines } from './multiline-utils'
@@ -229,6 +229,7 @@ export function renderClassAscii(text: string, config: AsciiConfig, colorMode?: 
     const childSet = children.get(id)
     if (!childSet) continue
     for (const childId of childSet) {
+      spendWork(MAP_STEP_COST) // claude-file-viewer edit: a class is queued again each time its level rises (up to N times)
       const newLevel = (level.get(id) ?? 0) + 1
       if (newLevel > levelCap) continue // cycle detected — skip to prevent infinite loop
       if (!level.has(childId) || level.get(childId)! < newLevel) {
@@ -298,6 +299,7 @@ export function renderClassAscii(text: string, config: AsciiConfig, colorMode?: 
 
   /** Set a character on the canvas and track its role. */
   function setC(x: number, y: number, ch: string, role: CharRole): void {
+    spendWork(WRITE_COST) // claude-file-viewer edit: work budget (writes can outnumber cells: nested blocks redraw borders)
     if (x >= 0 && x < canvas.length && y >= 0 && y < (canvas[0]?.length ?? 0)) {
       canvas[x]![y] = ch
       setRole(rc, x, y, role)

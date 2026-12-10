@@ -13,6 +13,7 @@ import { parseErDiagram } from '../er/parser'
 import type { ErDiagram, ErEntity, ErAttribute, Cardinality } from '../er/types'
 import type { Canvas, AsciiConfig, RoleCanvas, CharRole, AsciiTheme, ColorMode } from './types'
 import { mkCanvas, mkRoleCanvas, canvasToString, increaseSize, increaseRoleCanvasSize, setRole } from './canvas'
+import { spendWork, WRITE_COST } from './work'
 import { drawMultiBox } from './draw'
 import { splitLines } from './multiline-utils'
 
@@ -201,6 +202,7 @@ export function renderErAscii(text: string, config: AsciiConfig, colorMode?: Col
 
   for (const component of components) {
     // Get entities in this component (preserve original order for consistency)
+    spendWork(diagram.entities.length) // claude-file-viewer edit: work budget (every entity, per component)
     const componentEntities = diagram.entities.filter(e => component.has(e.id))
 
     // Layout entities within this component horizontally
@@ -257,6 +259,7 @@ export function renderErAscii(text: string, config: AsciiConfig, colorMode?: Col
 
   /** Set a character on the canvas and track its role. */
   function setC(x: number, y: number, ch: string, role: CharRole): void {
+    spendWork(WRITE_COST) // claude-file-viewer edit: work budget (writes can outnumber cells: nested blocks redraw borders)
     if (x >= 0 && x < canvas.length && y >= 0 && y < (canvas[0]?.length ?? 0)) {
       canvas[x]![y] = ch
       setRole(rc, x, y, role)

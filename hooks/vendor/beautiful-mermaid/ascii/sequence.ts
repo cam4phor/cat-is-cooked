@@ -13,6 +13,7 @@ import { parseSequenceDiagram } from '../sequence/parser'
 import type { SequenceDiagram, Block } from '../sequence/types'
 import type { Canvas, AsciiConfig, RoleCanvas, CharRole, AsciiTheme, ColorMode } from './types'
 import { mkCanvas, mkRoleCanvas, canvasToString, increaseSize, increaseRoleCanvasSize, setRole } from './canvas'
+import { spendWork, WRITE_COST } from './work'
 import { splitLines, maxLineWidth, lineCount } from './multiline-utils'
 
 /** Classify a box-drawing character as 'border' or 'text'. */
@@ -72,6 +73,7 @@ export function renderSequenceAscii(text: string, config: AsciiConfig, colorMode
     // Required gap per span = (max line width + arrow decorations) / number of gaps
     const needed = maxLineWidth(msg.label) + 4
     const numGaps = hi - lo
+    spendWork(numGaps) // claude-file-viewer edit: work budget (every gap the message spans)
     const perGap = Math.ceil(needed / numGaps)
     for (let g = lo; g < hi; g++) {
       adjMaxWidth[g] = Math.max(adjMaxWidth[g]!, perGap)
@@ -102,7 +104,11 @@ export function renderSequenceAscii(text: string, config: AsciiConfig, colorMode
 
   let curY = actorBoxH // start right below header boxes
 
+  // claude-file-viewer edit: work budget. Each message scans every block, divider and note.
+  let perMessageScan = diagram.blocks.length * 2 + diagram.notes.length
+  for (const block of diagram.blocks) perMessageScan += block.dividers.length
   for (let m = 0; m < diagram.messages.length; m++) {
+    spendWork(perMessageScan)
     // Block openings at this message
     for (let b = 0; b < diagram.blocks.length; b++) {
       if (diagram.blocks[b]!.startIndex === m) {
@@ -211,6 +217,7 @@ export function renderSequenceAscii(text: string, config: AsciiConfig, colorMode
 
   /** Set a character on the canvas and track its role. */
   function setC(x: number, y: number, ch: string, role: CharRole): void {
+    spendWork(WRITE_COST) // claude-file-viewer edit: work budget (writes can outnumber cells: nested blocks redraw borders)
     if (x >= 0 && x < canvas.length && y >= 0 && y < (canvas[0]?.length ?? 0)) {
       canvas[x]![y] = ch
       setRole(rc, x, y, role)
@@ -359,6 +366,7 @@ export function renderSequenceAscii(text: string, config: AsciiConfig, colorMode
     // Find the leftmost/rightmost lifelines involved in this block's messages
     let minLX = totalW
     let maxLX = 0
+    spendWork(Math.max(0, block.endIndex - block.startIndex + 1)) // claude-file-viewer edit: work budget
     for (let m = block.startIndex; m <= block.endIndex; m++) {
       if (m >= diagram.messages.length) break
       const msg = diagram.messages[m]!
