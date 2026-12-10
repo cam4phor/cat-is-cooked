@@ -27,6 +27,7 @@ import { renderErAscii } from './er-diagram'
 import { renderXYChartAscii } from './xychart'
 import { detectColorMode, DEFAULT_ASCII_THEME, diagramColorsToAsciiTheme } from './ansi'
 import type { AsciiConfig, AsciiTheme, ColorMode } from './types'
+import { resetWork } from './work'
 
 // Re-export types for external use
 export type { AsciiTheme, ColorMode }
@@ -102,6 +103,9 @@ export function renderMermaidASCII(
   text: string,
   options: AsciiRenderOptions = {},
 ): string {
+  // claude-file-viewer edit: each render gets a fresh work budget (see work.ts)
+  resetWork()
+
   const config: AsciiConfig = {
     useAscii: options.useAscii ?? false,
     paddingX: options.paddingX ?? 5,

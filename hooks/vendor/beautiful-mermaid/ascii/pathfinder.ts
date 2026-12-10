@@ -8,6 +8,7 @@
 
 import type { GridCoord, AsciiNode } from './types'
 import { gridKey, gridCoordEquals } from './types'
+import { spendWork, PATH_STEP_COST } from './work'
 
 // ============================================================================
 // Priority queue (min-heap) for A* open set
@@ -114,15 +115,43 @@ function isFreeInGrid(grid: Map<string, AsciiNode>, c: GridCoord): boolean {
   return !grid.has(gridKey(c))
 }
 
+/** Largest occupied x and y of a grid, cached until the grid grows. */
+const gridExtent = new WeakMap<Map<string, AsciiNode>, { size: number; maxX: number; maxY: number }>()
+
+function extentOf(grid: Map<string, AsciiNode>): { maxX: number; maxY: number } {
+  let e = gridExtent.get(grid)
+  if (!e || e.size !== grid.size) {
+    let maxX = 0
+    let maxY = 0
+    for (const key of grid.keys()) {
+      const comma = key.indexOf(',')
+      maxX = Math.max(maxX, Number(key.slice(0, comma)))
+      maxY = Math.max(maxY, Number(key.slice(comma + 1)))
+    }
+    e = { size: grid.size, maxX, maxY }
+    gridExtent.set(grid, e)
+  }
+  return e
+}
+
 /**
  * Find a path from `from` to `to` on the grid using A*.
  * Returns the path as an array of GridCoords, or null if no path exists.
+ *
+ * claude-file-viewer edit: the search stays within 2 cells past the occupied grid
+ * (and `from`/`to`). The grid used to be open-ended, so an unreachable target meant
+ * a search that never ended. A shortest path never needs to leave that box, since
+ * the column and row just past the grid are empty. Each step is charged to the
+ * render's work budget.
  */
 export function getPath(
   grid: Map<string, AsciiNode>,
   from: GridCoord,
   to: GridCoord,
 ): GridCoord[] | null {
+  const ext = extentOf(grid)
+  const limitX = Math.max(ext.maxX, from.x, to.x) + 2
+  const limitY = Math.max(ext.maxY, from.y, to.y) + 2
   const pq = new MinHeap()
   pq.push({ coord: from, priority: 0 })
 
@@ -134,6 +163,7 @@ export function getPath(
 
   while (pq.length > 0) {
     const current = pq.pop()!.coord
+    spendWork(PATH_STEP_COST)
 
     if (gridCoordEquals(current, to)) {
       // Reconstruct path by walking backwards through cameFrom
@@ -150,6 +180,8 @@ export function getPath(
 
     for (const dir of MOVE_DIRS) {
       const next: GridCoord = { x: current.x + dir.x, y: current.y + dir.y }
+
+      if (next.x > limitX || next.y > limitY) continue
 
       // Allow moving to the destination even if it's occupied (it's a node boundary)
       if (!isFreeInGrid(grid, next) && !gridCoordEquals(next, to)) {

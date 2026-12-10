@@ -61,6 +61,9 @@ export function analyzeEdgeBundles(graph: AsciiGraph): EdgeBundle[] {
   for (const [target, edges] of edgesByTarget) {
     if (edges.length < 2) continue
     if (!canBundle(edges, graph)) continue
+    // claude-file-viewer edit: a target on the top row would put the junction at
+    // y = -1, which the pathfinder can't reach (it searched forever). Route singly.
+    if (target.gridCoord!.y === 0) continue
 
     // Check if all edges are already bundled
     if (edges.some(e => bundledEdges.has(e))) continue
@@ -101,6 +104,9 @@ export function analyzeEdgeBundles(graph: AsciiGraph): EdgeBundle[] {
   for (const [source, edges] of edgesBySource) {
     if (edges.length < 2) continue
     if (!canBundle(edges, graph)) continue
+    // claude-file-viewer edit: a target on the top row has no reachable top entry
+    // (nothing lies above y = 0), so the pathfinder searched forever. Route singly.
+    if (edges.some(e => e.to.gridCoord!.y === 0)) continue
 
     const bundle: EdgeBundle = {
       type: 'fan-out',

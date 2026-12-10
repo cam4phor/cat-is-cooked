@@ -1,5 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import { renderMermaidASCII } from '../hooks/vendor/beautiful-mermaid/ascii/index'
+import { withWorkBudget } from '../hooks/vendor/beautiful-mermaid/ascii/work'
 
 test('the vendored engine draws a flowchart', () => {
   const out = renderMermaidASCII('flowchart LR\n  A --> B', { colorMode: 'none' })
@@ -33,4 +34,41 @@ test('the vendored engine matches upstream goldens', () => {
 
 test('the vendored engine throws on a bad header', () => {
   expect(() => renderMermaidASCII('nonsense')).toThrow()
+})
+
+// Hang guards (see VENDORED.md, edits 3–6). Each input below ran forever in the upstream engine.
+const chain = (dir: string, n: number) =>
+  [`flowchart ${dir}`, ...Array.from({ length: n - 1 }, (_, i) => `  N${i}[n${i}] --> N${i + 1}[n${i + 1}]`)].join('\n')
+
+test('a chain more than 25 nodes deep draws', () => {
+  for (const dir of ['TD', 'LR']) {
+    const t0 = Date.now()
+    const out = renderMermaidASCII(chain(dir, 26), { colorMode: 'none' })
+    expect(Date.now() - t0).toBeLessThan(1000)
+    expect(out).toContain('n25')
+  }
+})
+
+test('an edge back to a top-row node draws without crossing it', () => {
+  const out = renderMermaidASCII('flowchart TD\n  A --> B\n  B --> C\n  B --> A', { colorMode: 'none' })
+  expect(out).toContain('│ A │')
+  expect(out).toContain('│ B │')
+  expect(out).toContain('│ C │')
+})
+
+test('the work limit throws instead of running on', () => {
+  const wide = ['flowchart TD', ...Array.from({ length: 299 }, (_, i) => `  R --> C${i}`)].join('\n')
+  const t0 = Date.now()
+  expect(() => renderMermaidASCII(wide, { colorMode: 'none' })).toThrow('mermaid: work limit')
+  expect(Date.now() - t0).toBeLessThan(1000)
+})
+
+test('one work budget spans every render inside withWorkBudget', () => {
+  const src = chain('TD', 60) // about 1.8M units per render
+  expect(renderMermaidASCII(src, { colorMode: 'none' })).toContain('n59')
+  expect(() => withWorkBudget(3_000_000, () => {
+    renderMermaidASCII(src, { colorMode: 'none' })
+    renderMermaidASCII(src, { colorMode: 'none' })
+  })).toThrow('mermaid: work limit')
+  expect(renderMermaidASCII(src, { colorMode: 'none' })).toContain('n59') // a fresh budget again afterwards
 })

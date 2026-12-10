@@ -8,12 +8,14 @@
 
 import type { Canvas, DrawingCoord, RoleCanvas, CharRole, AsciiTheme, ColorMode } from './types'
 import { colorizeLine, DEFAULT_ASCII_THEME } from './ansi'
+import { spendWork } from './work'
 
 /**
  * Create a blank canvas filled with spaces.
  * Dimensions are inclusive: mkCanvas(3, 2) creates a 4x3 grid (indices 0..3, 0..2).
  */
 export function mkCanvas(x: number, y: number): Canvas {
+  spendWork((x + 1) * (y + 1)) // claude-file-viewer edit: work budget
   const canvas: Canvas = []
   for (let i = 0; i <= x; i++) {
     const col: string[] = []
@@ -40,6 +42,7 @@ export function copyCanvas(source: Canvas): Canvas {
  * Same dimensions as mkCanvas — column-major, roleCanvas[x][y].
  */
 export function mkRoleCanvas(x: number, y: number): RoleCanvas {
+  spendWork((x + 1) * (y + 1)) // claude-file-viewer edit: work budget
   const roleCanvas: RoleCanvas = []
   for (let i = 0; i <= x; i++) {
     const col: (CharRole | null)[] = []
