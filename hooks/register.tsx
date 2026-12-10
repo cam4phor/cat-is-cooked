@@ -1103,6 +1103,8 @@ async function openAt($: EngineInterface, path: string, where: { line?: number; 
   }
   await update($, goto, (): Goto => ({ path, line: line ?? -1 }))
   if (line === undefined) return undefined
+  // A diagram has no lines to land on: the code opens, where the mark and the scroll work.
+  if (isMermaidPath(path)) await update($, overlays, o => ({ ...o, raw: true }))
   const { raw } = await read($, overlays)
   const body = await bodyOf()
   const formatted = (isPage(path) || isMarkdownPath(path)) && !raw
@@ -1849,13 +1851,15 @@ export const register: Register = (on, options) => {
     const toggleRaw = () => update($, overlays, o => ({ ...o, raw: !o.raw }))
     const toggleList = () => update($, overlays, o => ({ ...o, list: !o.list }))
     const toggleHelp = () => update($, overlays, o => ({ ...o, help: !o.help }))
-    const toggleOutline = () => update($, overlays, o => ({ ...o, outline: !o.outline }))
+    const toggleOutline = () => (isFormatted ? update($, overlays, o => ({ ...o, outline: !o.outline })) : undefined)
     const toggleMark = () => (isPage(path) ? undefined : toggleBookmark($, path))
     const jump = (key: string, block: 'start' | 'center') => scrollTo($, key, block)
     // ❝ shows Claude's latest reply, and from there goes back to the file before.
     const toggleReply = () => (isReply ? step($, 'back') : openReply($, ''))
     // A click on ⌕ leaves the keyboard with the prompt: ask for it, then put it in the field.
     const openFind = async () => {
+      // Find marks lines, which a diagram has none of: show the code.
+      if (isDiagramFile) await update($, overlays, o => ({ ...o, raw: true }))
       await update($, finder, f => ({ ...f, isOpen: true }))
       await $.ui.open({ id: PANE, title: titleOf(path), focus: true }).catch(() => undefined)
       const moved = await $.ui.focus({ requestId: PANE, key: 'find-input' }).catch(() => ({ deny: 'failed' }))
@@ -2566,7 +2570,7 @@ export const register: Register = (on, options) => {
     }
     // A scroll box inside the pane's own leaves the pane blank, so the outline takes the
     // document's place instead and scrolls as the document does.
-    const outline = pinned.outline ? (
+    const outline = pinned.outline && isFormatted ? (
       <Box key="outline" flexDirection="column">
         <Text dimColor>{`Outline · ${heads.length} headings · sizes in tokens · ≡ or o goes back`}</Text>
         {heads.length === 0 && <Text dimColor>No headings in this file.</Text>}
@@ -2664,6 +2668,6 @@ export const register: Register = (on, options) => {
         update($, mermaidTick, n => n + 1).catch(() => {})
       })
     }
-    return pinned.outline ? frame(null, outline) : frame(null, content)
+    return pinned.outline && isFormatted ? frame(null, outline) : frame(null, content)
   })
 }
