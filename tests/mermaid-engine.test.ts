@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import { renderMermaidASCII } from '../hooks/vendor/beautiful-mermaid/ascii/index'
-import { withWorkBudget } from '../hooks/vendor/beautiful-mermaid/ascii/work'
+import { WORK_LIMIT, withWorkBudget } from '../hooks/vendor/beautiful-mermaid/ascii/work'
 
 test('the vendored engine draws a flowchart', () => {
   const out = renderMermaidASCII('flowchart LR\n  A --> B', { colorMode: 'none' })
@@ -112,4 +112,18 @@ test('plain output is the coloured output without its colours', () => {
   ]) {
     expect(renderMermaidASCII(src, { colorMode: 'none' })).toBe(strip(renderMermaidASCII(src, { colorMode: 'ansi16' })))
   }
+})
+
+test('self-loops draw at tight padding', () => {
+  // paddingX 1 used to give a self-loop's return column width 0, one past the canvas (VENDORED.md edit 8)
+  const looped = 'flowchart TD\n A[Receive request] --> B[Validate input]\n B --> C[Store record]\n B -->|retry| B'
+  for (const pad of [{ paddingX: 1 }, { paddingX: 1, paddingY: 0, boxBorderPadding: 0 }]) {
+    expect(renderMermaidASCII('flowchart TD\n  A --> A', { colorMode: 'none', ...pad })).toContain('◄')
+    expect(renderMermaidASCII(looped, { colorMode: 'none', ...pad })).toContain('retry')
+  }
+})
+
+test("the plan's large diagram leaves 15% of the work limit spare", () => {
+  const src = [chain('TD', 120), ...Array.from({ length: 50 }, (_, i) => `  N${i} --> N${i + 40}`)].join('\n')
+  expect(withWorkBudget(Math.floor(WORK_LIMIT * 0.85), () => renderMermaidASCII(src, { colorMode: 'none' }))).toContain('n119')
 })

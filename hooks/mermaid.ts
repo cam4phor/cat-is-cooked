@@ -27,7 +27,7 @@ export type Drawn =
   | { ok: true; kind: string; lines: string[]; note?: 'drawn top-down to fit' }
   | { ok: false; kind?: string; reason: string }
 
-type Pad = { paddingX?: number; paddingY?: number; boxBorderPadding?: number }
+export type Pad = { paddingX?: number; paddingY?: number; boxBorderPadding?: number }
 const PADS: Pad[] = [{}, { paddingX: 1 }, { paddingX: 1, paddingY: 0, boxBorderPadding: 0 }]
 
 /** Index of the header line, after front matter, blank, %% and %%{…}%% lines. */
@@ -111,62 +111,59 @@ function draw(source: string, w: number): Drawn {
   if (!MERMAID_KINDS.includes(kind)) return { ok: false, kind, reason: `${kind} diagrams aren't drawn yet` }
   if (tooCostlyToParse(source)) return { ok: false, kind, reason: TOO_BIG }
 
-  let narrowest = Infinity
-  const render = (src: string, pad: Pad): { lines: string[]; fits: boolean } => {
-    const lines = tidy(renderMermaidASCII(src, { useAscii: false, colorMode: 'none', ...pad }))
-    if (!lines.length) throw new Error('nothing to draw')
-    const lw = width(lines)
-    narrowest = Math.min(narrowest, lw)
-    return { lines, fits: lw <= w }
-  }
-  // The padding sets, tried in order, with the first that fits winning. A smaller
-  // padding never draws wider, so when the default doesn't fit, the tightest set
-  // goes next: if it doesn't fit either, the middle one is skipped. If it fits,
-  // the middle one is tried before settling for it, unless the budget is spent.
-  const attempt = (src: string): string[] | undefined => {
-    const first = render(src, PADS[0]!)
-    if (first.fits) return first.lines
-    let tightest: { lines: string[]; fits: boolean }
-    try {
-      tightest = render(src, PADS[2]!)
-    } catch (e) {
-      // In order, the middle set would have been tried before the tightest one failed
-      if ((e as Error)?.message === WORK_LIMIT_MESSAGE) throw e
-      const middle = render(src, PADS[1]!)
-      if (middle.fits) return middle.lines
-      throw e
-    }
-    if (!tightest.fits) return undefined
-    try {
-      const middle = render(src, PADS[1]!)
-      if (middle.fits) return middle.lines
-    } catch (e) {
-      if ((e as Error)?.message !== WORK_LIMIT_MESSAGE) throw e
-    }
-    return tightest.lines
-  }
-
-  const tooWide = (): Drawn =>
-    ({ ok: false, kind, reason: `too wide for the pane (${narrowest} columns, the pane has ${w}) — f gives it the whole window` })
-
-  // One work budget covers every attempt, so a diagram the engine can't afford
-  // stops early instead of freezing the UI (see vendor/.../ascii/work.ts). When an
-  // earlier attempt already drew but was too wide, that is the more useful reason.
   try {
-    return withWorkBudget(WORK_LIMIT, (): Drawn => {
-      const body = fromHeader(source)
-      const first = attempt(body)
-      if (first) return { ok: true, kind, lines: first }
-      const td = topDown(body)
-      if (td) {
-        const lines = attempt(td)
-        if (lines) return { ok: true, kind, lines, note: 'drawn top-down to fit' }
-      }
-      return tooWide()
-    })
+    const fit = withWorkBudget(WORK_LIMIT, () => fitToWidth(fromHeader(source), w, (src, pad) =>
+      renderMermaidASCII(src, { useAscii: false, colorMode: 'none', ...pad })))
+    if ('lines' in fit) return fit.note ? { ok: true, kind, lines: fit.lines, note: fit.note } : { ok: true, kind, lines: fit.lines }
+    return { ok: false, kind, reason: `too wide for the pane (${fit.narrowest} columns, the pane has ${w}) — f gives it the whole window` }
   } catch (e) {
-    const reason = failureReason(e)
-    return reason === TOO_BIG && narrowest < Infinity ? tooWide() : { ok: false, kind, reason }
+    return { ok: false, kind, reason: failureReason(e) }
+  }
+}
+
+export type Fit = { lines: string[]; note?: 'drawn top-down to fit' } | { narrowest: number }
+
+/**
+ * Fit a diagram (`body`, header first) to `w` columns. The padding sets are tried in order, and
+ * the first drawing no wider than `w` wins. An LR/RL flowchart then gets the same again drawn
+ * top-down. Only the very first render's error is the diagram's error. After that, a render
+ * that throws just doesn't fit: the engine crashes on some layouts at tight padding. The work
+ * limit ends the search, giving the narrowest width seen, or rethrowing if nothing was drawn.
+ */
+export function fitToWidth(body: string, w: number, render: (src: string, pad: Pad) => string): Fit {
+  let narrowest = Infinity
+  let first = true
+  const tryPad = (src: string, pad: Pad): string[] | undefined => {
+    const isFirst = first
+    first = false
+    try {
+      const lines = tidy(render(src, pad))
+      if (!lines.length) throw new Error('nothing to draw')
+      const lw = width(lines)
+      narrowest = Math.min(narrowest, lw)
+      return lw <= w ? lines : undefined
+    } catch (e) {
+      if (isFirst || (e as Error)?.message === WORK_LIMIT_MESSAGE) throw e
+      return undefined
+    }
+  }
+  const stage = (src: string): string[] | undefined => {
+    for (const pad of PADS) {
+      const lines = tryPad(src, pad)
+      if (lines) return lines
+    }
+    return undefined
+  }
+  try {
+    const lines = stage(body)
+    if (lines) return { lines }
+    const td = topDown(body)
+    const tdLines = td ? stage(td) : undefined
+    if (tdLines) return { lines: tdLines, note: 'drawn top-down to fit' }
+    return { narrowest }
+  } catch (e) {
+    if ((e as Error)?.message === WORK_LIMIT_MESSAGE && narrowest < Infinity) return { narrowest }
+    throw e
   }
 }
 

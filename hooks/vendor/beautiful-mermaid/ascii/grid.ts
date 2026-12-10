@@ -160,7 +160,9 @@ export function setColumnWidth(graph: AsciiGraph, node: AsciiNode): void {
 export function increaseGridSizeForPath(graph: AsciiGraph, path: GridCoord[]): void {
   for (const c of path) {
     if (!graph.columnWidth.has(c.x)) {
-      graph.columnWidth.set(c.x, Math.floor(graph.config.paddingX / 2))
+      // claude-file-viewer edit: at least 1 wide. With paddingX 1, floor(1/2) = 0 gave a
+      // self-loop's return column no width, so the line was drawn one past the canvas.
+      graph.columnWidth.set(c.x, Math.max(1, Math.floor(graph.config.paddingX / 2)))
     }
     if (!graph.rowHeight.has(c.y)) {
       graph.rowHeight.set(c.y, Math.floor(graph.config.paddingY / 2))

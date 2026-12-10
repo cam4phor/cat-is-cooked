@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { drawMermaid, failureReason, isMermaidPath, kindOf, mermaidKey } from '../hooks/mermaid'
+import { drawMermaid, failureReason, fitToWidth, isMermaidPath, kindOf, mermaidKey } from '../hooks/mermaid'
 
 const cp = (s: string) => Array.from(s).length
 
@@ -113,7 +113,7 @@ test('a 100-node LR chain is drawn top-down to fit 80 columns', () => {
 })
 
 test('a diagram past the work limit is too big to draw', () => {
-  const src = [chain(120), ...Array.from({ length: 80 }, (_, i) => `  N${i} --> N${i + 40}`)].join('\n')
+  const src = [chain(120), ...Array.from({ length: 100 }, (_, i) => `  N${i} --> N${i + 20}`)].join('\n')
   const { r, ms } = timed(src, 80)
   expect(ms).toBeLessThan(1000)
   expect(r).toEqual({ ok: false, kind: 'flowchart', reason: 'too big to draw' })
@@ -153,6 +153,49 @@ test('running out of work or stack is too big; other errors are syntax errors', 
   expect(failureReason(new Error('mermaid: work limit'))).toBe('too big to draw')
   expect(failureReason(new RangeError('Maximum call stack size exceeded'))).toBe('too big to draw')
   expect(failureReason(new Error('Invalid mermaid header: "x"\nmore'))).toBe('syntax error: Invalid mermaid header: "x"')
+})
+
+test('a self-loop that once crashed tight padding is too wide, not a syntax error', () => {
+  const r = drawMermaid('flowchart TD\n A[Receive request] --> B[Validate input]\n B --> C[Store record]\n B -->|retry| B', 20)
+  expect(r.ok ? 'ok' : r.reason).toMatch(/^too wide for the pane \(\d+ columns, the pane has 20\) — f gives it the whole window$/)
+})
+
+test('an LR diagram that once crashed tight padding still fits', () => {
+  expect(drawMermaid('flowchart LR\n N2 --> N0\n N2 --> N1\n N2 --> N3\n N3 --> N0', 18).ok).toBe(true)
+})
+
+// fitToWidth with a fake engine: `layout` maps "<header> <pad index>" to a width, or 'throw'.
+const PAD_INDEX = (pad: object) => JSON.stringify(pad) === '{}' ? 0 : 'paddingY' in pad ? 2 : 1
+const fake = (layout: Record<string, number | 'throw' | 'limit'>) => (src: string, pad: object) => {
+  const v = layout[`${src.split('\n')[0]} ${PAD_INDEX(pad)}`]
+  if (v === 'throw') throw new TypeError('Cannot set properties of undefined')
+  if (v === 'limit') throw new Error('mermaid: work limit')
+  return `${'x'.repeat(v ?? 1)}\n`
+}
+
+test('fitToWidth: a crash after the first render counts as "doesn\'t fit"', () => {
+  expect(fitToWidth('flowchart TD\nA', 20, fake({ 'flowchart TD 0': 27, 'flowchart TD 1': 'throw', 'flowchart TD 2': 'throw' })))
+    .toEqual({ narrowest: 27 })
+  expect(fitToWidth('flowchart LR\nA', 18, fake({ 'flowchart LR 0': 19, 'flowchart LR 1': 'throw', 'flowchart LR 2': 'throw', 'flowchart TD 0': 14 })))
+    .toEqual({ lines: ['x'.repeat(14)], note: 'drawn top-down to fit' })
+  expect(fitToWidth('flowchart LR\nA', 18, fake({ 'flowchart LR 0': 19, 'flowchart LR 1': 25, 'flowchart LR 2': 30, 'flowchart TD 0': 'throw', 'flowchart TD 1': 12 })))
+    .toEqual({ lines: ['x'.repeat(12)], note: 'drawn top-down to fit' })
+})
+
+test('fitToWidth: when the middle set crashes, the tightest set that fits is drawn', () => {
+  expect(fitToWidth('flowchart TD\nA', 20, fake({ 'flowchart TD 0': 30, 'flowchart TD 1': 'throw', 'flowchart TD 2': 18 })))
+    .toEqual({ lines: ['x'.repeat(18)] })
+})
+
+test('fitToWidth: padding sets go strictly in order, even when a tighter one is wider', () => {
+  expect(fitToWidth('flowchart TD\nA', 8, fake({ 'flowchart TD 0': 9, 'flowchart TD 1': 8, 'flowchart TD 2': 9 })))
+    .toEqual({ lines: ['x'.repeat(8)] })
+})
+
+test('fitToWidth: only the first render\'s crash is an error; the work limit keeps the width seen', () => {
+  expect(() => fitToWidth('flowchart TD\nA', 20, fake({ 'flowchart TD 0': 'throw' }))).toThrow('Cannot set properties')
+  expect(fitToWidth('flowchart LR\nA', 20, fake({ 'flowchart LR 0': 40, 'flowchart LR 1': 'limit' }))).toEqual({ narrowest: 40 })
+  expect(() => fitToWidth('flowchart TD\nA', 20, fake({ 'flowchart TD 0': 'limit' }))).toThrow('mermaid: work limit')
 })
 
 test('mermaidKey is stable and differs by source', () => {
