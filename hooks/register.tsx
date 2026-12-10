@@ -3,7 +3,7 @@ import type { EngineInterface, Register, RenderChildren, RenderSurface } from 'c
 
 import type { Viewed, Touched, Finder, Seen, ReplyAt, Goto, Instruction } from '../types'
 import { SESSIONS, isSessionId, metaFrom, sessionRows, sessionsBanner, DEFAULT_PERIOD, type SessionMeta } from './sessions'
-import { drawMermaid, isCached, setCacheLimit, kindOf, mermaidKey, type Drawn } from './mermaid'
+import { drawMermaid, isCached, setCacheLimit, kindOf, mermaidKey, isMermaidPath, type Drawn } from './mermaid'
 import { parseLines, walkBack, historyMarkdown, compactHeading, dayOf, hhmm, type Turn, type Lineage } from './transcript'
 
 const PANE = 'file-viewer'
@@ -1838,6 +1838,10 @@ export const register: Register = (on, options) => {
     if (isHistory) await read($, histTick)
     const isMarkdown = isPage(path) || isMarkdownPath(path)
     const isFormatted = isMarkdown && !pinned.raw
+    // A .mmd / .mermaid file is one diagram: it has the raw / formatted switch, but is not Markdown
+    // (no outline, no cards, no change marks).
+    const isDiagramFile = !isPage(path) && isMermaidPath(path)
+    const showsDiagram = isDiagramFile && !pinned.raw
     // VS Code and the phone draw a Button card as its label alone, which would hide the text:
     // there prose stays Markdown, and the ⧉ text buttons stay.
     const isClickCopy = isClickToCopy && (e.surface === 'terminal' || e.surface === 'desktop')
@@ -1938,7 +1942,7 @@ export const register: Register = (on, options) => {
         <Button key="copy-path" plain dimColor label={cutLeft(showPath(path), columns - 26)} onPress={press => copyPath(press.surface)} />
         <Box flexDirection="row" columnGap={2}>
           <Button key="ask-file" plain dimColor label="@ ask" onPress={() => ask(`${path} `)} />
-          {isMarkdown && <Button key="raw" plain dimColor label={pinned.raw ? 'formatted' : 'raw'} onPress={toggleRaw} />}
+          {(isMarkdown || isDiagramFile) && <Button key="raw" plain dimColor label={pinned.raw ? 'formatted' : 'raw'} onPress={toggleRaw} />}
         </Box>
       </Box>
       )}
@@ -2199,7 +2203,7 @@ export const register: Register = (on, options) => {
       </Box>
     )
 
-    if (!isFormatted) {
+    if (!isFormatted && !showsDiagram) {
       // Runs of lines, each drawn by the engine's own highlighter with line numbers, so
       // find and path:line can bring any of them into view. A file shown only in part
       // is not numbered: its first line is not the file's.
@@ -2271,10 +2275,24 @@ export const register: Register = (on, options) => {
         </Box>
       )
     }
+    const fileCode = (source: string) => {
+      const all = source.split('\n')
+      const runs: string[] = []
+      for (let k = 0; k < all.length; k += RAW_CHUNK) runs.push(all.slice(k, k + RAW_CHUNK).join('\n'))
+      return (
+        <Box key="fc" flexDirection="column">
+          {runs.map((run, k) => (
+            <Box key={`fc${k}`} flexDirection="column">
+              <Code source={run} path={path} {...(isCut ? {} : { startLine: k * RAW_CHUNK + 1 })} />
+            </Box>
+          ))}
+        </Box>
+      )
+    }
     // What the budget pass settled for each ```mermaid block, by segment: the drawing, or why
     // there is none. Two identical diagrams get a state key each (the occurrence counts).
     if (drawnPath !== path) { drawnOnce.clear(); drawnPath = path }
-    const planned = new Map<number, Drawn | 'pending'>()
+    const planned = new Map<number | 'file', Drawn | 'pending'>()
     // The engine draws one diagram that is not cached per render; the others say so and wait
     // for the next render (a tick later), so a file of many diagrams never stalls a frame.
     let missed = false
@@ -2294,7 +2312,7 @@ export const register: Register = (on, options) => {
     // A diagram, or the reason it is not one and its code; switchable ones have the
     // ◇ diagram / ‹› code switch, which a diagram file has no use for.
     // `text` is the fence as written, for the code; without it one is made that the code cannot close.
-    const drawDiagram = (source: string, n: number, opts: { stateKey: string; switchable: boolean; text?: string }) => {
+    const drawDiagram = (source: string, n: number | 'file', opts: { stateKey: string; switchable: boolean; text?: string }) => {
       const view = opts.switchable && switched[opts.stateKey] ? 'code' : 'diagram'
       // The code view never asks the engine; the diagram view asks it later.
       const drawn: Drawn | 'pending' = view === 'code' ? { ok: false, reason: '' } : planned.get(n) ?? attempt(source, opts.stateKey)
@@ -2309,15 +2327,17 @@ export const register: Register = (on, options) => {
           return to === 'code' ? { ...rest, [opts.stateKey]: true as const } : rest
         })
       }
+      // A diagram file's code is drawn as a code file is: lines in runs, numbered.
+      const codeOf = () => n === 'file' ? fileCode(source) : drawCode(fence, source, n, false)
       const body = view === 'code'
-        ? drawCode(fence, source, n, false)
+        ? codeOf()
         : drawn === 'pending' ? <Text key={`mmd:${n}`} dimColor>drawing…</Text>
         : drawn.ok
           ? <Box key={`mmd:${n}`} flexDirection="column">{drawn.lines.map(line => <Text wrap="truncate-end">{clean(line)}</Text>)}</Box>
           : (
             <Box key={`mmd:${n}`} flexDirection="column">
               <Text color="warning">{clean(`Couldn't draw this diagram: ${drawn.reason}`)}</Text>
-              {drawCode(fence, source, n, false)}
+              {codeOf()}
             </Box>
           )
       return (
@@ -2599,7 +2619,18 @@ export const register: Register = (on, options) => {
     }
     const hitBlock = hitLine === undefined ? -1 : blockOf(hitLine)
     const landBlock = landing === undefined ? -1 : blockOf(landing)
-    const content = segs.map((seg, n) => {
+    // A diagram file is one diagram, charged like a block of a page: what it draws must fit
+    // the engine's limits (MAX_BYTES characters, CARD_NODES nodes), or it says the pane is full.
+    let fileDrawing: RenderChildren = null
+    if (showsDiagram) {
+      let d = attempt(body, mermaidKey(path, body))
+      if (d !== 'pending' && d.ok && (d.lines.join('\n').length + 400 > MAX_BYTES || d.lines.length + 40 > CARD_NODES)) {
+        d = { ok: false, reason: 'the pane is full' }
+      }
+      planned.set('file', d)
+      fileDrawing = drawDiagram(body, 'file', { stateKey: mermaidKey(path, body), switchable: false })
+    }
+    const content = showsDiagram ? fileDrawing : segs.map((seg, n) => {
       const drawn =
         seg.kind === 'meta' ? drawMeta(seg.pairs, n)
         : seg.kind === 'md' ? prose.get(n)

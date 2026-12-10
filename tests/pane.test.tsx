@@ -2043,3 +2043,91 @@ test('the cache keeps recently used diagrams', () => {
   expect(isCached(src(4), width)).toBe(true)
   setCacheLimit(2_000_000)
 })
+
+// .mmd and .mermaid files.
+const MMD = 'graph TD\n  X[Ex] --> Y[Why]'
+
+test('a .mmd file draws as a diagram', async ($, on) => {
+  seat(on, { '/w/a.mmd': MMD })
+  on('clock.after', () => ({ value: undefined }))
+  on('clock.every', () => ({ value: undefined }))
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/w/a.mmd', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await settle(ui)
+  expect(await ui.find({ type: 'Text', text: /Ex/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Why/ })).toBeDefined()
+  expect(await ui.find({ key: 'raw' })).toBeDefined()
+  expect(await mmdKeys(ui)).toEqual(['mmd-copy:file'])
+  expect(await ui.find({ key: 'outline' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('raw on a .mmd file shows the code', async ($, on) => {
+  seat(on, { '/w/a.mmd': MMD })
+  on('clock.after', () => ({ value: undefined }))
+  on('clock.every', () => ({ value: undefined }))
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/w/a.mmd', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await settle(ui)
+  await ui.press({ key: 'raw' })
+  const code = await ui.find({ type: 'Code', text: /graph TD/ })
+  expect(code).toBeDefined()
+  expect(await mmdKeys(ui)).toEqual([])
+  await ui.press({ key: 'raw' })
+  await settle(ui)
+  expect(await ui.find({ type: 'Text', text: /Why/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a .mermaid file with an error shows why', async ($, on) => {
+  seat(on, { '/w/a.mermaid': 'flowchart XX\nnonsense --> B' })
+  on('clock.after', () => ({ value: undefined }))
+  on('clock.every', () => ({ value: undefined }))
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/w/a.mermaid', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await settle(ui)
+  expect(await ui.find({ type: 'Text', text: /Couldn't draw this diagram: syntax error: / })).toBeDefined()
+  expect(await ui.find({ type: 'Code', text: /nonsense/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('an empty .mmd file says its first line names no kind', async ($, on) => {
+  seat(on, { '/w/a.mmd': '' })
+  on('clock.after', () => ({ value: undefined }))
+  on('clock.every', () => ({ value: undefined }))
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/w/a.mmd', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await settle(ui)
+  expect(await ui.find({ type: 'Text', text: /the first line doesn't name a diagram kind/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a changed .mmd file redraws', async ($, on) => {
+  const files: Record<string, string> = { '/w/a.mmd': MMD }
+  let mtime = 1
+  on('command.register', () => ({ value: { command: 'view' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('fs.stat', () => ({ value: { kind: 'file', size: 10, mtimeMs: mtime, isLink: false } }))
+  on('fs.read', (_, e) => ({ value: files[e.path] ?? '' }))
+  on('clock.every', () => ({ value: undefined }))
+  on('clock.after', () => ({ value: undefined }))
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/w/a.mmd', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await settle(ui)
+  expect(await ui.find({ type: 'Text', text: /Why/ })).toBeDefined()
+  // The test kit cannot fire the refresh timer, so the file is opened again: the new source
+  // misses the cache, draws (through drawing…), and the final state is the new label.
+  files['/w/a.mmd'] = 'graph TD\n  X[Ex] --> Y[Changed]'
+  mtime = 2
+  await $.command.run({ command: 'view', args: '/w/a.mmd', ...typed })
+  await settle(ui)
+  expect(await ui.find({ type: 'Text', text: /Changed/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Why/ })).toBeUndefined()
+  await ui.unmount()
+})
