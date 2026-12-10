@@ -212,17 +212,22 @@ const prose = async (ui: Finds, text: RegExp) => (await ui.find({ type: 'Button'
 const blockKeys = async (ui: { findAll: (q: { type: string }) => Promise<{ key: string | undefined }[]> }) =>
   (await ui.findAll({ type: 'Button' })).map(b => b.key ?? '').filter(k => k.startsWith('blk:'))
 
+test('plain text starts a new line after a closing fence, quoted or not', () => {
+  expect(asText('> ```\n>   File "a.py", line 3\n> ```\n> can you fix it?')).toBe('  File "a.py", line 3\ncan you fix it?')
+  expect(asText('```\ncode\n```\nafter')).toBe('code\nafter')
+})
+
 test('prose splits into paragraphs, list items and quotes, and each copies as plain text', () => {
   const blocks = proseBlocks('Intro line\nsecond line\n- one\n  more of one\n  - one a\n\n  one again\n- two\n> said\nlazily\n\nafter\n\n    code\n***\nTitle\n===')
   expect(blocks.map(b => [b.kind, b.start, b.end])).toEqual([
     ['para', 0, 2], ['item', 2, 7], ['item', 7, 8], ['quote', 8, 10], ['para', 11, 12], ['raw', 13, 14], ['raw', 14, 15], ['raw', 15, 17],
   ])
-  expect(blocks.map(blockText)).toEqual([
-    'Intro line second line', 'one more of one\n  - one a\n\none again', 'two', 'said lazily', 'after', '    code', '***', 'Title\n===',
+  expect(blocks.map(b => blockText(b))).toEqual([
+    'Intro line\nsecond line', 'one\nmore of one\n  - one a\n\none again', 'two', 'said\nlazily', 'after', '    code', '***', 'Title\n===',
   ])
   expect(inlineRuns('a **b *c* d** `d*e*` ~~f~~ [g](h.md) ![i](j.png) \\*k\\* _l_ snake_case_name')).toEqual([
     { text: 'a ' }, { text: 'b ', bold: true }, { text: 'c', bold: true, italic: true }, { text: ' d', bold: true }, { text: ' ' }, { text: 'd*e*', code: true }, { text: ' ' },
-    { text: 'f', strike: true }, { text: ' ' }, { text: 'g', link: true }, { text: ' ' }, { text: 'i', link: true }, { text: ' *k* ' }, { text: 'l', italic: true },
+    { text: 'f', strike: true }, { text: ' ' }, { text: 'g', link: true, href: 'h.md' }, { text: ' ' }, { text: 'i', link: true, href: 'j.png' }, { text: ' *k* ' }, { text: 'l', italic: true },
     { text: ' snake_case_name' },
   ])
 })
@@ -243,6 +248,61 @@ test('a click on a paragraph copies it as plain text', async ($, on) => {
   }
   expect(copied).toEqual(['Hello world and x', 'Hello world and x'])
   expect(toasts).toEqual(['Copied: Hello world and x', 'Copied: Hello world and x'])
+})
+
+test('a copy is the text as drawn: code, escapes, strikes, hard breaks and links', async ($, on) => {
+  const paras = ['Run `__init__.py` now', 'Use `**/*.ts`', 'the `**` operator', 'escaped \\*not em\\*', '~~gone~~',
+    'line one\\\nline two', 'see [label](https://x.y/a_(b)) here']
+  seat(on, { '/x/a.md': paras.join('\n\n') })
+  const { copied } = clipboard(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  for (let n = 0; n < paras.length; n++) await ui.press({ key: `blk:${n}:0` })
+  expect(copied).toEqual(['Run __init__.py now', 'Use **/*.ts', 'the ** operator', 'escaped *not em*', 'gone',
+    'line one\nline two', 'see label (https://x.y/a_(b)) here'])
+  // The drawing says the same, the URL aside.
+  expect((await ui.find({ key: 'blk:5:0' }))?.text).toBe('line one\nline two')
+  expect((await ui.findAll({ type: 'Text', text: /^label$/ })).some(t => t.props.underline === true)).toBe(true)
+  expect((await ui.find({ key: 'blk:6:0' }))?.text).toBe('see label here')
+  await ui.unmount()
+})
+
+test('a callout containing a fence stays Markdown', async ($, on) => {
+  seat(on, { '/x/a.md': '> [!NOTE]\n> run:\n> ```\n>   x = 1\n> ```\n\n> said\n> # loud\n\n> | a |\n> |---|' })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  // No blocks: the callout with code, and quotes holding a heading or a table, draw as in 0.9.0.
+  expect(await blockKeys(ui)).toEqual([])
+  expect((await ui.find({ type: 'Markdown', text: /x = 1/ }))?.text).toBe('run:\n```\n  x = 1\n```')
+  expect((await ui.find({ type: 'Markdown', text: /loud/ }))?.text).toBe('> said\n> # loud')
+  await ui.unmount()
+})
+
+test('a list nested past six levels is drawn as Markdown', async ($, on) => {
+  const deep = Array.from({ length: 9 }, (_, k) => `${'  '.repeat(k)}- level ${k}`).join('\n')
+  seat(on, { '/x/a.md': `${deep}\n- shallow` })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await blockKeys(ui)).toEqual(['blk:0:1'])
+  expect((await ui.find({ type: 'Markdown', text: /level 8/ }))?.text).toBe(deep)
+  await ui.unmount()
+})
+
+test('a big table and many short items stay drawn', async ($, on) => {
+  const table = ['| A | B | C | D |', '|---|---|---|---|', ...Array.from({ length: 600 }, (_, k) => `| a${k} | b | c | d |`)].join('\n')
+  const items = Array.from({ length: 17500 }, (_, k) => `- ${k % 10}`).join('\n')
+  seat(on, { '/x/a.md': `${table}\n\n${items}` })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  // The pane draws (0.9.0 already ran past the character limit here; cards add nothing).
+  expect(await ui.find({ key: 'doc' })).toBeDefined()
+  expect(await ui.find({ key: 'cell:0:599:0' })).toBeDefined()
+  expect(await blockKeys(ui)).toEqual([])
+  await ui.unmount()
 })
 
 test('a click on a list item copies that item only', async ($, on) => {
@@ -271,7 +331,7 @@ test('a list item copies its sub-items with it, indented', async ($, on) => {
   expect(await blockKeys(ui)).toEqual(['blk:0:0', 'blk:0:1', 'blk:0:2'])
   await ui.press({ key: 'blk:0:1' })
   await ui.press({ key: 'blk:0:2' })
-  expect(copied).toEqual(['two\n  - two a still a\n  - two b\n    1. deeper', 'three'])
+  expect(copied).toEqual(['two\n  - two a\n    still a\n  - two b\n    1. deeper', 'three'])
   // The numbers and bullets are drawn, each level further in.
   expect(await ui.find({ type: 'Text', text: /^2\. $/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /^- $/ })).toBeDefined()
@@ -292,7 +352,7 @@ test('a quote copies without its marks', async ($, on) => {
     await ui.unmount()
   }
   // A ">" line alone parts two paragraphs of the quote.
-  expect(copied).toEqual(['quoted text more\n\nnext', 'quoted text more\n\nnext'])
+  expect(copied).toEqual(['quoted text\nmore\n\nnext', 'quoted text\nmore\n\nnext'])
 })
 
 test('a callout copies its body as one block', async ($, on) => {
@@ -351,7 +411,7 @@ test('with click to copy off the pane is as before', { options: { clickToCopy: f
 })
 
 test('code blocks and tables are not click targets', async ($, on) => {
-  seat(on, { '/x/a.md': '---\ntitle: T\n---\n\n# Head\n\ntext\n\n```sh\nnpm test\n```\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n    indented code\n\n---' })
+  seat(on, { '/x/a.md': '---\ntitle: T\n---\n\n# Head\n\ntext\n\n    indented code\n\n```sh\nnpm test\n```\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n---' })
   const { copied } = clipboard(on)
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
@@ -359,6 +419,7 @@ test('code blocks and tables are not click targets', async ($, on) => {
     const ui = await $.ui.mount({ ...PANE, surface })
     // Only the paragraph: the front matter, heading, code, table and rule are not blocks.
     expect(await blockKeys(ui)).toEqual(['blk:2:0'])
+    expect((await ui.find({ key: 'raw:2:1' }))?.text).toBe('    indented code')
     expect((await ui.find({ type: 'Markdown', text: /npm test/ }))?.text).toBe('```sh\nnpm test\n```')
     expect(await ui.find({ type: 'Markdown', text: /^---$/ })).toBeDefined()
     expect(await ui.find({ key: 'code:0' })).toBeDefined()
@@ -1078,6 +1139,7 @@ test('/view --help lists everything; an update shows its note once', async ($, o
   expect(help).toContain('a click on a paragraph, list item or quote copies it as plain text')
   expect(help).toContain('Click to copy')
   expect(help).toContain('⧉ text buttons come back')
+  expect(help).toContain('Tab walks the table cells and the click-to-copy blocks, Enter copies the one it is on')
   expect(VERSION).toBe('0.10.0')
   expect(toasts[0]).toContain('click any paragraph, list item or quote to copy it as plain text (turn off under Click to copy in the plugin\'s settings)')
 })
@@ -1475,6 +1537,14 @@ test('a history page copies a prompt by a click, and its headings are not blocks
   expect(keys.some(k => k.startsWith('blk:1:'))).toBe(false)
   await ui.press({ key: 'sec-back:1' })
   expect(filled[0]).toContain('why is the **sky** blue')
+  await ui.unmount()
+})
+
+test('a history prompt containing a fenced code block is drawn as code with its indentation', async ($, on) => {
+  const { ui } = await putBack($, on, jsonl(Pr('u1', null, 'look:\n```\n  File "a.py", line 3\n```\ncan you fix it?', 1), Re('a1', 'u1', 'Yes.', 2)))
+  expect((await ui.find({ type: 'Markdown', text: /File "a.py"/ }))?.text).toContain('> ```\n>   File "a.py", line 3\n> ```')
+  expect((await ui.findAll({ type: 'Button', text: /File "a.py"/ })).filter((b: { key?: string }) => (b.key ?? '').startsWith('blk:'))).toEqual([])
+  expect((await blockKeys(ui)).length).toBeGreaterThan(0)   // the reply still is one
   await ui.unmount()
 })
 
