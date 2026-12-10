@@ -1187,8 +1187,9 @@ test('/view --help lists everything; an update shows its note once', async ($, o
   expect(help).toContain('Click to copy')
   expect(help).toContain('⧉ text buttons come back')
   expect(help).toContain('Tab walks the table cells and the click-to-copy blocks, Enter copies the one it is on')
-  expect(VERSION).toBe('0.10.0')
-  expect(toasts[0]).toContain('click any paragraph, list item or quote to copy it as plain text (turn off under Click to copy in the plugin\'s settings)')
+  expect(help).toContain('Mermaid: ◇ diagram / ‹› code under each diagram; .mmd files draw, r shows the code')
+  expect(VERSION).toBe('0.11.0')
+  expect(toasts[0]).toContain('Mermaid diagrams draw in the pane (◇ diagram / ‹› code), in Markdown and .mmd files')
 })
 
 test('paths under the home folder show from ~', () => {

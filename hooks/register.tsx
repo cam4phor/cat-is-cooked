@@ -821,8 +821,8 @@ export const cutLeft = (text: string, width: number) =>
 
 // This build's version (bump it with .claude-plugin/plugin.json's; checked at release), and
 // the one-line note the first session after an update shows.
-export const VERSION = '0.10.0'
-export const WHATS_NEW = "click any paragraph, list item or quote to copy it as plain text (turn off under Click to copy in the plugin's settings)"
+export const VERSION = '0.11.0'
+export const WHATS_NEW = 'Mermaid diagrams draw in the pane (◇ diagram / ‹› code), in Markdown and .mmd files'
 const SEEN_VERSION_KEY = 'seenVersion'
 
 // Everything the viewer does, for /view --help: the pane's own list, without its emphasis.
@@ -848,6 +848,7 @@ const helpText = () => [
 const KEYS = [
   '- **❝** shows Claude\'s latest reply here (‹ › for earlier ones, ⧉ md copies it as Markdown); it also opens by itself when Claude asks you a question',
   '- a click on a paragraph, list item or quote copies it as plain text (code blocks, tables and headings keep their own buttons); turn **Click to copy** off in the plugin\'s settings and the **⧉ text** buttons come back (a section or a reply as plain text)',
+  '- Mermaid: ◇ diagram / ‹› code under each diagram; .mmd files draw, r shows the code',
   '- links in a file open here (↗ another file, ↓ a heading); `/view file.md:40` or `/view file.md#heading` opens at that spot',
   '- **f** fills the window with the pane for reading (Esc goes back); `/view --full` does the same',
   '- `/view --history` shows this whole session, from before each compaction too; **↑ earlier** at the top reads further back (a very long history draws its newest part)',
