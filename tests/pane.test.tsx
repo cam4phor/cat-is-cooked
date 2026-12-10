@@ -632,3 +632,28 @@ test('blocks changed since the file was opened are marked until seen', async ($,
   expect(await again.find({ key: 'seen' })).toBeUndefined()
   await again.unmount()
 })
+
+test('a long outline takes the page instead of nesting a second scroll box, and a click on ⌕ asks for the keyboard', async ($, on) => {
+  const doc = Array.from({ length: 13 }, (_, k) => `## Part ${k}\n\ntext ${k}`).join('\n\n')
+  const asked: unknown[] = []
+  on('command.register', () => ({ value: { command: 'view' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('fs.stat', () => ({ value: { kind: 'file', size: 10, mtimeMs: 1, isLink: false } }))
+  on('fs.read', () => ({ value: doc }))
+  on('ui.open', (_, e) => { asked.push(e.focus ?? false); return { value: { isPlaced: true } } })
+  on('ui.focus', () => ({}))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'outline' })
+  const outline = await ui.find({ key: 'outline' })
+  expect(outline?.props.overflowY).toBeUndefined()
+  expect(await ui.find({ key: 'ol:24' })).toBeDefined()           // the 13th heading
+  expect(await ui.find({ type: 'Markdown', text: /text 3/ })).toBeUndefined()   // the page waits behind it
+  await ui.press({ key: 'outline' })
+  expect(await ui.find({ type: 'Markdown', text: /text 3/ })).toBeDefined()
+  asked.length = 0
+  await ui.press({ key: 'find' })
+  expect(asked).toEqual([true])
+  await ui.unmount()
+})

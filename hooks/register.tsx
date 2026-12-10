@@ -678,10 +678,20 @@ export const register: Register = on => {
     const toggleHelp = () => update($, overlays, o => ({ ...o, help: !o.help }))
     const toggleOutline = () => update($, overlays, o => ({ ...o, outline: !o.outline }))
     const toggleMark = () => toggleBookmark($, path)
-    const jump = (key: string, block: 'start' | 'center') => $.ui.scroll({ to: { key }, in: PANE, block }).catch(() => undefined)
+    // The target may only appear with the redraw an update just asked for: try a few times.
+    const jump = async (key: string, block: 'start' | 'center') => {
+      for (let tries = 0; tries < 5; tries++) {
+        const moved = await $.ui.scroll({ to: { key }, in: PANE, block }).catch(() => ({ deny: 'failed' }))
+        if (!('deny' in moved) || moved.deny === undefined) return
+        await $.clock.sleep(80).catch(() => undefined)
+      }
+    }
+    // A click on ⌕ leaves the keyboard with the prompt: ask for it, then put it in the field.
     const openFind = async () => {
       await update($, finder, f => ({ ...f, isOpen: true }))
-      await $.ui.focus({ requestId: PANE, key: 'find-input' }).catch(() => undefined)
+      await $.ui.open({ id: PANE, title: baseName(path), focus: true }).catch(() => undefined)
+      const moved = await $.ui.focus({ requestId: PANE, key: 'find-input' }).catch(() => ({ deny: 'failed' }))
+      if ('deny' in moved && moved.deny !== undefined) $.ui.toast('Click the find field to type in it')
     }
     const toggleFind = () => (find.isOpen ? update($, finder, f => ({ ...f, isOpen: false })) : openFind())
     // Text for the prompt box, at the cursor, for the person to finish and send.
@@ -1010,9 +1020,11 @@ export const register: Register = on => {
       await update($, overlays, o => ({ ...o, outline: false }))
       await jump(`b${n}`, 'start')
     }
+    // A scroll box inside the pane's own leaves the pane blank, so the outline takes the
+    // document's place instead and scrolls as the document does.
     const outline = pinned.outline ? (
-      <Box key="outline" flexDirection="column" borderStyle="round" borderDimColor paddingX={1} marginTop={1}
-        {...(heads.length > 12 ? { height: 14, overflowY: 'scroll' as const } : {})}>
+      <Box key="outline" flexDirection="column">
+        <Text dimColor>{`Outline · ${heads.length} headings · sizes in tokens · ≡ or o goes back`}</Text>
         {heads.length === 0 && <Text dimColor>No headings in this file.</Text>}
         {heads.map(({ seg, n }) => (
           <Box key={`ol-row:${n}`} flexDirection="row" justifyContent="space-between">
@@ -1042,6 +1054,6 @@ export const register: Register = on => {
         </Box>
       )
     })
-    return frame(outline, content)
+    return pinned.outline ? frame(null, outline) : frame(null, content)
   })
 }
