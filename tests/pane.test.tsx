@@ -1,4 +1,4 @@
-import { anchorLine, calloutOf, memoryPage, around, asText, blockIndex, groupReplies, linksIn, slug, splitTarget, targetsIn, changesSince, columnWidths, cutLeft, findLines, formatSize, formatTime, resolvePath, sectionEnd, segments, shortTokens } from '../hooks/register'
+import { anchorLine, calloutOf, memoryPage, VERSION, around, asText, blockIndex, groupReplies, linksIn, slug, splitTarget, targetsIn, changesSince, columnWidths, cutLeft, findLines, formatSize, formatTime, resolvePath, sectionEnd, segments, shortTokens } from '../hooks/register'
 import { expect, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
@@ -229,7 +229,7 @@ test('bookmarks: a star toggles the current file, a hover-revealed list opens on
   const saved: unknown[] = []
   let kept: unknown = ['/x/docs/plan.md', '/y/docs/plan.md']
   on('store.get', (_, e) => ({ value: e.key === 'bookmarks' ? kept : undefined }))
-  on('store.set', (_, e) => { kept = e.value; saved.push(e.value); return { value: undefined } })
+  on('store.set', (_, e) => { if (e.key === 'bookmarks') { kept = e.value; saved.push(e.value) } return { value: undefined } })
   seat(on, { '/x/a.md': '# A file', '/x/docs/plan.md': '# Plan X', '/y/docs/plan.md': '# Plan Y' })
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
@@ -844,4 +844,21 @@ test('/view --memory lists what the session loaded; f fills the window', async (
   await ui.press({ key: 'key-full' })
   expect(opens.at(-1)).toBe('full')
   await ui.unmount()
+})
+
+test('/view --help lists everything; an update shows its note once', async ($, on) => {
+  const toasts: string[] = []
+  const kept: Record<string, unknown> = { seenVersion: '0.7.0' }
+  on('command.register', () => ({ value: { command: 'view' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('ui.toast', (_, e) => { toasts.push(String(e.text ?? e)); return { value: undefined } })
+  on('store.get', (_, e) => ({ value: kept[e.key] }))
+  on('store.set', (_, e) => { kept[e.key] = e.value; return { value: undefined } })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect(toasts).toHaveLength(1)
+  expect(toasts[0]).toContain(`file-viewer ${VERSION}:`)
+  expect(kept.seenVersion).toBe(VERSION)
+  const help = JSON.stringify(await $.command.run({ command: 'view', args: '--help', ...typed }))
+  for (const flag of ['--reply', '--memory', '--full', '--follow', '--questions', '--bookmark', '--close', 'outline']) expect(help).toContain(flag)
+  expect(help).not.toContain('**')
 })

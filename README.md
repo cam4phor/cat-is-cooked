@@ -6,6 +6,18 @@ The plugin is called `file-viewer`. It is a Claude Code mod that adds `/view <pa
 
 I use it to keep a plan, report or design doc open while Claude keeps editing it, without leaving the terminal.
 
+## What it does
+
+| | |
+| --- | --- |
+| **Read** | Markdown rendered, code with syntax colours and line numbers, wide tables wrapped, front matter and `> [!NOTE]` callouts drawn as boxes. Redraws when the file changes. |
+| **Move around** | Outline (`o`), find (`/`), open at a line or heading (`/view file.md:40`, `#heading`), follow links, back and forward (`[` `]`), full window (`f`). |
+| **Keep up with Claude** | New Markdown files Claude writes open by themselves; a green bar marks what Claude changed; `❝` reads Claude's replies; questions show the reply the dialog hides. |
+| **Copy and ask** | Copy a code block, a table cell, a section (as Markdown or plain text) or the path; `@ ask` puts a section's lines in your prompt. |
+| **Organise** | Bookmarks shared across sessions, a list of files Claude touched, and `/view --memory` for the instruction files the session loaded. |
+
+Type `?` in the pane or `/view --help` for every key and flag. [CHANGELOG.md](CHANGELOG.md) lists what each version added.
+
 > **Tested only on [Ghostty](https://ghostty.org).** It should work in other terminals that run Claude Code's fullscreen layout, but I have not tried any. Reports are welcome.
 
 ## Install

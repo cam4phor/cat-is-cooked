@@ -576,6 +576,30 @@ const TRAIL_LENGTH = 50
 export const cutLeft = (text: string, width: number) =>
   text.length <= width ? text : `…${text.slice(text.length - width + 1)}`
 
+// This build's version (bump it with .claude-plugin/plugin.json's; checked at release), and
+// the one-line note the first session after an update shows.
+export const VERSION = '0.8.0'
+export const WHATS_NEW = 'code files highlighted, f for full window, new files Claude writes open here, /view --memory, callouts'
+const SEEN_VERSION_KEY = 'seenVersion'
+
+// Everything the viewer does, for /view --help: the pane's own list, without its emphasis.
+const helpText = () => [
+  `Version ${VERSION}. /view <path> shows a file beside the chat.`,
+  '',
+  '/view <path>[:line|#heading]  open a file (at a line or heading)',
+  '/view                         reopen the last file',
+  '/view --reply                 Claude\'s latest reply in the pane',
+  '/view --memory                the instruction files this session loaded',
+  '/view --full                  the pane fills the window (Esc goes back)',
+  '/view --follow                new Markdown files Claude writes open here: off or on',
+  '/view --questions             the reply behind a question opens here: off or on',
+  '/view --bookmark              bookmark this file, or unbookmark it',
+  '/view --close                 close the pane',
+  '',
+  'In the pane:',
+  KEYS.replace(/\*\*/g, '').replace(/`/g, ''),
+].join('\n')
+
 const KEYS = [
   '- **❝** shows Claude\'s latest reply here (‹ › for earlier ones, ⧉ text copies it as plain text); it also opens by itself when Claude asks you a question',
   '- links in a file open here (↗ another file, ↓ a heading); `/view file.md:40` or `/view file.md#heading` opens at that spot',
@@ -927,8 +951,22 @@ export const register: Register = on => {
     await $.command.register({
       name: 'view',
       description: 'Show a file in the side pane: /view path/to/file.md (relative, ~ or absolute)',
-      argumentHint: '<path>[:line|#heading] | --reply | --memory | --full | --follow | --questions | --bookmark | --close',
+      argumentHint: '<path>[:line|#heading] | --help | --reply | --memory | --full | --follow | --questions | --bookmark | --close',
     })
+    // Once per new version: a line on what it added (or, on a first install, how to start).
+    if (e.isInteractive) {
+      const seen = await $.store.get(SEEN_VERSION_KEY).catch(() => VERSION)
+      if (seen !== VERSION) {
+        await $.store.set(SEEN_VERSION_KEY, VERSION).catch(() => {})
+        try {
+          $.ui.toast(seen === undefined
+            ? 'file-viewer: /view <path> shows a file beside the chat · /view --help for all it does'
+            : `file-viewer ${VERSION}: ${WHATS_NEW} · /view --help`,
+          // The bar by the prompt: it waits until the screen is up, unlike a floating box.
+          { place: 'bar', key: 'whats-new', priority: 'low', timeoutMs: 15000 })
+        } catch { /* a surface without toasts */ }
+      }
+    }
     await loadBookmarks($)
     // Refresh the pane when the viewed file changes on disk.
     $.clock.every(1500, async () => {
@@ -957,6 +995,7 @@ export const register: Register = on => {
       await openReply($, '')
       return { text: "Showing Claude's latest reply in the pane. ‹ and › step through the earlier ones." }
     }
+    if (typed === '--help' || typed === '-h') return { text: helpText() }
     if (typed === '--memory') {
       await openPage($, MEMORY)
       return { text: 'Showing the instruction files this session loads (CLAUDE.md, memory, imports).' }

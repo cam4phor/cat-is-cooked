@@ -1,7 +1,7 @@
 {
   "name": "file-viewer",
   "version": "0.8.0",
-  "description": "Show any file in a side pane beside the chat, markdown rendered and refreshed when it changes. /view <path>",
+  "description": "/view <path> shows a file in a side pane beside the chat, refreshed as it changes: rendered Markdown, highlighted code, outline, find, links, bookmarks, Claude's replies and the files it writes. /view --help lists everything.",
   "license": "MIT",
   "keywords": [
     "claude-code",
