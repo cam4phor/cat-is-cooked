@@ -876,6 +876,8 @@ async function pageSize($: EngineInterface): Promise<number> {
 }
 const MISSING = "The earlier part of this session was in a file that no longer exists (Claude Code's cleanup may have deleted it)."
 const NOTHING_YET = 'Nothing in this session yet.'
+const couldNotRead = (reason: string) => `Couldn't read further back: ${reason}`
+const skippedNote = (n: number) => (n === 1 ? 'One entry too large to show was skipped.' : `${n} entries too large to show were skipped.`)
 
 // One session read backwards. Its files are parts, oldest first; the oldest is the one
 // being read, from `end` back. `target` is the next entry on the conversation's path to
@@ -886,6 +888,9 @@ type Reader = {
   parts: Part[]; parents: Parent[]; rewoundAt: string[]; strays: Set<string>
   done: boolean; missing: boolean; seen: Set<string>; loadedAt: number; fileSize: number
   title?: string; forkedFrom?: { id: string; title: string }; grew?: boolean
+  // The load under way, so a second press joins it; why reading stopped, if it failed;
+  // how many lines were too large to read.
+  busy?: Promise<void>; failed?: string; skipped: number
 }
 // By page id. Kept here, not in state: they hold a whole conversation's text. Only the
 // last few opened are kept, so reading many sessions does not add up.
@@ -916,9 +921,11 @@ const fromBase64 = (base64: string): Uint8Array => {
 // The whole lines before `end`. The bytes only find where they start: just after the
 // page's first newline; the part line before it is read again with the next page, and a
 // line longer than a page reads on back. The text read then runs from one line start to
-// another, so no character is ever cut.
+// another, so no character is ever cut. A text read is at most two pages (4 MiB, the
+// host's limit): a single line larger than that is skipped.
 async function readPage($: EngineInterface, r: Reader): Promise<{ text: string; read: number }> {
-  let end = r.end
+  const from = r.end
+  let end = from
   let lineStart = 0
   for (let first = true; ; first = false) {
     const start = Math.max(0, end - r.pageBytes)
@@ -929,10 +936,41 @@ async function readPage($: EngineInterface, r: Reader): Promise<{ text: string; 
     if (k >= 0 && k < (first ? bytes.length - 1 : bytes.length)) { lineStart = start + k + 1; break }
     end = start
   }
-  const text = await $.fs.read(r.file, { as: 'text', offset: lineStart, length: r.end - lineStart })
-  const read = r.end - lineStart
+  const read = from - lineStart
+  if (read > 2 * r.pageBytes) {
+    await skipLine($, r, lineStart, from)
+    r.end = lineStart
+    return { text: '', read }
+  }
+  const text = await $.fs.read(r.file, { as: 'text', offset: lineStart, length: read })
   r.end = lineStart
   return { text, read }
+}
+
+// A line too large to read, [start, end): counted, and its ids read from its two ends so
+// the walk keeps to the conversation's path past it.
+async function skipLine($: EngineInterface, r: Reader, start: number, end: number): Promise<void> {
+  r.skipped++
+  const edge = Math.min(2048, end - start)
+  const head = await $.fs.read(r.file, { as: 'text', offset: start, length: edge })
+  const tail = await $.fs.read(r.file, { as: 'text', offset: end - edge, length: edge })
+  const uuid = [...tail.matchAll(/"uuid":"([^"]+)"/g)].pop()?.[1] ?? /"uuid":"([^"]+)"/.exec(head)?.[1]
+  const parent = /"(?:parentUuid|logicalParentUuid)":"([^"]+)"/.exec(`${head}${tail}`)?.[1]
+  if (!uuid) return
+  if (r.fresh) { r.fresh = false; r.target = parent }
+  else if (uuid === r.target) r.target = parent
+}
+
+// One load at a time per reader: a second asks for the one under way. A read that fails
+// stops the reader, which then says why instead of offering more.
+const reasonOf = (err: unknown) => clean(err instanceof Error ? err.message : String(err)).replace(/\s+/g, ' ').slice(0, 160)
+function serial(r: Reader, work: () => Promise<void>): Promise<void> {
+  if (r.busy) return r.busy
+  const run = work()
+    .catch(err => { r.done = true; r.failed = reasonOf(err) })
+    .finally(() => { r.busy = undefined })
+  r.busy = run
+  return run
 }
 
 // A session's title from the end of its file, where Claude Code writes it.
@@ -1020,10 +1058,14 @@ const pageBody = (page: string) => {
 // Read more of a session's history, at least one page.
 async function loadEarlier($: EngineInterface, page: string, maxBytes?: number): Promise<void> {
   const r = readers.get(page)
-  if (!r || r.done) return
-  let read = 0
-  do read += await loadPage($, r)
-  while (!r.done && read < (maxBytes ?? r.pageBytes))
+  if (!r) return
+  await serial(r, async () => {
+    let read = 0
+    while (!r.done) {
+      read += await loadPage($, r)
+      if (read >= (maxBytes ?? r.pageBytes)) break
+    }
+  })
   await update($, histTick, n => n + 1)
 }
 
@@ -1040,11 +1082,13 @@ async function scrollToEnd($: EngineInterface): Promise<void> {
 // Says where it opened.
 export async function openHistory($: EngineInterface, sessionId?: string, atEnd = false): Promise<string> {
   const page = sessionId ? `${SESSION_PREFIX}${sessionId}` : HISTORY
+  await readers.get(page)?.busy
   const own = await $.session.info().then(i => i.transcriptPath ?? '', () => '')
   const file = !sessionId ? own : own ? `${dirOf(own)}/${sessionId}.jsonl` : ''
   const r: Reader = {
     pageBytes: await pageSize($), files: file ? [file] : [], file, end: 0, fresh: true, parts: [{ turns: [] }], parents: [], rewoundAt: [],
     strays: new Set(), done: !file, missing: false, seen: new Set(file ? [idOf(file)] : []), loadedAt: 0, fileSize: 0,
+    skipped: 0,
   }
   if (file) {
     const size = await $.fs.stat(file).then(st => st.size, () => -1)
@@ -1054,8 +1098,10 @@ export async function openHistory($: EngineInterface, sessionId?: string, atEnd 
   readers.delete(page)
   readers.set(page, r)
   for (const old of readers.keys()) if (readers.size > READERS_KEPT) readers.delete(old)
-  let read = 0
-  while (!r.done && read < FIRST_VIEW_BYTES && !turnsOf(r).some(t => t.kind === 'compact')) read += await loadPage($, r)
+  await serial(r, async () => {
+    let read = 0
+    while (!r.done && read < FIRST_VIEW_BYTES && !turnsOf(r).some(t => t.kind === 'compact')) read += await loadPage($, r)
+  })
   await update($, histTick, n => n + 1)
   await update($, overlays, o => ({ ...o, list: false, raw: false }))
   const latest = turnsOf(r).filter((t): t is Extract<Turn, { kind: 'compact' }> => t.kind === 'compact').pop()
@@ -1481,7 +1527,9 @@ export const register: Register = on => {
     } else if (isHistory) {
       if (!reader) return bare(<Button key="hist-reopen" plain dimColor label="↻ read this session again" onPress={() => openHistory($, sessionIdOf(path))} />)
       body = historyBody(reader)
-      if (!body.trim() && reader.done) return bare(<Text dimColor>{reader.missing ? MISSING : NOTHING_YET}</Text>)
+      if (!body.trim() && reader.done) {
+        return bare(<Text dimColor>{reader.failed ? couldNotRead(reader.failed) : reader.missing ? MISSING : NOTHING_YET}</Text>)
+      }
       size = Array.from(body).length
     } else if (isReply) {
       if (!replyText) return bare(<Text dimColor>Claude has not replied yet in this session.</Text>)
@@ -1623,13 +1671,15 @@ export const register: Register = on => {
       </Box>
     )
     // At the top of a history page: read further back, or why it cannot.
-    const histTop = !reader ? null
-      : reader.missing ? <Text key="hist-missing" dimColor>{MISSING}</Text>
-      : !reader.done ? (
-        <Box key="hist-top" flexDirection="row">
-          <Button key="hist-earlier" plain dimColor label={`↑ earlier (${formatSize(reader.end)} more)`} onPress={() => loadEarlier($, path)} />
-        </Box>
-      ) : null
+    const histTop = !reader ? null : (
+      <Box key="hist-top" flexDirection="column">
+        {reader.failed ? <Text key="hist-failed" dimColor>{couldNotRead(reader.failed)}</Text>
+          : reader.missing ? <Text key="hist-missing" dimColor>{MISSING}</Text>
+          : !reader.done ? <Button key="hist-earlier" plain dimColor label={`↑ earlier (${formatSize(reader.end)} more)`} onPress={() => loadEarlier($, path)} />
+          : null}
+        {reader.skipped > 0 && <Text key="hist-skipped" dimColor>{skippedNote(reader.skipped)}</Text>}
+      </Box>
+    )
     // The frame: top row, the key list, outline and find bar when asked, any note, the
     // padded scrolling document, the footer, and the bookmark list drawn over the document.
     const frame = (outline: RenderChildren, content: RenderChildren) => (

@@ -895,9 +895,12 @@ const From = (id: string, via: string) => J({ type: 'derived-from', sessions: [{
 const jsonl = (...lines: string[]) => lines.join('\n') + '\n'
 
 // The host's fs for transcripts: bytes as base64, text decoded (a cut character as U+FFFD).
-// `page` is the page size the viewer reads, through FILE_VIEWER_PAGE_BYTES.
-const history = (on: On, files: Record<string, string>, { page, transcriptPath = '/p/s1.jsonl' }: { page?: number; transcriptPath?: string } = {}) => {
+// `page` is the page size the viewer reads, through FILE_VIEWER_PAGE_BYTES; `fails` makes
+// the text reads it matches reject. Both can change during a test.
+type HistoryOptions = { page?: number; transcriptPath?: string; fails?: (offset: number) => boolean }
+const history = (on: On, files: Record<string, string>, options: HistoryOptions = {}) => {
   const reads: Record<string, number> = {}
+  const { transcriptPath = '/p/s1.jsonl' } = options
   const enc = new TextEncoder()
   on('command.register', () => ({ value: { command: 'view' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
@@ -905,7 +908,7 @@ const history = (on: On, files: Record<string, string>, { page, transcriptPath =
   on('session.cwd', () => ({ value: '/w' }))
   on('session.info', () => ({ value: { transcriptPath } }) as never)
   on('fs.list', () => ({ value: [] }))
-  on('env.get', (_, e) => ({ value: e.name === 'FILE_VIEWER_PAGE_BYTES' && page ? String(page) : undefined }))
+  on('env.get', (_, e) => ({ value: e.name === 'FILE_VIEWER_PAGE_BYTES' && options.page ? String(options.page) : undefined }))
   on('fs.stat', (_, e) => {
     const text = files[e.path]
     if (text === undefined) throw new Error(`stat ${e.path} failed: ENOENT`)
@@ -914,9 +917,10 @@ const history = (on: On, files: Record<string, string>, { page, transcriptPath =
   on('fs.read', (_, e) => {
     const text = files[e.path]
     if (text === undefined) throw new Error(`read ${e.path} failed: ENOENT`)
+    const from = e.offset ?? 0
+    if (e.as !== 'bytes' && options.fails?.(from)) throw new Error('EIO')
     if (e.as !== 'bytes') reads[e.path] = (reads[e.path] ?? 0) + 1   // text reads
     const all = enc.encode(text)
-    const from = e.offset ?? 0
     const part = all.subarray(from, e.length === undefined ? all.length : from + e.length)
     if (e.as === 'bytes') {
       let bin = ''
@@ -966,7 +970,7 @@ test('a line longer than a page is read whole', async ($, on) => {
   const long = `start ${'x'.repeat(140)} finish`
   const file = jsonl(Pr('u1', null, long, 1))
   expect(file.length).toBeGreaterThan(250)
-  history(on, { '/p/s1.jsonl': file }, { page: 100 })
+  history(on, { '/p/s1.jsonl': file }, { page: 150 })
   await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
   await $.command.run({ command: 'view', args: '--history', ...typed })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
@@ -1023,5 +1027,58 @@ test('a forked session links to the one it came from', async ($, on) => {
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ type: 'Markdown', text: /forked from/ }))?.text).toBe('[↖ forked from "Cart fix"](claude:session:s0)')
   expect(await ui.find({ type: 'Markdown', text: /parent/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+// A two-page session that went on from a cleared one: the newest page starts on the
+// newline before the compaction point.
+const CHILD = jsonl(From('s0', 'clear'), Pr('e1', null, 'earliest in the child', 3), Re('e2', 'e1', 'child answer', 4),
+  Cut('c1', 'e2', 5), Pr('u1', 'c1', 'after the cut', 6), Re('a1', 'u1', 'ok', 7))
+const CHILD_PAGE = CHILD.length - CHILD.indexOf('{"type":"system"') + 1
+const PARENT = jsonl(Pr('p0', null, 'from the parent file', 1), Re('b0', 'p0', 'parent answer', 2))
+
+test('two presses of ↑ earlier at once still read the parent file', async ($, on) => {
+  const reads = history(on, { '/p/s1.jsonl': CHILD, '/p/s0.jsonl': PARENT }, { page: CHILD_PAGE })
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '--history', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await Promise.all([ui.press({ key: 'hist-earlier' }), ui.press({ key: 'hist-earlier' })])
+  expect(await ui.find({ type: 'Markdown', text: /from the parent file/ })).toBeDefined()
+  expect((await ui.findAll({ type: 'Markdown', text: /earliest in the child/ })).length).toBe(1)
+  expect(await ui.find({ type: 'Markdown', text: /continued from the session file before \(cleared\)/ })).toBeDefined()
+  expect(reads).toEqual({ '/p/s1.jsonl': 2, '/p/s0.jsonl': 1 })
+  await ui.unmount()
+})
+
+test('a failed read says so and stops', async ($, on) => {
+  const options: HistoryOptions = { page: CHILD_PAGE, fails: offset => offset === 0 }
+  history(on, { '/p/s1.jsonl': CHILD }, options)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '--history', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'hist-earlier' })                  // the older page's read fails
+  // A stub that throws is skipped, so the host's own refusal is the reason given.
+  expect((await ui.find({ type: 'Text', text: /Couldn't read/ }))?.text).toMatch(/^Couldn't read further back: \S.*fs\.read/)
+  expect(await ui.find({ key: 'hist-earlier' })).toBeUndefined()
+  expect(await ui.find({ type: 'Markdown', text: /after the cut/ })).toBeDefined()
+  // Failing on the first view: the command still answers, and the pane says why.
+  options.page = undefined
+  expect(JSON.stringify(await $.command.run({ command: 'view', args: '--history', ...typed }))).toContain('at its end')
+  expect((await ui.find({ type: 'Text', text: /Couldn't read/ }))?.text).toMatch(/^Couldn't read further back: \S/)
+  expect(await ui.find({ type: 'Markdown', text: /after the cut/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a line too large to read is skipped with a note', async ($, on) => {
+  // Page 100: a text read holds at most 200 bytes, and the middle prompt's line is longer.
+  const file = jsonl(Pr('u1', null, 'first prompt', 1), Pr('u2', 'u1', `big ${'y'.repeat(300)}`, 2), Re('a2', 'u2', 'after big', 3))
+  history(on, { '/p/s1.jsonl': file }, { page: 100 })
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '--history', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Markdown', text: /after big/ })).toBeDefined()
+  expect(await ui.find({ type: 'Markdown', text: /first prompt/ })).toBeDefined()   // the walk went on past it
+  expect(await ui.find({ type: 'Markdown', text: /yyyy/ })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /too large to show/ }))?.text).toBe('One entry too large to show was skipped.')
   await ui.unmount()
 })
