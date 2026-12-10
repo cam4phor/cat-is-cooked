@@ -1,4 +1,4 @@
-import { anchorLine, calloutOf, memoryPage, VERSION, around, asText, blockIndex, groupReplies, linksIn, slug, splitTarget, targetsIn, changesSince, columnWidths, cutLeft, findLines, formatSize, formatTime, resolvePath, sectionEnd, segments, shortTokens } from '../hooks/register'
+import { anchorLine, calloutOf, memoryPage, tilde, VERSION, around, asText, blockIndex, groupReplies, linksIn, slug, splitTarget, targetsIn, changesSince, columnWidths, cutLeft, findLines, formatSize, formatTime, resolvePath, sectionEnd, segments, shortTokens } from '../hooks/register'
 import { expect, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
@@ -74,7 +74,7 @@ test('relative, ~, @ and quoted paths resolve to absolute ones', async ($, on) =
   on('fs.stat', (_, e) => { statted.push(e.path); return { value: { kind: 'file', size: 10, mtimeMs: 1, isLink: false } } })
   await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
   expect(JSON.stringify(await $.command.run({ command: 'view', args: 'docs/a.md', ...typed }))).toContain('Showing /work/docs/a.md')
-  expect(JSON.stringify(await $.command.run({ command: 'view', args: '~/b.md', ...typed }))).toContain('Showing /home/u/b.md')
+  expect(JSON.stringify(await $.command.run({ command: 'view', args: '~/b.md', ...typed }))).toContain('Showing ~/b.md')
   expect([...new Set(statted)]).toEqual(['/work/docs/a.md', '/home/u/b.md'])
 })
 
@@ -861,4 +861,12 @@ test('/view --help lists everything; an update shows its note once', async ($, o
   const help = JSON.stringify(await $.command.run({ command: 'view', args: '--help', ...typed }))
   for (const flag of ['--reply', '--memory', '--full', '--follow', '--questions', '--bookmark', '--close', 'outline']) expect(help).toContain(flag)
   expect(help).not.toContain('**')
+})
+
+test('paths under the home folder show from ~', () => {
+  expect(tilde('/h/u/code/a.md', '/h/u')).toBe('~/code/a.md')
+  expect(tilde('/h/user2/a.md', '/h/u')).toBe('/h/user2/a.md')
+  expect(tilde('/h/u', '/h/u')).toBe('~')
+  expect(tilde('/x/a.md', undefined)).toBe('/x/a.md')
+  expect(memoryPage([{ path: '/h/u/.claude/CLAUDE.md', kind: 'user', loadedChars: 4 }], true, '/h/u')).toContain('[CLAUDE.md](~/.claude/CLAUDE.md)')
 })

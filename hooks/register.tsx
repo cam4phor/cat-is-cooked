@@ -26,6 +26,14 @@ export const clean = (text: string) => text
   .replace(/\r\n?/g, '\n')
   .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '\ufffd')
 
+// A path under the home folder written from "~", for showing: shorter, and a screenshot
+// or a stream doesn't carry the user's name. Copying a path still copies it whole.
+export const tilde = (path: string, home: string | undefined) =>
+  home && home !== '/' && (path === home || path.startsWith(`${home}/`)) ? `~${path.slice(home.length)}` : path
+// The home folder, read once a session for showing paths.
+let homeDir: string | undefined
+const showPath = (path: string) => clean(tilde(path, homeDir))
+
 // "%20" and the like in a link, or the text as it is when it is not valid escaping.
 export const decoded = (text: string) => {
   try { return decodeURIComponent(text) } catch { return text }
@@ -340,7 +348,7 @@ export const calloutOf = (text: string) => {
 }
 
 // The instruction-files page: what each file is, its size, and a link that opens it.
-export const memoryPage = (files: { path: string; kind: string; parent?: string; loadedChars?: number; diskChars?: number; lines?: number }[], isExact: boolean) => {
+export const memoryPage = (files: { path: string; kind: string; parent?: string; loadedChars?: number; diskChars?: number; lines?: number }[], isExact: boolean, home?: string) => {
   const total = files.reduce((a, f) => a + (f.loadedChars ?? f.diskChars ?? 0), 0)
   const out = [
     '# Instructions this session loads',
@@ -360,7 +368,7 @@ export const memoryPage = (files: { path: string; kind: string; parent?: string;
       const cut = f.loadedChars !== undefined && f.diskChars !== undefined && f.loadedChars < f.diskChars * 0.95
         ? `⚠ only ${Math.round((100 * f.loadedChars) / f.diskChars)}% of it was loaded` : ''
       // One line: the link (drawn as its path, and as a ↗ button under the section) and its facts.
-      out.push('', `[${baseName(f.path)}](${f.path}) · ${facts.filter(Boolean).join(' · ')}${f.parent ? ` · imported by ${baseName(f.parent)}` : ''}${cut ? ` · ${cut}` : ''}`)
+      out.push('', `[${baseName(f.path)}](${tilde(f.path, home)}) · ${facts.filter(Boolean).join(' · ')}${f.parent ? ` · imported by ${baseName(f.parent)}` : ''}${cut ? ` · ${cut}` : ''}`)
     }
   }
   return out.join('\n')
@@ -578,8 +586,8 @@ export const cutLeft = (text: string, width: number) =>
 
 // This build's version (bump it with .claude-plugin/plugin.json's; checked at release), and
 // the one-line note the first session after an update shows.
-export const VERSION = '0.8.0'
-export const WHATS_NEW = 'code files highlighted, f for full window, new files Claude writes open here, /view --memory, callouts'
+export const VERSION = '0.8.1'
+export const WHATS_NEW = 'paths under your home folder show from ~ (shorter, and safe to screenshot)'
 const SEEN_VERSION_KEY = 'seenVersion'
 
 // Everything the viewer does, for /view --help: the pane's own list, without its emphasis.
@@ -678,10 +686,10 @@ async function show($: EngineInterface, path: string): Promise<string | undefine
   let mtimeMs = 0
   if (!isPage(path)) try {
     const st = await $.fs.stat(path)
-    if (st.kind !== 'file') return `Not a file: ${path}`
+    if (st.kind !== 'file') return `Not a file: ${showPath(path)}`
     mtimeMs = st.mtimeMs
   } catch {
-    return `File not found: ${path}`
+    return `File not found: ${showPath(path)}`
   }
   const { path: before } = await read($, viewed)
   if (before && before !== path) {
@@ -743,7 +751,7 @@ async function toggleBookmark($: EngineInterface, path: string): Promise<string>
   const next = isMarked ? others : [...others, path]
   await update($, bookmarks, () => next)
   await $.store.set(STORE_KEY, next)
-  return isMarked ? `Removed the bookmark for ${path}` : `Bookmarked ${path}`
+  return isMarked ? `Removed the bookmark for ${showPath(path)}` : `Bookmarked ${showPath(path)}`
 }
 
 // Remember a file a tool call worked on. A file once changed keeps its mark.
@@ -967,6 +975,7 @@ export const register: Register = on => {
         } catch { /* a surface without toasts */ }
       }
     }
+    homeDir = (await $.env.get('HOME').catch(() => undefined)) ?? undefined
     await loadBookmarks($)
     // Refresh the pane when the viewed file changes on disk.
     $.clock.every(1500, async () => {
@@ -1054,7 +1063,7 @@ export const register: Register = on => {
     const why = opened.isPlaced ? '' : ` Not drawn yet: ${(opened as { reason?: string }).reason ?? 'no reason given'}.`
 
     const at = where.line ? ` at line ${where.line}` : where.anchor ? ` at "${where.anchor}"` : ''
-    return { text: `Showing ${path}${at} ${place}${why}` }
+    return { text: `Showing ${showPath(path)}${at} ${place}${why}` }
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
@@ -1159,7 +1168,7 @@ export const register: Register = on => {
         </Box>
       ) : (
       <Box key="path" flexDirection="row" justifyContent="space-between" paddingX={1}>
-        <Button key="copy-path" plain dimColor label={cutLeft(clean(path), columns - 26)} onPress={press => copyPath(press.surface)} />
+        <Button key="copy-path" plain dimColor label={cutLeft(showPath(path), columns - 26)} onPress={press => copyPath(press.surface)} />
         <Box flexDirection="row" columnGap={2}>
           <Button key="ask-file" plain dimColor label="@ ask" onPress={() => ask(`${path} `)} />
           {isMarkdown && <Button key="raw" plain dimColor label={pinned.raw ? 'formatted' : 'raw'} onPress={toggleRaw} />}
@@ -1211,7 +1220,7 @@ export const register: Register = on => {
       ? <Box borderStyle="round" borderDimColor paddingX={1} marginTop={1}><Markdown key="help-list" text={KEYS} /></Box>
       : null
 
-    const binary = <Text dimColor>{clean(path)}: a binary file (an image, archive or the like); the pane shows text only.</Text>
+    const binary = <Text dimColor>{showPath(path)}: a binary file (an image, archive or the like); the pane shows text only.</Text>
     const bare = (content: RenderChildren) => (
       <Box flexDirection="column">
         {header}
@@ -1226,7 +1235,7 @@ export const register: Register = on => {
     let body = ''
     if (isMemory) {
       const { files, isExact } = await loadMemory($)
-      body = memoryPage(files, isExact)
+      body = memoryPage(files, isExact, homeDir)
       size = Array.from(body).length
     } else if (isReply) {
       if (!replyText) return bare(<Text dimColor>Claude has not replied yet in this session.</Text>)
@@ -1235,7 +1244,7 @@ export const register: Register = on => {
     } else try {
       ;({ size, mtimeMs, body } = await readBody($, path))
     } catch {
-      return bare(<Text dimColor>File not found: {clean(path)}</Text>)
+      return bare(<Text dimColor>File not found: {showPath(path)}</Text>)
     }
     if (looksBinary(body)) return bare(binary)
     const isCut = size > MAX_BYTES
@@ -1521,10 +1530,10 @@ export const register: Register = on => {
           if (to !== undefined) row.push({ label: `↓ ${link.label}`, key: `link:${n}:${k}`, go: () => jump(`b${to}`, 'start') })
           continue
         }
-        const target = resolvePath(decoded(file), base, undefined)
+        const target = resolvePath(decoded(file), base, homeDir)
         if (BINARY_EXT.test(target)) continue
         if (!(await $.fs.stat(target).then(st => st.kind === 'file', () => false))) {
-          row.push({ label: `✗ ${link.label} (missing)`, key: `link:${n}:${k}`, go: () => $.ui.toast(`Not found: ${clean(target)}`) })
+          row.push({ label: `✗ ${link.label} (missing)`, key: `link:${n}:${k}`, go: () => $.ui.toast(`Not found: ${showPath(target)}`) })
           continue
         }
         row.push({ label: `↗ ${link.label}`, key: `link:${n}:${k}`, go: () => openInPane($, target, anchor ? { anchor: decoded(anchor) } : {}) })
