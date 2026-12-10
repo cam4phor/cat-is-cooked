@@ -167,15 +167,16 @@ export function fitToWidth(body: string, w: number, render: (src: string) => str
 let cacheChars = 2_000_000
 const sizes = new Map<string, number>()
 let held = 0
-export const stats = { misses: 0 }
 /** For tests: the most characters the cache holds. */
 export function setCacheLimit(chars: number): void {
   cacheChars = chars
   trim()
 }
+// The newest entry stays, even when it alone is over the cap.
 function trim(): void {
-  for (const k of cache.keys()) {
-    if (held <= cacheChars) break
+  const newest = [...cache.keys()].pop()
+  for (const k of [...cache.keys()]) {
+    if (held <= cacheChars || k === newest) break
     held -= sizes.get(k) ?? 0
     sizes.delete(k)
     cache.delete(k)
@@ -196,7 +197,6 @@ export function drawMermaid(source: string, w: number): Drawn {
     cache.set(key, hit)
     return hit
   }
-  stats.misses++
   let r: Drawn
   try { r = draw(source, w) } catch (e) {
     r = { ok: false, reason: failureReason(e) }

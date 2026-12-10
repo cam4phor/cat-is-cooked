@@ -1926,20 +1926,60 @@ test('other code blocks are unchanged by mermaid', async ($, on) => {
 const distinct = (count: number, steps = 12) => Array.from({ length: count }, (_, i) =>
   '```mermaid\nflowchart TD\n' + Array.from({ length: steps }, (_, k) => `  N${k}[D${i} step ${k}] --> N${k + 1}[D${i} step ${k + 1}]`).join('\n') + '\n```').join('\n\n')
 
+// Wait for the pane to stop saying drawing…, a tick of the clock at a time.
+const settle = async (ui: { findAll: (q: { type: string; text: RegExp }) => Promise<unknown[]> }) => {
+  for (let k = 0; k < 400 && (await ui.findAll({ type: 'Text', text: /^drawing…$/ })).length > 0; k++)
+    await new Promise(r => (globalThis as unknown as { setTimeout: (f: () => void, ms: number) => void }).setTimeout(() => r(undefined), 5))
+}
+
 test('diagrams join the budget', async ($, on) => {
+  seat(on, { '/x/a.md': distinct(160) })
+  on('clock.after', () => ({ value: undefined }))
+  on('clock.every', () => ({ value: undefined }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await settle(ui)
+  expect(await ui.find({ key: 'doc' })).toBeDefined()
+  // The first blocks drew; the drawn ones used the budget up, and the rest say so.
+  expect(await ui.find({ type: 'Text', text: /D0 step 0/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Couldn't draw this diagram: the pane is full/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^drawing…$/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('only one diagram is drawn on the first render', async ($, on) => {
   seat(on, { '/x/a.md': distinct(400) })
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await ui.find({ key: 'doc' })).toBeDefined()
-  // One engine call a render: one block is drawn, every other waits (the engine is in the
-  // host's copy of the module, so the calls are counted by what the pane shows).
   expect((await ui.findAll({ type: 'Text', text: /^drawing…$/ })).length).toBe(399)
-  // The first block draws; the rest wait, and whatever the budget cannot hold says so.
-  expect(await ui.find({ type: 'Text', text: /D0 step 0/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^drawing…$/ })).toBeDefined()
   await ui.unmount()
 })
+
+// With the cache too small to hold what is drawn, a block is drawn once and then says so:
+// nothing keeps drawing, and no tick is left pending.
+const tiny = (name: string, count: number, steps: number) =>
+  test(name, { options: { mermaidCacheChars: 50 } }, async ($, on) => {
+    seat(on, { '/x/a.md': distinct(count, steps) })
+    let pending = 0
+    let asked = 0
+    on('clock.after', () => { asked++; pending++; return Promise.resolve({ value: undefined }).finally(() => { pending-- }) })
+    on('clock.every', () => ({ value: undefined }))
+    await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+    await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    await settle(ui)
+    expect(await ui.find({ type: 'Text', text: /^drawing…$/ })).toBeUndefined()
+    const before = asked
+    for (let k = 0; k < 5; k++) await new Promise(r => (globalThis as unknown as { setTimeout: (f: () => void, ms: number) => void }).setTimeout(() => r(undefined), 20))
+    expect(asked).toBe(before)
+    expect(pending).toBe(0)
+    expect(await ui.find({ key: 'doc' })).toBeDefined()
+    await ui.unmount()
+  })
+tiny('a diagram bigger than the cache is not drawn again and again', 3, 8)
+tiny("many big diagrams that don't all fit in the cache settle", 12, 3)
 
 test('a file with many diagrams draws one per render and fills in', async ($, on) => {
   seat(on, { '/x/a.md': distinct(4, 2) })
@@ -1982,17 +2022,24 @@ test('a diagram in code view is never drawn', async ($, on) => {
 
 test('the cache keeps recently used diagrams', () => {
   const src = (k: number) => `flowchart LR\n  A${k} --> B${k}`
-  drawMermaid(src(1), 60)
-  setCacheLimit(2_000_000)
-  // Room for about two drawings.
-  const per = 2 * 60 + 40
-  setCacheLimit(per * 2 + 10)
-  drawMermaid(src(2), 60)          // 1 and 2 held (or 1 evicted when it does not fit)
-  drawMermaid(src(1), 60)          // 1 used again: 2 is now the oldest
-  drawMermaid(src(3), 60)          // evicts the oldest
-  expect(isCached(src(1), 60)).toBe(true)
-  expect(isCached(src(2), 60)).toBe(false)
-  expect(isCached(src(3), 60)).toBe(true)
-  expect(isCached(src(1), 61)).toBe(false)
+  const width = 59
+  // Measure one drawing: the cap that holds two of them (and not three) follows from it.
+  setCacheLimit(1_000_000)
+  const one = drawMermaid(src(0), width)
+  expect(one.ok).toBe(true)
+  const per = `${width}\u0000${src(0)}`.length + (one.ok ? one.lines.reduce((a, l) => a + l.length + 1, 0) : 0)
+  setCacheLimit(per * 2 + 8)
+  drawMermaid(src(1), width)
+  drawMermaid(src(2), width)       // holds 1 and 2 (0 went)
+  drawMermaid(src(1), width)       // 1 used again: 2 is now the oldest
+  drawMermaid(src(3), width)       // evicts the oldest
+  expect(isCached(src(1), width)).toBe(true)
+  expect(isCached(src(2), width)).toBe(false)
+  expect(isCached(src(3), width)).toBe(true)
+  expect(isCached(src(1), width + 1)).toBe(false)
+  // A drawing over the cap alone stays: it is the newest.
+  setCacheLimit(1)
+  drawMermaid(src(4), width)
+  expect(isCached(src(4), width)).toBe(true)
   setCacheLimit(2_000_000)
 })

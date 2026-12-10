@@ -3,7 +3,7 @@ import type { EngineInterface, Register, RenderChildren, RenderSurface } from 'c
 
 import type { Viewed, Touched, Finder, Seen, ReplyAt, Goto, Instruction } from '../types'
 import { SESSIONS, isSessionId, metaFrom, sessionRows, sessionsBanner, DEFAULT_PERIOD, type SessionMeta } from './sessions'
-import { drawMermaid, isCached, kindOf, mermaidKey, type Drawn } from './mermaid'
+import { drawMermaid, isCached, setCacheLimit, kindOf, mermaidKey, type Drawn } from './mermaid'
 import { parseLines, walkBack, historyMarkdown, compactHeading, dayOf, hhmm, type Turn, type Lineage } from './transcript'
 
 const PANE = 'file-viewer'
@@ -768,6 +768,12 @@ const mermaidCode = atom({ plugin: 'file-viewer', key: 'mermaidCode' } as const,
 })
 // Bumped to draw again: a file with many diagrams draws one new one per render.
 const mermaidTick = atom({ plugin: 'file-viewer', key: 'mermaidTick' } as const, 0, { shape: 'mermaidTick-1' })
+// The diagrams the engine has drawn once in the view now open, by path, state key and width.
+// One that misses the cache again (the cache is full of others) says so rather than being
+// drawn again and again; so the engine's calls in a view are at most its diagrams.
+const drawnOnce = new Set<string>()
+let drawnPath = ''
+const DRAWN_MAX = 5000
 // Whether a redraw is already waiting on the clock.
 let tickPending = false
 const finder = atom({ plugin: 'file-viewer', key: 'finder' } as const, { isOpen: false, query: '', at: 0 } as Finder, {
@@ -1551,6 +1557,8 @@ export const register: Register = (on, options) => {
   // Click to copy (the plugin's settings): a click on a paragraph, list item or quote copies
   // it as plain text, and the ⧉ text buttons go. Off, the pane draws as 0.9.0 did.
   const isClickToCopy = options.clickToCopy !== false
+  // Not a setting in the manifest: a test shrinks the diagram cache to see what happens when it is full.
+  if (typeof options.mermaidCacheChars === 'number') setCacheLimit(options.mermaidCacheChars)
   // Note what Claude reads and changes. The call itself is passed on untouched.
   on('tool.call', { tool: 'Read' }, async ($, e, next) => {
     const ran = await next(e)
@@ -2265,14 +2273,19 @@ export const register: Register = (on, options) => {
     }
     // What the budget pass settled for each ```mermaid block, by segment: the drawing, or why
     // there is none. Two identical diagrams get a state key each (the occurrence counts).
+    if (drawnPath !== path) { drawnOnce.clear(); drawnPath = path }
     const planned = new Map<number, Drawn | 'pending'>()
     // The engine draws one diagram that is not cached per render; the others say so and wait
     // for the next render (a tick later), so a file of many diagrams never stalls a frame.
     let missed = false
-    const attempt = (source: string): Drawn | 'pending' => {
+    const attempt = (source: string, id: string): Drawn | 'pending' => {
       if (!isCached(source, width)) {
+        const was = `${id}\u0000${width}`
+        if (drawnOnce.has(was)) return { ok: false, reason: 'the pane is full' }
         if (missed) return 'pending'
         missed = true
+        if (drawnOnce.size >= DRAWN_MAX) drawnOnce.clear()
+        drawnOnce.add(was)
       }
       return drawMermaid(source, width)
     }
@@ -2284,7 +2297,7 @@ export const register: Register = (on, options) => {
     const drawDiagram = (source: string, n: number, opts: { stateKey: string; switchable: boolean; text?: string }) => {
       const view = opts.switchable && switched[opts.stateKey] ? 'code' : 'diagram'
       // The code view never asks the engine; the diagram view asks it later.
-      const drawn: Drawn | 'pending' = view === 'code' ? { ok: false, reason: '' } : planned.get(n) ?? attempt(source)
+      const drawn: Drawn | 'pending' = view === 'code' ? { ok: false, reason: '' } : planned.get(n) ?? attempt(source, opts.stateKey)
       if (drawn === 'pending') waiting = true
       const kind = drawn !== 'pending' && drawn.kind ? drawn.kind : kindOf(source) ?? 'diagram'
       const note = drawn !== 'pending' && drawn.ok && drawn.note ? ` · ${drawn.note}` : ''
@@ -2379,16 +2392,19 @@ export const register: Register = (on, options) => {
         const seg = segs[n]
         if (!seg || !isDiagram[n] || seg.kind !== 'code') continue
         const full: Drawn = { ok: false, reason: 'the pane is full' }
-        let chars = seg.raw.length + 60
-        let nodes = 12
+        // Beyond what it shows, a block's row, three buttons and keys: about this much.
+        const rowChars = 120
+        const rowNodes = 16
+        let chars = seg.raw.length + 60 + rowChars
+        let nodes = 12 + rowNodes
         if (!switched[stateKeys.get(n) ?? '']) {
           // What is shown is charged: the diagram, the fallback, or a one-line wait.
           // An uncached one that turns out too big costs its draw, and no more.
-          const drawn: Drawn | 'pending' = charsLeft < 8 || nodesLeft < 8 ? full : attempt(seg.code)
-          if (drawn === 'pending') { chars = 24; nodes = 8; planned.set(n, drawn) }
-          else if (drawn.ok) { chars = drawn.lines.join('\n').length; nodes = drawn.lines.length + 4; planned.set(n, drawn) }
-          else { chars = seg.raw.length + drawn.reason.length + 40; planned.set(n, drawn) }
-          if (chars > charsLeft || nodes > nodesLeft) { planned.set(n, full); chars = seg.raw.length + 60; nodes = 12 }
+          const drawn: Drawn | 'pending' = charsLeft < 8 || nodesLeft < 8 ? full : attempt(seg.code, stateKeys.get(n) ?? '')
+          if (drawn === 'pending') { chars = 24 + rowChars; nodes = 8 + rowNodes; planned.set(n, drawn) }
+          else if (drawn.ok) { chars = drawn.lines.join('\n').length + rowChars; nodes = drawn.lines.length + 4 + rowNodes; planned.set(n, drawn) }
+          else { chars = seg.raw.length + drawn.reason.length + 40 + rowChars; nodes = 12 + rowNodes; planned.set(n, drawn) }
+          if (chars > charsLeft || nodes > nodesLeft) { planned.set(n, full); chars = seg.raw.length + 60 + rowChars; nodes = 12 + rowNodes }
         }
         charsLeft -= Math.min(charsLeft, chars)
         nodesLeft -= Math.min(nodesLeft, nodes)
@@ -2614,7 +2630,7 @@ export const register: Register = (on, options) => {
       tickPending = true
       $.clock.after(30, () => {
         tickPending = false
-        void update($, mermaidTick, n => n + 1)
+        update($, mermaidTick, n => n + 1).catch(() => {})
       })
     }
     return pinned.outline ? frame(null, outline) : frame(null, content)
