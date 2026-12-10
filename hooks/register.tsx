@@ -3,7 +3,7 @@ import type { EngineInterface, Register, RenderChildren, RenderSurface } from 'c
 
 import type { Viewed, Touched, Finder, Seen, ReplyAt, Goto, Instruction } from '../types'
 import { SESSIONS, isSessionId, metaFrom, sessionRows, sessionsBanner, DEFAULT_PERIOD, type SessionMeta } from './sessions'
-import { drawMermaid, kindOf, mermaidKey, type Drawn } from './mermaid'
+import { drawMermaid, isCached, kindOf, mermaidKey, type Drawn } from './mermaid'
 import { parseLines, walkBack, historyMarkdown, compactHeading, dayOf, hhmm, type Turn, type Lineage } from './transcript'
 
 const PANE = 'file-viewer'
@@ -766,6 +766,10 @@ const overlays = atom({ plugin: 'file-viewer', key: 'overlays' } as const, { lis
 const mermaidCode = atom({ plugin: 'file-viewer', key: 'mermaidCode' } as const, {} as Record<string, true>, {
   shape: 'mermaidCode-1',
 })
+// Bumped to draw again: a file with many diagrams draws one new one per render.
+const mermaidTick = atom({ plugin: 'file-viewer', key: 'mermaidTick' } as const, 0, { shape: 'mermaidTick-1' })
+// Whether a redraw is already waiting on the clock.
+let tickPending = false
 const finder = atom({ plugin: 'file-viewer', key: 'finder' } as const, { isOpen: false, query: '', at: 0 } as Finder, {
   shape: 'finder-1',
 })
@@ -2037,6 +2041,7 @@ export const register: Register = (on, options) => {
     )
     const lines = body.split('\n')
     const segs = isFormatted ? segments(body) : []
+    const isDiagram = segs.map(isMermaidFence)
     // The block a line is drawn in: its paragraph, table, heading or code block when
     // formatted, its run of RAW_CHUNK lines otherwise.
     const blockOf = (line: number) => blockIndex(isFormatted ? segs : undefined, line)
@@ -2107,6 +2112,7 @@ export const register: Register = (on, options) => {
     // Changes since the person last looked, by block.
     const was = isFormatted ? (await read($, seen))[path] : undefined
     const switched = await read($, mermaidCode)
+    await read($, mermaidTick)
     const changes = was ? changesSince(was, segs.map(s => fingerprint(s.raw))) : { changed: [], removed: 0 }
     const changed = new Set(changes.changed)
     const nextChange = async () => {
@@ -2259,16 +2265,31 @@ export const register: Register = (on, options) => {
     }
     // What the budget pass settled for each ```mermaid block, by segment: the drawing, or why
     // there is none. Two identical diagrams get a state key each (the occurrence counts).
-    const planned = new Map<number, Drawn>()
+    const planned = new Map<number, Drawn | 'pending'>()
+    // The engine draws one diagram that is not cached per render; the others say so and wait
+    // for the next render (a tick later), so a file of many diagrams never stalls a frame.
+    let missed = false
+    const attempt = (source: string): Drawn | 'pending' => {
+      if (!isCached(source, width)) {
+        if (missed) return 'pending'
+        missed = true
+      }
+      return drawMermaid(source, width)
+    }
+    let waiting = false
     const stateKeys = new Map<number, string>()
     // A diagram, or the reason it is not one and its code; switchable ones have the
     // ◇ diagram / ‹› code switch, which a diagram file has no use for.
-    const drawDiagram = (source: string, n: number, opts: { stateKey: string; switchable: boolean }) => {
-      const drawn = planned.get(n) ?? drawMermaid(source, width)
+    // `text` is the fence as written, for the code; without it one is made that the code cannot close.
+    const drawDiagram = (source: string, n: number, opts: { stateKey: string; switchable: boolean; text?: string }) => {
       const view = opts.switchable && switched[opts.stateKey] ? 'code' : 'diagram'
-      const kind = drawn.kind ?? kindOf(source) ?? 'diagram'
-      const note = drawn.ok && drawn.note ? ` · ${drawn.note}` : ''
-      const fence = '```mermaid\n' + source + '\n```'
+      // The code view never asks the engine; the diagram view asks it later.
+      const drawn: Drawn | 'pending' = view === 'code' ? { ok: false, reason: '' } : planned.get(n) ?? attempt(source)
+      if (drawn === 'pending') waiting = true
+      const kind = drawn !== 'pending' && drawn.kind ? drawn.kind : kindOf(source) ?? 'diagram'
+      const note = drawn !== 'pending' && drawn.ok && drawn.note ? ` · ${drawn.note}` : ''
+      const mark = '`'.repeat(Math.max(3, ...(source.match(/`+/g) ?? []).map(r => r.length + 1)))
+      const fence = opts.text ?? `${mark}mermaid\n${source}\n${mark}`
       const setView = (to: 'code' | 'diagram') => async () => {
         await update($, mermaidCode, m => {
           const { [opts.stateKey]: _gone, ...rest } = m
@@ -2277,6 +2298,7 @@ export const register: Register = (on, options) => {
       }
       const body = view === 'code'
         ? drawCode(fence, source, n, false)
+        : drawn === 'pending' ? <Text key={`mmd:${n}`} dimColor>drawing…</Text>
         : drawn.ok
           ? <Box key={`mmd:${n}`} flexDirection="column">{drawn.lines.map(line => <Text wrap="truncate-end">{clean(line)}</Text>)}</Box>
           : (
@@ -2341,33 +2363,35 @@ export const register: Register = (on, options) => {
     const order = [...segs.keys()]
     if (isHistory) order.reverse()
     const tally = { chars: 0, nodes: 0 }
-    let charsLeft = MAX_BYTES - segs.reduce((a, seg) => a + (isMermaidFence(seg) ? 0 : segmentChars(seg)), 0)
-    let nodesLeft = CARD_NODES - segs.reduce((a, seg) => a + (isMermaidFence(seg) ? 0 : segmentNodes(seg)), 0)
+    let charsLeft = MAX_BYTES - segs.reduce((a, seg, i) => a + (isDiagram[i] ? 0 : segmentChars(seg)), 0)
+    let nodesLeft = CARD_NODES - segs.reduce((a, seg, i) => a + (isDiagram[i] ? 0 : segmentNodes(seg)), 0)
     // Diagrams spend the same budget as the cards, in document order (a history page's is
     // newest first): what is left after the rest of the document, and after the ones before.
     {
       const seenSource = new Map<string, number>()
       segs.forEach((seg, n) => {
-        if (!isMermaidFence(seg) || seg.kind !== 'code') return
+        if (!isDiagram[n] || seg.kind !== 'code') return
         const at = seenSource.get(seg.code) ?? 0
         seenSource.set(seg.code, at + 1)
         stateKeys.set(n, `${mermaidKey(path, seg.code)}:${at}`)
       })
       for (const n of order) {
         const seg = segs[n]
-        if (!seg || !isMermaidFence(seg) || seg.kind !== 'code') continue
-        const drawn: Drawn = charsLeft < 8 || nodesLeft < 8 ? { ok: false, reason: 'the pane is full' } : drawMermaid(seg.code, width)
-        const chars = drawn.ok ? drawn.lines.join('\n').length : seg.raw.length + drawn.reason.length + 40
-        const nodes = drawn.ok ? drawn.lines.length + 4 : 12
-        if (chars <= charsLeft && nodes <= nodesLeft) {
-          planned.set(n, drawn)
-          charsLeft -= chars
-          nodesLeft -= nodes
-        } else {
-          planned.set(n, { ok: false, reason: 'the pane is full' })
-          charsLeft -= Math.min(charsLeft, seg.raw.length + 60)
-          nodesLeft -= Math.min(nodesLeft, 12)
+        if (!seg || !isDiagram[n] || seg.kind !== 'code') continue
+        const full: Drawn = { ok: false, reason: 'the pane is full' }
+        let chars = seg.raw.length + 60
+        let nodes = 12
+        if (!switched[stateKeys.get(n) ?? '']) {
+          // What is shown is charged: the diagram, the fallback, or a one-line wait.
+          // An uncached one that turns out too big costs its draw, and no more.
+          const drawn: Drawn | 'pending' = charsLeft < 8 || nodesLeft < 8 ? full : attempt(seg.code)
+          if (drawn === 'pending') { chars = 24; nodes = 8; planned.set(n, drawn) }
+          else if (drawn.ok) { chars = drawn.lines.join('\n').length; nodes = drawn.lines.length + 4; planned.set(n, drawn) }
+          else { chars = seg.raw.length + drawn.reason.length + 40; planned.set(n, drawn) }
+          if (chars > charsLeft || nodes > nodesLeft) { planned.set(n, full); chars = seg.raw.length + 60; nodes = 12 }
         }
+        charsLeft -= Math.min(charsLeft, chars)
+        nodesLeft -= Math.min(nodesLeft, nodes)
       }
     }
     const runsOf = (text: string): RenderChildren[] => inlineRuns(clean(text)).map(r => {
@@ -2563,7 +2587,7 @@ export const register: Register = (on, options) => {
       const drawn =
         seg.kind === 'meta' ? drawMeta(seg.pairs, n)
         : seg.kind === 'md' ? prose.get(n)
-        : seg.kind === 'code' && isMermaidFence(seg) ? drawDiagram(seg.code, n, { stateKey: stateKeys.get(n) ?? mermaidKey(path, seg.code), switchable: true })
+        : seg.kind === 'code' && isDiagram[n] ? drawDiagram(seg.code, n, { stateKey: stateKeys.get(n) ?? mermaidKey(path, seg.code), switchable: true, text: seg.text })
         : seg.kind === 'code' ? drawCode(seg.text, seg.code, n)
         : seg.kind === 'heading' ? drawHeading(seg, n)
         : drawTable(seg.head, seg.rows, n, changed.has(n) ? width - 2 : width)
@@ -2585,6 +2609,14 @@ export const register: Register = (on, options) => {
         </Box>
       )
     })
+    // Diagrams left waiting draw on the next render: ask for it once, a moment from now.
+    if (waiting && !tickPending) {
+      tickPending = true
+      $.clock.after(30, () => {
+        tickPending = false
+        void update($, mermaidTick, n => n + 1)
+      })
+    }
     return pinned.outline ? frame(null, outline) : frame(null, content)
   })
 }

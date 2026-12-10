@@ -162,16 +162,50 @@ export function fitToWidth(body: string, w: number, render: (src: string) => str
   return { narrowest: Math.min(first.width, second.width) }
 }
 
+// An LRU of drawings, bounded by the characters it holds, so a few dozen widths of a few
+// dozen diagrams stay without thrashing. A hit moves its entry to the newest end.
+let cacheChars = 2_000_000
+const sizes = new Map<string, number>()
+let held = 0
+export const stats = { misses: 0 }
+/** For tests: the most characters the cache holds. */
+export function setCacheLimit(chars: number): void {
+  cacheChars = chars
+  trim()
+}
+function trim(): void {
+  for (const k of cache.keys()) {
+    if (held <= cacheChars) break
+    held -= sizes.get(k) ?? 0
+    sizes.delete(k)
+    cache.delete(k)
+  }
+}
+const weigh = (key: string, r: Drawn) => key.length + (r.ok ? r.lines.reduce((a, l) => a + l.length + 1, 0) : r.reason.length)
+
+/** Whether drawMermaid(source, width) would answer from the cache. Pure: it leaves the order alone. */
+export function isCached(source: string, width: number): boolean {
+  return cache.has(`${width}\u0000${source}`)
+}
+
 export function drawMermaid(source: string, w: number): Drawn {
   const key = `${w}\u0000${source}`
   const hit = cache.get(key)
-  if (hit) return hit
+  if (hit) {
+    cache.delete(key)
+    cache.set(key, hit)
+    return hit
+  }
+  stats.misses++
   let r: Drawn
   try { r = draw(source, w) } catch (e) {
     r = { ok: false, reason: failureReason(e) }
   }
+  const size = weigh(key, r)
   cache.set(key, r)
-  if (cache.size > 64) cache.delete(cache.keys().next().value as string)
+  sizes.set(key, size)
+  held += size
+  trim()
   return r
 }
 
