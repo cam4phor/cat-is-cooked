@@ -95,6 +95,20 @@ test('/view --close closes the pane and /view reopens the last file', async ($, 
   expect(opens).toBe(2)
 })
 
+test('an unknown --option is named, not looked for as a file', async ($, on) => {
+  const statted: string[] = []
+  on('command.register', () => ({ value: { command: 'view' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.cwd', () => ({ value: '/work' }))
+  on('fs.stat', (_, e) => { statted.push(e.path); return { value: { kind: 'file', size: 10, mtimeMs: 1, isLink: false } } })
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  const out = JSON.stringify(await $.command.run({ command: 'view', args: '--histroy', ...typed }))
+  expect(out).toContain('Unknown option --histroy')
+  expect(out).toContain('/view --help')
+  expect(statted.filter(p => p.endsWith('--histroy'))).toEqual([])
+})
+
 test('an image or binary file shows a message, not its bytes', async ($, on) => {
   const reads: string[] = []
   on('command.register', () => ({ value: { command: 'view' } }))

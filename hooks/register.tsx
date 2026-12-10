@@ -1031,6 +1031,10 @@ export const register: Register = on => {
       const { path: current } = await read($, viewed)
       return { text: current ? await toggleBookmark($, current) : 'Nothing to bookmark yet: /view a file first.' }
     }
+    // Every known flag is handled above: a leftover --word is a typo, not a file.
+    if (typed.startsWith('--') && !typed.includes('/')) {
+      return { text: `Unknown option ${typed}. /view --help lists them.` }
+    }
     const cwd = typed && isRelative(typed) ? await $.session.cwd() : '/'
     const home = isHomeRelative(typed) ? await $.env.get('HOME') : undefined
     const asked = resolvePath(typed, cwd, home)
