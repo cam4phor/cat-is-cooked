@@ -897,7 +897,7 @@ const jsonl = (...lines: string[]) => lines.join('\n') + '\n'
 // The host's fs for transcripts: bytes as base64, text decoded (a cut character as U+FFFD).
 // `page` is the page size the viewer reads, through FILE_VIEWER_PAGE_BYTES; `fails` makes
 // the text reads it matches reject. Both can change during a test.
-type HistoryOptions = { page?: number; transcriptPath?: string; scratchpadDir?: string; list?: unknown[]; fails?: (offset: number) => boolean }
+type HistoryOptions = { page?: number; transcriptPath?: string; scratchpadDir?: string; list?: unknown[]; fails?: (offset: number) => boolean; bytes?: number[] }
 const history = (on: On, files: Record<string, string>, options: HistoryOptions = {}) => {
   const reads: Record<string, number> = {}
   const { transcriptPath = '/p/s1.jsonl' } = options
@@ -923,6 +923,7 @@ const history = (on: On, files: Record<string, string>, options: HistoryOptions 
     const all = enc.encode(text)
     const part = all.subarray(from, e.length === undefined ? all.length : from + e.length)
     if (e.as === 'bytes') {
+      options.bytes?.push(part.length)
       let bin = ''
       for (const b of part) bin += String.fromCharCode(b)
       return { value: { base64: btoa(bin) } }
@@ -1080,6 +1081,100 @@ test('a line too large to read is skipped with a note', async ($, on) => {
   expect(await ui.find({ type: 'Markdown', text: /first prompt/ })).toBeDefined()   // the walk went on past it
   expect(await ui.find({ type: 'Markdown', text: /yyyy/ })).toBeUndefined()
   expect((await ui.find({ type: 'Text', text: /too large to show/ }))?.text).toBe('One entry too large to show was skipped.')
+  await ui.unmount()
+})
+
+const Lineage = (...sessions: [string, string][]) => J({ type: 'derived-from', sessions: sessions.map(([id, via]) => ({ id, via })) })
+const Sys = (uuid: string, parent: string, m: number) => J({ type: 'system', subtype: 'informational', uuid, parentUuid: parent, timestamp: at(m), content: 'note' })
+
+test('a lineage list continues into the nearest ancestor, not the oldest', async ($, on) => {
+  const reads = history(on, {
+    '/p/s1.jsonl': jsonl(Lineage(['s0', 'resume'], ['s0', 'compact'], ['s0', 'fork'], ['s2', 'compact'], ['s1', 'compact']),
+      Cut('c1', 'b2', 5), Pr('u1', 'c1', 'in the child', 6)),
+    '/p/s2.jsonl': jsonl(Pr('p2', null, 'from the nearest file', 1), Re('b2', 'p2', 'nearest answer', 2)),
+    '/p/s0.jsonl': jsonl(Pr('p0', null, 'from the oldest file', 0)),
+  })
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '--history', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'hist-earlier' })
+  expect(await ui.find({ type: 'Markdown', text: /from the nearest file/ })).toBeDefined()
+  expect(await ui.find({ type: 'Markdown', text: /from the oldest file/ })).toBeUndefined()
+  expect(Object.keys(reads)).not.toContain('/p/s0.jsonl')
+  await ui.unmount()
+})
+
+test('an earlier part missing from the file before stops after a budget, with a sentence', async ($, on) => {
+  const filler = Array.from({ length: 200 }, (_, k) => Pr(`q${k}`, k ? `q${k - 1}` : null, `unrelated ${k}`, 1))
+  const reads = history(on, {
+    '/p/s1.jsonl': jsonl(From('s0', 'compact'), Cut('c1', 'gone', 5), Pr('u1', 'c1', 'in the child', 6)),
+    '/p/s0.jsonl': jsonl(...filler),
+  }, { page: 400 })
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '--history', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'hist-earlier' })
+  expect((await ui.find({ type: 'Text', text: /could not be found/ }))?.text).toBe('The earlier part could not be found in the file before.')
+  expect(await ui.find({ key: 'hist-earlier' })).toBeUndefined()
+  expect(await ui.find({ type: 'Markdown', text: /continued from the session file before/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Markdown', text: /in the child/ })).toBeDefined()
+  // 16 pages of 400 bytes, not the whole 20 KB file.
+  expect(reads['/p/s0.jsonl']).toBeGreaterThan(10)
+  expect(reads['/p/s0.jsonl']).toBeLessThanOrEqual(18)
+  await ui.unmount()
+})
+
+test('a press of ↑ earlier that finds nothing on the first page keeps reading', async ($, on) => {
+  const chain = Array.from({ length: 24 }, (_, k) => Sys(`s${k}`, k ? `s${k - 1}` : 'u0', 2))
+  const file = jsonl(Pr('u0', null, 'the oldest words', 1), ...chain, Cut('c1', 's23', 3), Pr('u1', 'c1', 'after the cut', 4), Re('a1', 'u1', 'ok', 5))
+  history(on, { '/p/s1.jsonl': file }, { page: 200 })
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '--history', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Markdown', text: /the oldest words/ })).toBeUndefined()
+  await ui.press({ key: 'hist-earlier' })
+  expect(await ui.find({ type: 'Markdown', text: /the oldest words/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a long history draws its newest part, says so and offers no more', async ($, on) => {
+  const n = 120
+  const lines = [Pr('u0', null, 'the very first prompt', 0)]
+  for (let k = 1; k <= n; k++) lines.push(Re(`a${k}`, k === 1 ? 'u0' : `a${k - 1}`, `reply ${k} ${'z'.repeat(1500)}`, 1))
+  lines.push(Cut('c1', `a${n}`, 2), Pr('u1', 'c1', 'after the cut', 3), Re('r1', 'u1', 'the newest reply', 4))
+  const file = jsonl(...lines)
+  history(on, { '/p/s1.jsonl': file }, { page: 16 * 1024 })
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '--history', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  for (let k = 0; k < 20 && await ui.find({ key: 'hist-earlier' }); k++) await ui.press({ key: 'hist-earlier' })
+  const doc = (await ui.find({ key: 'doc' }))?.text ?? ''
+  expect(doc).toMatch(/Older part not drawn \([\d.]+ KB\)/)
+  // All of it is drawn: one drawing holds 100000 characters, the buttons included.
+  expect(doc).toContain('the newest reply')
+  expect(doc).not.toContain('the very first prompt')
+  expect(doc.length).toBeLessThan(100_000)
+  expect(await ui.find({ key: 'hist-earlier' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a page finds its first line start from a small window of bytes', async ($, on) => {
+  const chain = Array.from({ length: 100 }, (_, k) => Sys(`s${k}`, k ? `s${k - 1}` : 'big', 2))
+  const head = jsonl(Pr('u0', null, 'first words', 0))
+  const big = Pr('big', 'u0', `big start ${'y'.repeat(70 * 1024)} big end`, 1)
+  const file = head + jsonl(big, ...chain, Re('r1', 's99', 'last reply', 3))
+  // The newest page starts 2 KB into the big line: the first 64 KiB hold no newline.
+  const page = file.length - head.length - 2 * 1024
+  const bytes: number[] = []
+  history(on, { '/p/s1.jsonl': file }, { page, bytes })
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '--history', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Markdown', text: /last reply/ })).toBeDefined()
+  expect(await ui.find({ type: 'Markdown', text: /first words/ })).toBeDefined()
+  expect((await ui.find({ type: 'Markdown', text: /big end/ }))?.text).toContain('> big start y')
+  expect(bytes[0]).toBe(64 * 1024)
+  expect(Math.max(...bytes)).toBeLessThan(page)
   await ui.unmount()
 })
 

@@ -38,7 +38,7 @@ test('parseLines reads parents, title and leaf', () => {
     L({ type: 'last-prompt', leafUuid: 'u1' }),
     L({ type: 'assistant', uuid: 'a1', parentUuid: 'u1', message: { content: [{ type: 'text', text: 'hello' }] }, timestamp: T(2) }),
   ].join('\n'), 'self')
-  expect(p.parents).toEqual([{ id: 'p1', via: 'fork' }, { id: 'p2', via: 'compact' }])
+  expect(p.lineage).toEqual({ parent: { id: 'p2', via: 'compact' }, link: { id: 'p1', via: 'fork' } })
   expect(p.title).toBe('Mine')
   expect(p.leaf).toBe('a1')   // where the path ends, not where last-prompt points
 })
@@ -60,6 +60,15 @@ test('the walk starts at the last main-path entry, so a reply written after last
   const { shown } = walkBack(p.nodes, p.leaf)
   expect(shown.map(t => t.uuid)).toEqual(['u1', 'a1', 'a2'])
   expect(historyMarkdown(shown, [], 0)).toContain('ok')
+})
+
+test('a lineage list names the nearest ancestor: the last compact or clear, and the last fork or launch', () => {
+  const p = parseLines(L({ type: 'derived-from', sessions: [
+    { id: 'a', via: 'resume' }, { id: 'a', via: 'compact' }, { id: 'a', via: 'fork' }, { id: 'b', via: 'compact' },
+    { id: 'c', via: 'launch' }, { id: 'b', via: 'fork' }, { id: 'self', via: 'compact' }, { id: '../x', via: 'clear' },
+  ] }), 'self')
+  expect(p.lineage).toEqual({ parent: { id: 'b', via: 'compact' }, link: { id: 'b', via: 'fork' } })
+  expect(parseLines(L({ type: 'user', uuid: 'u', message: { content: 'x' } }), 'self').lineage).toBeUndefined()
 })
 
 const user = (uuid: string, content: unknown, extra: Record<string, unknown> = {}) =>

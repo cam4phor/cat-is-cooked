@@ -8,7 +8,10 @@ export type Turn = (
 ) & { aliases?: string[] } // aliases: uuids of turn-less path nodes just before this turn
 export type Node = { uuid: string; parent?: string; turn?: Turn }
 export type Parent = { id: string; via: 'compact' | 'clear' | 'fork' | 'launch' }
-export type Parsed = { nodes: Node[]; parents: Parent[]; title?: string; leaf?: string }
+// lineage: from a "derived-from" entry, the file this session went on from (`parent`, a
+// compact or clear) and the one it was forked or launched from (`link`).
+export type Lineage = { parent?: Parent; link?: Parent }
+export type Parsed = { nodes: Node[]; lineage?: Lineage; title?: string; leaf?: string }
 
 // Session ids go into a file path: only UUID-like ones are ever followed or opened.
 export const isSessionId = (id: string) => /^[A-Za-z0-9-]{1,64}$/.test(id)
@@ -101,7 +104,7 @@ function turnOf(e: any, uuid: string): Turn | undefined {
 
 export function parseLines(text: string, selfId: string): Parsed {
   const nodes: Node[] = []
-  let parents: Parent[] | undefined
+  let lineage: Lineage | undefined
   let custom: string | undefined
   let ai: string | undefined
   let leaf: string | undefined   // the last entry on the main path, in file order
@@ -112,9 +115,15 @@ export function parseLines(text: string, selfId: string): Parsed {
     if (!e || typeof e !== 'object') continue
     if (e.type === 'custom-title' && str(e.customTitle)) custom = e.customTitle
     else if (e.type === 'ai-title' && str(e.aiTitle)) ai = e.aiTitle
-    else if (e.type === 'derived-from' && !parents && Array.isArray(e.sessions)) {
-      const list = e.sessions.filter((s: any) => s && typeof s.id === 'string' && isSessionId(s.id) && s.id !== selfId && (VIA as readonly string[]).includes(s.via))
-      parents = list.map((s: any) => ({ id: String(s.id), via: s.via }))
+    else if (e.type === 'derived-from' && !lineage && Array.isArray(e.sessions)) {
+      // The list grows with each move, oldest first: the nearest ancestor is the last one.
+      const list: Parent[] = e.sessions
+        .filter((s: any) => s && typeof s.id === 'string' && isSessionId(s.id) && s.id !== selfId && (VIA as readonly string[]).includes(s.via))
+        .map((s: any) => ({ id: String(s.id), via: s.via }))
+      lineage = {
+        parent: list.findLast(p => p.via === 'compact' || p.via === 'clear'),
+        link: list.findLast(p => p.via === 'fork' || p.via === 'launch'),
+      }
     }
     const uuid = str(e.uuid)
     if (!uuid) continue
@@ -122,7 +131,7 @@ export function parseLines(text: string, selfId: string): Parsed {
     if (!e.isSidechain) leaf = uuid
   }
   // Not "last-prompt": its leafUuid is the prompt, and the replies after it go on past it.
-  return { nodes, parents: parents ?? [], title: custom ?? ai, leaf }
+  return { nodes, lineage, title: custom ?? ai, leaf }
 }
 
 export function walkBack(nodes: Node[], from: string | undefined, strays: Set<string> = new Set()) {

@@ -3,7 +3,7 @@ import type { EngineInterface, Register, RenderChildren, RenderSurface } from 'c
 
 import type { Viewed, Touched, Finder, Seen, ReplyAt, Goto, Instruction } from '../types'
 import { SESSIONS, isSessionId, metaFrom, sessionRows, sessionsBanner, DEFAULT_PERIOD, type SessionMeta } from './sessions'
-import { parseLines, walkBack, historyMarkdown, compactHeading, dayOf, hhmm, type Turn, type Parent } from './transcript'
+import { parseLines, walkBack, historyMarkdown, compactHeading, dayOf, hhmm, type Turn, type Lineage } from './transcript'
 
 const PANE = 'file-viewer'
 const viewed = atom({ plugin: 'file-viewer', key: 'viewed' } as const, { path: '', mtimeMs: 0 }, {
@@ -625,7 +625,7 @@ const KEYS = [
   '- **❝** shows Claude\'s latest reply here (‹ › for earlier ones, ⧉ text copies it as plain text); it also opens by itself when Claude asks you a question',
   '- links in a file open here (↗ another file, ↓ a heading); `/view file.md:40` or `/view file.md#heading` opens at that spot',
   '- **f** fills the window with the pane for reading (Esc goes back); `/view --full` does the same',
-  '- `/view --history` shows this whole session, from before each compaction too; **↑ earlier** at the top reads further back',
+  '- `/view --history` shows this whole session, from before each compaction too; **↑ earlier** at the top reads further back (a very long history draws its newest part)',
   '- `/view --sessions` lists this project\'s sessions with the days left before Claude Code deletes each; click one to read it',
   '- in the history, hover a heading for **↩ put back**: it puts that part back into your prompt (a long part goes in as an @file)',
   '- in the fullscreen layout, a folded tool row ("Read 8 files") lists its files as **↗** buttons that open here',
@@ -920,6 +920,16 @@ async function pageSize($: EngineInterface): Promise<number> {
   const asked = Number(await $.env.get('FILE_VIEWER_PAGE_BYTES').catch(() => undefined))
   return Number.isInteger(asked) && asked > 0 ? Math.min(asked, PAGE_BYTES) : PAGE_BYTES
 }
+// Looking for the path's next entry in the file before reads at most this many pages (32 MB
+// at 2 MiB) before it gives up; a press of ↑ earlier reads on, up to as many, until it adds a turn.
+const SEARCH_PAGES = 16
+// The first newline of a page is looked for in this many bytes first, then in twice as many.
+const PROBE_BYTES = 64 * 1024
+// A history draws at most this many characters, its newest; ↑ earlier is not offered past it.
+// One drawing draws 100000 characters in all (the rest is cut, the newest part with it), and
+// the buttons by each heading count too: so less than a file's MAX_BYTES.
+const HISTORY_DRAWN = 90_000
+const LOST = 'The earlier part could not be found in the file before.'
 const MISSING = "The earlier part of this session was in a file that no longer exists (Claude Code's cleanup may have deleted it)."
 const NOTHING_YET = 'Nothing in this session yet.'
 const couldNotRead = (reason: string) => `Couldn't read further back: ${reason}`
@@ -927,12 +937,14 @@ const skippedNote = (n: number) => (n === 1 ? 'One entry too large to show was s
 
 // One session read backwards. Its files are parts, oldest first; the oldest is the one
 // being read, from `end` back. `target` is the next entry on the conversation's path to
-// find; `fresh` until a page names where the path ends.
+// find; `fresh` until a page names where the path ends. `searching`: the bytes left to read
+// in the file before while its next entry is not found yet; `lost` once they ran out.
 type Part = { via?: 'compact' | 'clear'; turns: Turn[] }
 type Reader = {
   pageBytes: number; files: string[]; file: string; end: number; fresh: boolean; target?: string
-  parts: Part[]; parents: Parent[]; rewoundAt: string[]; strays: Set<string>
+  parts: Part[]; lineage: Lineage; rewoundAt: string[]; strays: Set<string>
   done: boolean; missing: boolean; seen: Set<string>; loadedAt: number; fileSize: number
+  searching?: number; lost?: boolean
   title?: string; forkedFrom?: { id: string; title: string }; grew?: boolean
   // The load under way, so a second press joins it; why reading stopped, if it failed;
   // how many lines were too large to read.
@@ -965,21 +977,25 @@ const fromBase64 = (base64: string): Uint8Array => {
 }
 
 // The whole lines before `end`. The bytes only find where they start: just after the
-// page's first newline; the part line before it is read again with the next page, and a
-// line longer than a page reads on back. The text read then runs from one line start to
-// another, so no character is ever cut. A text read is at most two pages (4 MiB, the
-// host's limit): a single line larger than that is skipped.
+// page's first newline, looked for in a small window first and a wider one only when it
+// holds none; the part line before it is read again with the next page, and a line longer
+// than a page reads on back. The text read then runs from one line start to another, so no
+// character is ever cut. A text read is at most two pages (4 MiB, the host's limit): a
+// single line larger than that is skipped.
 async function readPage($: EngineInterface, r: Reader): Promise<{ text: string; read: number }> {
   const from = r.end
   let end = from
   let lineStart = 0
-  for (let first = true; ; first = false) {
+  pages: for (;;) {
     const start = Math.max(0, end - r.pageBytes)
     if (start === 0) break
-    const bytes = fromBase64((await $.fs.read(r.file, { as: 'bytes', offset: start, length: end - start })).base64)
-    // The newline that ends the newest piece starts nothing in it: its line began earlier.
-    const k = bytes.indexOf(10)
-    if (k >= 0 && k < (first ? bytes.length - 1 : bytes.length)) { lineStart = start + k + 1; break }
+    for (let at = start, size = PROBE_BYTES; at < end; at += size, size *= 2) {
+      const length = Math.min(size, end - at)
+      const bytes = fromBase64((await $.fs.read(r.file, { as: 'bytes', offset: at, length })).base64)
+      // The newline that ends the newest piece starts nothing in it: its line began earlier.
+      const k = bytes.indexOf(10)
+      if (k >= 0 && at + k + 1 < from) { lineStart = at + k + 1; break pages }
+    }
     end = start
   }
   const read = from - lineStart
@@ -1033,9 +1049,9 @@ async function sessionTitleOf($: EngineInterface, file: string): Promise<string 
 
 // At the start of a file: a compacted or cleared session goes on in the file it came
 // from, read as part of it. Each file once, so a chain that loops stops. A fork or a
-// launch is only named, as a link.
+// launch is only named, as a link. With an entry to find there, only so much is read.
 async function nextFile($: EngineInterface, r: Reader): Promise<void> {
-  const on = r.parents.find(p => p.via === 'compact' || p.via === 'clear')
+  const on = r.lineage.parent
   if (on && !r.seen.has(on.id)) {
     r.seen.add(on.id)
     const file = `${dirOf(r.file)}/${on.id}.jsonl`
@@ -1045,26 +1061,31 @@ async function nextFile($: EngineInterface, r: Reader): Promise<void> {
     r.files.push(file)
     r.file = file
     r.end = size
-    r.parents = []
+    r.lineage = {}
     r.fresh = r.target === undefined
+    r.searching = r.fresh ? undefined : SEARCH_PAGES * r.pageBytes
     return
   }
   r.done = true
-  const link = on ? undefined : r.parents.find(p => p.via === 'fork' || p.via === 'launch')
+  const link = on ? undefined : r.lineage.link
   if (link) r.forkedFrom = { id: link.id, title: (await sessionTitleOf($, `${dirOf(r.file)}/${link.id}.jsonl`)) ?? link.id }
 }
+
+// The search for the path's next entry in the file before gave up.
+const giveUp = (r: Reader) => { r.lost = true; r.done = true; r.searching = undefined }
 
 // One page further back; the bytes it read.
 async function loadPage($: EngineInterface, r: Reader): Promise<number> {
   if (r.done) return 0
   let read = 0
   if (r.end > 0) {
+    const looking = r.target
     const page = await readPage($, r)
     read = page.read
     const parsed = parseLines(page.text, idOf(r.file))
     if (r.files.length === 1 && r.title === undefined && parsed.title) r.title = parsed.title
     // The first "derived-from" in the file counts: pages come in from the end.
-    if (parsed.parents.length) r.parents = parsed.parents
+    if (parsed.lineage) r.lineage = parsed.lineage
     if (r.fresh && parsed.leaf) { r.target = parsed.leaf; r.fresh = false }
     if (!r.fresh) {
       const walked = walkBack(parsed.nodes, r.target, r.strays)
@@ -1073,16 +1094,24 @@ async function loadPage($: EngineInterface, r: Reader): Promise<number> {
       r.rewoundAt = [...walked.rewoundAt, ...r.rewoundAt]
       r.target = walked.next
     }
+    if (r.searching !== undefined) {
+      if (r.target !== looking || parsed.nodes.some(n => n.uuid === looking)) r.searching = undefined
+      else if ((r.searching -= read) <= 0) { giveUp(r); return read }
+    }
   }
   // The file's start, or the start of the path in it.
-  if (r.end === 0 || (!r.fresh && r.target === undefined)) await nextFile($, r)
+  if (r.end === 0 || (!r.fresh && r.target === undefined)) {
+    if (r.searching !== undefined) giveUp(r)
+    else await nextFile($, r)
+  }
   const first = turnsOf(r)[0]
   const t = first ? Date.parse(first.at) : NaN
   if (!isNaN(t)) r.loadedAt = t
   return read
 }
 
-// The page's Markdown: a fork's link, then each file's turns, oldest first.
+// The page's Markdown: a fork's link, then each file's turns, oldest first. A file that
+// added no turns gets no line saying where it starts.
 const historyBody = (r: Reader): string => {
   const out: string[] = []
   if (r.forkedFrom) {
@@ -1092,24 +1121,39 @@ const historyBody = (r: Reader): string => {
   r.parts.forEach((part, k) => {
     const md = historyMarkdown(part.turns, r.rewoundAt, Date.now())
     if (md) out.push(md)
-    if (k < r.parts.length - 1) out.push(`— continued from the session file before (${part.via === 'clear' ? 'cleared' : 'compacted'}) —`)
+    if (md && k < r.parts.length - 1) out.push(`— continued from the session file before (${part.via === 'clear' ? 'cleared' : 'compacted'}) —`)
   })
   return clean(out.join('\n\n'))
 }
+// What a history page draws: its newest HISTORY_DRAWN characters at most, from a prompt or
+// paragraph start, under a line saying how much older text is not drawn.
+const historyView = (r: Reader): { body: string; isCut: boolean } => {
+  const full = historyBody(r)
+  if (full.length <= HISTORY_DRAWN) return { body: full, isCut: false }
+  const from = full.length - HISTORY_DRAWN
+  const you = full.indexOf('\n## You · ', from)
+  const para = full.indexOf('\n\n', from)
+  const start = you >= 0 && you - from < HISTORY_DRAWN / 4 ? you + 1 : para >= 0 ? para + 2 : from
+  const older = formatSize(new TextEncoder().encode(full.slice(0, start)).length)
+  return { body: `*Older part not drawn (${older}). The pane draws the newest part of a long history.*\n\n${full.slice(start)}`, isCut: true }
+}
 const pageBody = (page: string) => {
   const r = readers.get(page)
-  return r ? historyBody(r) : ''
+  return r ? historyView(r).body : ''
 }
 
-// Read more of a session's history, at least one page.
-async function loadEarlier($: EngineInterface, page: string, maxBytes?: number): Promise<void> {
+// Read more of a session's history: at least a page, and on until a turn is added, up
+// to SEARCH_PAGES pages, so a press always shows something or reads that much further.
+async function loadEarlier($: EngineInterface, page: string): Promise<void> {
   const r = readers.get(page)
   if (!r) return
   await serial(r, async () => {
+    const before = turnsOf(r).length
     let read = 0
     while (!r.done) {
       read += await loadPage($, r)
-      if (read >= (maxBytes ?? r.pageBytes)) break
+      if (turnsOf(r).length > before && read >= r.pageBytes) break
+      if (read >= SEARCH_PAGES * r.pageBytes) break
     }
   })
   await update($, histTick, n => n + 1)
@@ -1133,7 +1177,7 @@ export async function openHistory($: EngineInterface, sessionId?: string, atEnd 
   const own = await $.session.info().then(i => i.transcriptPath ?? '', () => '')
   const file = !sessionId ? own : own ? `${dirOf(own)}/${sessionId}.jsonl` : ''
   const r: Reader = {
-    pageBytes: await pageSize($), files: file ? [file] : [], file, end: 0, fresh: true, parts: [{ turns: [] }], parents: [], rewoundAt: [],
+    pageBytes: await pageSize($), files: file ? [file] : [], file, end: 0, fresh: true, parts: [{ turns: [] }], lineage: {}, rewoundAt: [],
     strays: new Set(), done: !file, missing: false, seen: new Set(file ? [idOf(file)] : []), loadedAt: 0, fileSize: 0,
     skipped: 0,
   }
@@ -1719,15 +1763,18 @@ export const register: Register = on => {
     let size = 0
     let mtimeMs = 0
     let body = ''
+    let historyCut = false
     if (isMemory) {
       const { files, isExact } = await loadMemory($)
       body = memoryPage(files, isExact, homeDir)
       size = Array.from(body).length
     } else if (isHistory) {
       if (!reader) return bare(<Button key="hist-reopen" plain dimColor label="↻ read this session again" onPress={() => openHistory($, sessionIdOf(path))} />)
-      body = historyBody(reader)
+      const view = historyView(reader)
+      body = view.body
+      historyCut = view.isCut
       if (!body.trim() && reader.done) {
-        return bare(<Text dimColor>{reader.failed ? couldNotRead(reader.failed) : reader.missing ? MISSING : NOTHING_YET}</Text>)
+        return bare(<Text dimColor>{reader.failed ? couldNotRead(reader.failed) : reader.missing ? MISSING : reader.lost ? LOST : NOTHING_YET}</Text>)
       }
       size = Array.from(body).length
     } else if (isReply) {
@@ -1874,7 +1921,8 @@ export const register: Register = on => {
       <Box key="hist-top" flexDirection="column">
         {reader.failed ? <Text key="hist-failed" dimColor>{couldNotRead(reader.failed)}</Text>
           : reader.missing ? <Text key="hist-missing" dimColor>{MISSING}</Text>
-          : !reader.done ? <Button key="hist-earlier" plain dimColor label={`↑ earlier (${formatSize(reader.end)} more)`} onPress={() => loadEarlier($, path)} />
+          : reader.lost ? <Text key="hist-lost" dimColor>{LOST}</Text>
+          : !reader.done && !historyCut ? <Button key="hist-earlier" plain dimColor label={`↑ earlier (${formatSize(reader.end)} more)`} onPress={() => loadEarlier($, path)} />
           : null}
         {reader.skipped > 0 && <Text key="hist-skipped" dimColor>{skippedNote(reader.skipped)}</Text>}
       </Box>

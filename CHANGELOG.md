@@ -4,7 +4,7 @@ What each version of `file-viewer` added. After an update, the first session sho
 
 ## 0.9.0 (2026-12-10)
 - `/view --history` shows this session as it was, including what compaction folded away. Each compaction gets a `✂ Compacted · …` line saying how much context it freed, and what Claude still keeps is marked "kept in Claude's memory".
-- The history follows earlier session files across compact and clear. `↑ earlier` loads more, `↻` re-reads, and it opens at the latest compaction.
+- The history follows earlier session files across compact and clear. `↑ earlier` loads more, `↻` re-reads, and it opens at the latest compaction. When the earlier part is not in the file before, it says so. A very long history draws its newest part, about 90,000 characters.
 - `↩ put back`: hover a heading in the history to put that part back into your prompt. Long parts go in as an `@file`.
 - `/view --sessions` lists this project's sessions, newest first, with title, date, size and the days left before Claude Code's cleanup deletes them. Sessions with 7 days or fewer left show in the warning colour, and a banner names the `cleanupPeriodDays` setting. Opening a session shows it the same way as the history.
 - Folded tool rows (for example "Read 8 files") list their files as `↗` buttons that open in the pane (fullscreen layout); outside fullscreen they list them as plain text. Glob and Grep patterns are shown too.
