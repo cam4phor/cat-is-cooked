@@ -277,32 +277,227 @@ export const groupReplies = (messages: readonly Message[]): { uuid: string; text
 export const asText = (md: string): string => {
   const out: string[] = []
   let inCode = ''
+  // How many quote marks the open fence's line had: its code lines lose that many, no more.
+  let codeDepth = 0
+  // Whether a line of prose goes on the one before: not after code or a blank line.
+  let joins = false
   const inline = (t: string) => t
-    .replace(/!?\[([^\]]*)\]\(([^)\s]+)[^)]*\)/g, (_, label: string, url: string) => (/^[a-z]+:\/\//i.test(url) && label !== url ? `${label} (${url})` : label))
+    .replace(/!?\[([^\]]*)\]\(((?:[^()\s]|\([^()\s]*\))+)[^)]*\)/g, (_, label: string, url: string) => (/^[a-z]+:\/\//i.test(url) && label !== url ? `${label} (${url})` : label))
     .replace(/\*\*|__|`/g, '')
     .replace(/(^|\W)[*_](\S[^*_]*\S|\S)[*_](?=\W|$)/g, '$1$2')
-  for (const line of md.split('\n')) {
-    const fence = FENCE.exec(line)
+  for (const source of md.split('\n')) {
     if (inCode) {
-      if (fence && line.trim().startsWith(inCode)) { inCode = ''; continue }
-      out.push(line)
+      // Code keeps its own ">" (a prompt, a redirect): only the quote around the fence comes off.
+      let code = source
+      for (let d = 0; d < codeDepth; d++) code = code.replace(/^\s*> ?/, '')
+      const close = FENCE.exec(code)
+      if (close && code.trim().startsWith(inCode)) { inCode = ''; continue }
+      out.push(code)
       continue
     }
-    if (fence) { inCode = fence[2] ?? '```'; continue }
-    const trimmed = line.trim()
-    if (!trimmed) { if (out.length && out[out.length - 1] !== '') out.push(''); continue }
-    const quote = trimmed.replace(/^(>\s?)+/, '')
+    // A quote's marks come off first, so code quoted in a prompt is found and kept as code.
+    const marks = /^(\s*> ?)*/.exec(source)?.[0] ?? ''
+    const line = source.slice(marks.length)
+    const fence = FENCE.exec(line)
+    if (fence) { inCode = fence[2] ?? '```'; codeDepth = (marks.match(/>/g) ?? []).length; joins = false; continue }
+    const quote = line.trim()
+    if (!quote) { if (out.length && out[out.length - 1] !== '') out.push(''); joins = false; continue }
     const heading = HEADING.exec(quote)
-    if (heading) { out.push(inline(heading[2] ?? '')); continue }
+    if (heading) { out.push(inline(heading[2] ?? '')); joins = true; continue }
     const isItem = /^([-*+]|\d+[.)])\s/.test(quote) || quote.startsWith('|')
     const last = out[out.length - 1]
-    // A line that is not a new item continues the line before, unless that one was blank.
-    if (!isItem && last !== undefined && last !== '' && !/^\s*```/.test(last)) out[out.length - 1] = `${last} ${inline(quote)}`
+    // A line that is not a new item continues the line before, unless that one was blank or code.
+    if (!isItem && joins && last !== undefined) out[out.length - 1] = `${last} ${inline(quote)}`
     else out.push(inline(checkbox(quote)))
+    joins = true
   }
   while (out[out.length - 1] === '') out.pop()
   return out.join('\n')
 }
+
+// Click to copy draws prose itself, as styled Text in a Button, since a Button cannot hold
+// Markdown. A run of inline text with the marks it was written with, the marks taken off.
+export type Run = { text: string; bold?: true; italic?: true; code?: true; strike?: true; link?: true; href?: string }
+type Style = Omit<Run, 'text'>
+const STYLES = ['bold', 'italic', 'code', 'strike', 'link'] as const
+// `code`, **bold**, __bold__, ~~strike~~, *em*, _em_, [label](url) and ![alt](url), and a
+// backslash escape. Lengths are capped so a long run of stray marks cannot make it slow.
+const INLINE = new RegExp([
+  /(`+)([^`]|[^`][\s\S]{0,1000}?[^`])\1(?!`)/.source,
+  /\*\*(?=\S)([\s\S]{0,1000}?\S)\*\*(?!\*)/.source,
+  /(?<!\w)__(?=\S)([\s\S]{0,1000}?\S)__(?!\w)/.source,
+  /~~(?=\S)([\s\S]{0,1000}?\S)~~/.source,
+  /(?<!\*)\*(?=[^\s*])([\s\S]{0,1000}?[^\s*])\*(?!\*)/.source,
+  /(?<!\w)_(?=[^\s_])([\s\S]{0,1000}?[^\s_])_(?!\w)/.source,
+  /!?\[([^\]\n]{0,500})\]\(<?((?:[^()<>\s]|\([^()\s]{0,2048}\)){0,2048})>?(?:\s+"[^"\n]{0,500}")?\)/.source,
+  /\\([!-/:-@[-`{-~])/.source,
+].join('|'), 'g')
+export const inlineRuns = (text: string, style: Style = {}): Run[] => {
+  const out: Run[] = []
+  const push = (t: string, s: Style) => {
+    if (!t) return
+    const last = out[out.length - 1]
+    if (last && STYLES.every(k => last[k] === s[k]) && last.href === s.href) last.text += t
+    else out.push({ text: t, ...s })
+  }
+  const nest = (inner: string, add: Style) => { for (const { text: t, ...s } of inlineRuns(inner, { ...style, ...add })) push(t, s) }
+  let at = 0
+  for (const m of text.matchAll(INLINE)) {
+    push(text.slice(at, m.index), style)
+    const [, fence, code, bold, bold2, strike, em, em2, label, href, escaped] = m
+    // Code keeps its text as written, one space trimmed from each end when both have one.
+    if (fence !== undefined) push(/^ .*\S.* $/s.test(code ?? '') ? (code ?? '').slice(1, -1) : (code ?? ''), { ...style, code: true })
+    else if (bold !== undefined || bold2 !== undefined) nest(bold ?? bold2 ?? '', { bold: true })
+    else if (strike !== undefined) nest(strike, { strike: true })
+    else if (em !== undefined || em2 !== undefined) nest(em ?? em2 ?? '', { italic: true })
+    else if (label !== undefined) nest(label, { link: true, href: href ?? '' })
+    else push(escaped ?? '', style)
+    at = (m.index ?? 0) + m[0].length
+  }
+  push(text.slice(at), style)
+  return out
+}
+
+// A paragraph's lines as the pane draws them: each trimmed, a hard break's backslash gone.
+const proseLines = (lines: string[]) => lines.map(l => l.trim().replace(/\\$/, '')).join('\n')
+// A quote's line without its marks.
+const quoteLine = (line: string) => checkbox(line.replace(/^\s*(>\s?)+/, '').trim()).replace(/\\$/, '')
+// Inline Markdown as the plain text the pane draws for it, with a web link's address after
+// its label, as asText writes one.
+export const inlineText = (text: string): string => {
+  const runs = inlineRuns(clean(text))
+  let out = ''
+  let label = ''
+  runs.forEach((r, k) => {
+    out += r.text
+    label = r.href !== undefined && runs[k - 1]?.href === r.href ? label + r.text : r.text
+    if (r.href && runs[k + 1]?.href !== r.href && /^[a-z]+:\/\//i.test(r.href) && label !== r.href) out += ` (${r.href})`
+  })
+  return out
+}
+
+// What only Markdown draws: a fence, a heading or a table line. A quote or callout holding
+// one stays Markdown, so quoted code keeps its marks and indentation as in 0.9.0.
+const isNotProse = (line: string) => FENCE.test(line) || HEADING.test(line) || /^\s*\|/.test(line)
+// Lists deeper than this stay Markdown: each level nests two boxes, and a tree has 32 levels.
+const ITEM_DEPTH = 6
+
+// Prose as the blocks a click copies: a paragraph, one list item with the sub-items under
+// it, or a quote. `raw` is what the pane leaves to Markdown and no click copies: a rule, a
+// heading underlined with = or -, or indented code. Lines [start, end) of the text.
+export type Block = { kind: 'para' | 'item' | 'quote' | 'raw'; lines: string[]; start: number; end: number }
+const ITEM = /^([ \t]*)([-*+]|\d{1,9}[.)])(?:[ \t]+|$)/
+const QUOTE = /^ {0,3}>/
+const RULE = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/
+const UNDERLINE = /^ {0,3}(=+|-+)[ \t]*$/
+const indentOf = (line: string) => (/^[ \t]*/.exec(line)?.[0] ?? '').replace(/\t/g, '    ').length
+const widthOf = (text: string) => text.replace(/\t/g, '    ').length
+export const proseBlocks = (text: string): Block[] => {
+  const lines = text.split('\n')
+  const out: (Block & { indent: number; isCode: boolean })[] = []
+  let blank = false
+  for (let i = 0; i < lines.length; i++) {
+    const line = lineAt(lines, i)
+    if (!line.trim()) { blank = true; continue }
+    const cur = out[out.length - 1]
+    const ind = indentOf(line)
+    const item = ITEM.exec(line)
+    const add = () => { if (cur) { cur.lines.push(...lines.slice(cur.end, i + 1)); cur.end = i + 1 } }
+    const open = (kind: Block['kind'], indent = 0, isCode = false) => out.push({ kind, lines: [line], start: i, end: i + 1, indent, isCode })
+    // A numbered line other than 1. inside a paragraph goes on with it, as in CommonMark.
+    const startsList = item && !(cur?.kind === 'para' && !blank && /^\d/.test(item[2] ?? '') && parseInt(item[2] ?? '', 10) !== 1)
+    if (cur?.kind === 'raw' && cur.isCode && ind >= 4) add()
+    else if (cur?.kind === 'para' && !blank && UNDERLINE.test(line)) { cur.kind = 'raw'; add() }
+    else if (cur?.kind === 'item' && ind > cur.indent) add()
+    else if (RULE.test(line)) open('raw')
+    else if (startsList) open('item', ind)
+    else if (QUOTE.test(line)) { if (cur?.kind === 'quote' && !blank) add(); else open('quote') }
+    else if (!blank && cur && cur.kind !== 'raw') add()
+    else if ((blank || !cur) && ind >= 4) open('raw', 0, true)
+    else open('para')
+    blank = false
+  }
+  return out.map(({ kind, lines: l, start, end }) => ({
+    kind: (kind === 'quote' && l.some(x => isNotProse(x.replace(/^\s*(>\s?)+/, ''))))
+      || (kind === 'item' && depthOf(itemTree(l)) > ITEM_DEPTH) ? 'raw' : kind,
+    lines: l, start, end,
+  }))
+}
+
+// A list item as a tree: its marker, then its text lines and sub-items in order ('' where a
+// blank line parts two paragraphs).
+type ItemNode = { marker: string; parts: (string | ItemNode)[] }
+export const itemTree = (lines: string[]): ItemNode => {
+  // Task boxes ("[ ]", "[x]") as ☐ and ☑, as segments() draws them in a file.
+  const top = checkbox(lineAt(lines, 0))
+  const first = ITEM.exec(top)
+  const root: ItemNode = { marker: first?.[2] ?? '-', parts: [top.slice(first?.[0].length ?? 0).trim()] }
+  const stack = [{ node: root, indent: indentOf(lineAt(lines, 0)), col: widthOf(first?.[0] ?? '') }]
+  let blank = false
+  for (const source of lines.slice(1)) {
+    if (!source.trim()) { blank = true; continue }
+    const line = checkbox(source)
+    const ind = indentOf(line)
+    const m = ITEM.exec(line)
+    if (m && ind > (stack[0]?.indent ?? 0)) {
+      while (stack.length > 1 && (stack[stack.length - 1]?.indent ?? 0) >= ind) stack.pop()
+      const node: ItemNode = { marker: m[2] ?? '-', parts: [line.slice(m[0].length).trim()] }
+      stack[stack.length - 1]?.node.parts.push(node)
+      stack.push({ node, indent: ind, col: widthOf(m[0]) })
+    } else {
+      // After a blank line, text belongs to the item whose text it lines up under.
+      if (blank) while (stack.length > 1 && ind < (stack[stack.length - 1]?.col ?? 0)) stack.pop()
+      stack[stack.length - 1]?.node.parts.push(...(blank ? [''] : []), line.trim())
+    }
+    blank = false
+  }
+  return root
+}
+
+const depthOf = (node: ItemNode): number =>
+  1 + Math.max(0, ...node.parts.map(p => (typeof p === 'string' ? 0 : depthOf(p))))
+
+// An item's text parts as paragraphs, and its sub-items, in order.
+const itemPieces = (node: ItemNode): (string[] | ItemNode)[] => {
+  const out: (string[] | ItemNode)[] = []
+  for (const part of node.parts) {
+    const last = out[out.length - 1]
+    if (typeof part !== 'string') out.push(part)
+    else if (part === '') out.push([])
+    else if (Array.isArray(last)) last.push(part)
+    else out.push([part])
+  }
+  return out.filter(p => !Array.isArray(p) || p.length > 0)
+}
+
+// A list item as plain text, as drawn: without its own bullet or number (unless `isMarked`),
+// its sub-items under it, indented, each with its own; its lines kept.
+const itemLines = (node: ItemNode, depth: number, isMarked = false): string[] => {
+  const pad = '  '.repeat(depth)
+  const mark = isMarked || depth > 0 ? `${/^\d/.test(node.marker) ? node.marker : '-'} ` : ''
+  const hang = ' '.repeat(mark.length)
+  const out: string[] = []
+  let isFirst = true
+  for (const piece of itemPieces(node)) {
+    if (!Array.isArray(piece)) { out.push(...itemLines(piece, depth + 1)); continue }
+    if (!isFirst && depth === 0) out.push('')
+    inlineText(proseLines(piece)).split('\n').forEach((line, q) => out.push(`${pad}${isFirst && q === 0 ? mark : hang}${line}`))
+    isFirst = false
+  }
+  if (isFirst && mark) out.unshift(`${pad}${mark.trimEnd()}`)
+  return out
+}
+
+// What a click on a block copies: plain text, as asText makes it. A quote loses its own
+// ">" first, so a ">" line alone parts two of its paragraphs as a blank line does.
+export const blockText = (block: Block, isMarked = false): string =>
+  block.kind === 'raw' ? block.lines.join('\n')
+  : block.kind === 'item' ? itemLines(itemTree(block.lines), 0, isMarked).join('\n')
+  : block.kind === 'quote' ? block.lines.map(l => inlineText(quoteLine(l))).join('\n').replace(/\n+$/, '')
+  : inlineText(proseLines(block.lines))
+// Blocks drawn together (a callout's body) as one text, a blank line where the source has one.
+export const blocksText = (blocks: Block[]): string =>
+  blocks.map((b, k) => (k > 0 && b.start > (blocks[k - 1]?.end ?? 0) ? '\n' : '') + blockText(b, true)).join('\n')
 
 // A heading's anchor as GitHub spells it: lower case, punctuation dropped, spaces as "-".
 export const slug = (text: string) =>
@@ -477,6 +672,16 @@ export const looksBinary = (text: string) => text.slice(0, 8000).includes('\u000
 
 // The most of a file the pane draws.
 const MAX_BYTES = 95000
+// What click-to-copy blocks may use of a drawing's 20,000 nodes (a string counts as one),
+// less what the rest of the document draws (segmentNodes); the frame keeps the remainder.
+const CARD_NODES = 15_000
+// About what a block draws outside click to copy: a table 4 nodes a cell and 4 a row (a cell
+// is a Box, a Button, a Text and its string), anything else about 6.
+const segmentNodes = (seg: Segment) =>
+  seg.kind === 'table' ? 4 * (seg.rows.length + 1) * (seg.head.length + 1) + 20 : 6
+// And about the characters: a table draws each cell's text twice (the cell and its Button's
+// label) and a rule under each row, about 4 times its source; anything else about its source.
+const segmentChars = (seg: Segment) => (seg.kind === 'table' ? 4 : 1) * seg.raw.length
 
 // A read that starts mid-file starts mid-line: keep only the whole lines after it.
 export const tail = (text: string) => {
@@ -597,8 +802,8 @@ export const cutLeft = (text: string, width: number) =>
 
 // This build's version (bump it with .claude-plugin/plugin.json's; checked at release), and
 // the one-line note the first session after an update shows.
-export const VERSION = '0.9.0'
-export const WHATS_NEW = '/view --history shows this session before compaction, /view --sessions shows days left before cleanup, folded rows list their files'
+export const VERSION = '0.10.0'
+export const WHATS_NEW = "click any paragraph, list item or quote to copy it as plain text (turn off under Click to copy in the plugin's settings)"
 const SEEN_VERSION_KEY = 'seenVersion'
 
 // Everything the viewer does, for /view --help: the pane's own list, without its emphasis.
@@ -622,7 +827,8 @@ const helpText = () => [
 ].join('\n')
 
 const KEYS = [
-  '- **❝** shows Claude\'s latest reply here (‹ › for earlier ones, ⧉ text copies it as plain text); it also opens by itself when Claude asks you a question',
+  '- **❝** shows Claude\'s latest reply here (‹ › for earlier ones, ⧉ md copies it as Markdown); it also opens by itself when Claude asks you a question',
+  '- a click on a paragraph, list item or quote copies it as plain text (code blocks, tables and headings keep their own buttons); turn **Click to copy** off in the plugin\'s settings and the **⧉ text** buttons come back (a section or a reply as plain text)',
   '- links in a file open here (↗ another file, ↓ a heading); `/view file.md:40` or `/view file.md#heading` opens at that spot',
   '- **f** fills the window with the pane for reading (Esc goes back); `/view --full` does the same',
   '- `/view --history` shows this whole session, from before each compaction too; **↑ earlier** at the top reads further back (a very long history draws its newest part)',
@@ -633,14 +839,14 @@ const KEYS = [
   '- a new Markdown file Claude writes opens here by itself; `/view --follow` turns that off or on',
   '- **o** outline: every heading with its size in tokens; click one to jump there',
   '- **/** find in this file, **Enter** or **n** next match, **p** the one before',
-  '- hover a heading for **⧉ copy** (the section as written), **⧉ text** (plain text, paragraphs joined) and **@ ask** (puts its file and lines in your prompt)',
+  '- hover a heading for **⧉ copy** (the section as written) and **@ ask** (puts its file and lines in your prompt); with Click to copy off, **⧉ text** too (plain text, paragraphs joined)',
   '- a green bar marks paragraphs changed since you opened the file; **↓ next** visits them, **✓ seen** clears them',
   '- **c** copy the file path (or click it), **r** switch between the raw source and the formatted page',
   '- **[** back to the file before, **]** forward again (the arrows at the top left)',
   '- **b** bookmark or unbookmark this file (the star at the top right)',
   '- **l** show or hide the bookmark list (the bookmark at the top left), **1-9** open bookmark 1 to 9',
   '- the arrows, **PageUp** / **PageDown** and **Home** / **End** scroll',
-  '- **Tab** walks the table cells, **Enter** copies the one it is on',
+  '- **Tab** walks the table cells and the click-to-copy blocks, **Enter** copies the one it is on',
   '- **q** close the pane, **?** show or hide this list',
   '',
   'Keys work while the pane has the keyboard: click in it first. Esc goes back to the prompt.',
@@ -1328,7 +1534,10 @@ async function openInPane($: EngineInterface, path: string, where: { line?: numb
   if (failed) $.ui.toast(failed)
 }
 
-export const register: Register = on => {
+export const register: Register = (on, options) => {
+  // Click to copy (the plugin's settings): a click on a paragraph, list item or quote copies
+  // it as plain text, and the ⧉ text buttons go. Off, the pane draws as 0.9.0 did.
+  const isClickToCopy = options.clickToCopy !== false
   // Note what Claude reads and changes. The call itself is passed on untouched.
   on('tool.call', { tool: 'Read' }, async ($, e, next) => {
     const ran = await next(e)
@@ -1608,6 +1817,9 @@ export const register: Register = on => {
     if (isHistory) await read($, histTick)
     const isMarkdown = isPage(path) || isMarkdownPath(path)
     const isFormatted = isMarkdown && !pinned.raw
+    // VS Code and the phone draw a Button card as its label alone, which would hide the text:
+    // there prose stays Markdown, and the ⧉ text buttons stay.
+    const isClickCopy = isClickToCopy && (e.surface === 'terminal' || e.surface === 'desktop')
     const copyPath = (surface: RenderSurface) => copyText($, path, surface, `Copied the path: ${baseName(path)}`)
     const toggleRaw = () => update($, overlays, o => ({ ...o, raw: !o.raw }))
     const toggleList = () => update($, overlays, o => ({ ...o, list: !o.list }))
@@ -1696,7 +1908,7 @@ export const register: Register = on => {
             <Button key="reply-next" plain dimColor={replyIndex >= replies.length - 1} label="›" onPress={() => toReply(replyIndex + 1)} />
           </Box>
           <Box flexDirection="row" columnGap={2}>
-            <Button key="reply-text" plain dimColor label="⧉ text" onPress={press => copyText($, asText(replyText), press.surface, 'Copied the reply as plain text')} />
+            {!isClickCopy && <Button key="reply-text" plain dimColor label="⧉ text" onPress={press => copyText($, asText(replyText), press.surface, 'Copied the reply as plain text')} />}
             <Button key="reply-md" plain dimColor label="⧉ md" onPress={press => copyText($, replyText, press.surface, 'Copied the reply as Markdown')} />
           </Box>
         </Box>
@@ -2044,7 +2256,7 @@ export const register: Register = on => {
           <Text bold color={headingColor(seg.level)} underline={seg.level === 1}>{title}</Text>
           <Box flexDirection="row" columnGap={2} flexShrink={0} display="none" hover={{ scope, display: 'flex' }}>
             <Button key={`sec-copy:${n}`} plain dimColor label="⧉ copy" onPress={press => copyText($, source, press.surface, `Copied the section: ${preview(title)}`)} />
-            <Button key={`sec-text:${n}`} plain dimColor label="⧉ text" onPress={press => copyText($, asText(source), press.surface, `Copied the section as plain text: ${preview(title)}`)} />
+            {!isClickCopy && <Button key={`sec-text:${n}`} plain dimColor label="⧉ text" onPress={press => copyText($, asText(source), press.surface, `Copied the section as plain text: ${preview(title)}`)} />}
             {isHistory
               ? <Button key={`sec-back:${n}`} plain dimColor label="↩ put back" onPress={() => putBack($, source)} />
               : <Button key={`sec-ask:${n}`} plain dimColor label="@ ask"
@@ -2067,14 +2279,139 @@ export const register: Register = on => {
         ))}
       </Box>
     )
-    // A paragraph, or a GitHub callout drawn as a coloured box with its kind.
+    // With click to copy, each paragraph, list item and quote is a Button card holding styled
+    // Text (a Button cannot hold Markdown); a click copies the block as plain text. What the
+    // cards draw is counted so the drawing keeps inside the engine's limits (100,000
+    // characters, which Box and Markdown keys count towards, and 20,000 nodes): what the rest
+    // of the document draws is charged first, and a block that would not fit is Markdown.
+    // The elements inside a card carry no keys, so they add no characters.
+    const tally = { chars: 0, nodes: 0 }
+    let charsLeft = MAX_BYTES - segs.reduce((a, seg) => a + segmentChars(seg), 0)
+    let nodesLeft = CARD_NODES - segs.reduce((a, seg) => a + segmentNodes(seg), 0)
+    const runsOf = (text: string): RenderChildren[] => inlineRuns(clean(text)).map(r => {
+      tally.chars += r.text.length
+      if (!STYLES.some(s => r[s])) { tally.nodes += 1; return r.text }
+      tally.nodes += 2
+      return (
+        <Text {...(r.bold ? { bold: true } : {})} {...(r.italic ? { italic: true } : {})}
+          {...(r.strike ? { strikethrough: true } : {})} {...(r.link ? { underline: true } : {})}
+          {...(r.code ? { color: 'permission' as const } : {})}>{r.text}</Text>
+      )
+    })
+    // A paragraph's lines stay lines, as the Markdown element keeps them; a hard break's
+    // trailing backslash goes (proseLines, which the copy uses too).
+    const drawPara = (lines: string[]) => {
+      tally.nodes += 1
+      return <Text>{runsOf(proseLines(lines))}</Text>
+    }
+    // Each line of a quote behind a dim bar; the bar is kept out of the copy.
+    const drawQuote = (lines: string[]) => {
+      tally.nodes += 1 + 5 * lines.length
+      tally.chars += 2 * lines.length
+      return (
+        <Box flexDirection="column">
+          {lines.map(l => (
+            <Box flexDirection="row">
+              <Box flexShrink={0}><Text dimColor>▎ </Text></Box>
+              <Text>{runsOf(quoteLine(l))}</Text>
+            </Box>
+          ))}
+        </Box>
+      )
+    }
+    // A list item: its bullet or number, then its text and sub-items in a column, so a
+    // wrapped line and each level sit further in (at most ITEM_DEPTH levels: proseBlocks
+    // leaves a deeper list to Markdown).
+    const drawItem = (node: ItemNode): RenderChildren => {
+      const mark = /^\d/.test(node.marker) ? node.marker : '-'
+      const pieces = itemPieces(node)
+      tally.nodes += 6
+      tally.chars += mark.length + 1
+      return (
+        <Box flexDirection="row">
+          <Box flexShrink={0}><Text>{`${mark} `}</Text></Box>
+          <Box flexDirection="column" flexGrow={1} flexShrink={1}>
+            {pieces.map((piece, k) => {
+              if (!Array.isArray(piece)) return drawItem(piece)
+              const text = drawPara(piece)
+              return k > 0 && Array.isArray(pieces[k - 1]) ? <Box marginTop={1}>{text}</Box> : text
+            })}
+          </Box>
+        </Box>
+      )
+    }
+    const drawBlock = (b: Block): RenderChildren =>
+      b.kind === 'quote' ? drawQuote(b.lines)
+      : b.kind === 'item' ? drawItem(itemTree(b.lines))
+      : drawPara(b.lines)
+    // Blocks one under another, a line between those a blank line parted in the source.
+    const stacked = (blocks: Block[], draw: (b: Block, k: number) => RenderChildren) => blocks.map((b, k) => {
+      const drawn = draw(b, k)
+      return k > 0 && b.start > (blocks[k - 1]?.end ?? 0) ? <Box marginTop={1}>{drawn}</Box> : drawn
+    })
+    const card = (key: string, copy: string, content: RenderChildren) => {
+      const flat = clean(copy.replace(/\s+/g, ' ').trim())
+      if (!flat) return content
+      // A short label: with none, the engine makes one of the whole text and counts it twice.
+      const label = preview(flat)
+      tally.nodes += 2
+      tally.chars += label.length
+      return (
+        <Button key={key} plain label={label} onPress={press => copyText($, copy, press.surface, `Copied: ${preview(flat)}`)}>
+          <Box flexDirection="column">{content}</Box>
+        </Button>
+      )
+    }
+    // The card, when the drawing has room for what it adds over the Markdown it replaces;
+    // undefined when it has not.
+    const fit = (raw: string, build: () => RenderChildren): RenderChildren | undefined => {
+      if (charsLeft <= 0 || nodesLeft <= 0) return undefined
+      const before = { ...tally }
+      const drawn = build()
+      const chars = tally.chars - before.chars - raw.length
+      const nodes = tally.nodes - before.nodes
+      if (chars > charsLeft || nodes > nodesLeft) return undefined
+      charsLeft -= chars
+      nodesLeft -= nodes
+      return drawn
+    }
+    // A paragraph, list or quote; or a GitHub callout drawn as a coloured box with its kind.
     const drawProse = (text: string, n: number) => {
       const callout = calloutOf(text)
-      if (!callout) return <Markdown key={`m${n}`} text={text} />
+      if (!callout) {
+        if (!isClickCopy) return <Markdown key={`m${n}`} text={text} />
+        // From the first block the drawing has no room for, the rest is one Markdown; with
+        // room for none (a big table, a long list before it), it draws as in 0.9.0.
+        const blocks = proseBlocks(text)
+        const cards: RenderChildren[] = []
+        for (const [k, b] of blocks.entries()) {
+          const drawn = b.kind === 'raw' ? <Markdown key={`raw:${n}:${k}`} text={b.lines.join('\n')} />
+            : fit(b.lines.join('\n'), () => card(`blk:${n}:${k}`, blockText(b), drawBlock(b)))
+          if (drawn === undefined) break
+          cards.push(drawn)
+        }
+        if (!blocks.slice(0, cards.length).some(b => b.kind !== 'raw')) return <Markdown key={`m${n}`} text={text} />
+        const kept = blocks.slice(0, cards.length)
+        const rest = cards.length < blocks.length ? text.split('\n').slice(blocks[cards.length]?.start ?? 0).join('\n') : ''
+        nodesLeft -= 1 + 2 * kept.length + (rest ? 2 : 0)
+        return (
+          <Box key={`m${n}`} flexDirection="column">
+            {stacked(kept, (_, k) => cards[k])}
+            {rest ? <Box marginTop={kept.length && (blocks[kept.length]?.start ?? 0) > (blocks[kept.length - 1]?.end ?? 0) ? 1 : 0}><Markdown key={`rest:${n}`} text={rest} /></Box> : null}
+          </Box>
+        )
+      }
+      // The callout's body is one block. One holding what only Markdown draws stays Markdown.
+      const inside = callout.body ? proseBlocks(callout.body) : []
+      const isCard = isClickCopy && inside.length > 0 && inside.every(b => b.kind !== 'raw')
+        && !callout.body.split('\n').some(isNotProse)
       return (
         <Box key={`m${n}`} flexDirection="column" borderStyle="round" borderColor={callout.color} paddingX={1}>
           <Text bold color={callout.color}>{callout.title ? `${callout.label} · ${plain(callout.title)}` : callout.label}</Text>
-          {callout.body && <Markdown text={callout.body} />}
+          {callout.body && (isCard
+            ? fit(callout.body, () => card(`blk:${n}:0`, blocksText(inside), stacked(inside, b => drawBlock(b))))
+              ?? <Markdown text={callout.body} />
+            : <Markdown text={callout.body} />)}
         </Box>
       )
     }
@@ -2131,12 +2468,21 @@ export const register: Register = on => {
       if (row.length) hops.set(n, row)
     }
 
+    // Prose first, the newest first on a history page, so what the drawing has room for
+    // goes to the end a history opens at.
+    const prose = new Map<number, RenderChildren>()
+    const order = [...segs.keys()]
+    if (isHistory) order.reverse()
+    for (const n of order) {
+      const seg = segs[n]
+      if (seg?.kind === 'md') prose.set(n, drawProse(seg.text, n))
+    }
     const hitBlock = hitLine === undefined ? -1 : blockOf(hitLine)
     const landBlock = landing === undefined ? -1 : blockOf(landing)
     const content = segs.map((seg, n) => {
       const drawn =
         seg.kind === 'meta' ? drawMeta(seg.pairs, n)
-        : seg.kind === 'md' ? drawProse(seg.text, n)
+        : seg.kind === 'md' ? prose.get(n)
         : seg.kind === 'code' ? drawCode(seg.text, seg.code, n)
         : seg.kind === 'heading' ? drawHeading(seg, n)
         : drawTable(seg.head, seg.rows, n, changed.has(n) ? width - 2 : width)

@@ -2,6 +2,12 @@
 
 What each version of `file-viewer` added. After an update, the first session shows a one-line note of what is new; `/view --help` lists everything.
 
+## 0.10.0 (2026-12-10)
+- Click to copy: click any paragraph, list item or quote in the pane to copy it as plain text, as a click on a table cell copies the cell. The copy is the text as drawn, line breaks included: Markdown marks are taken off (code keeps its own), and web links are written as "label (url)"; a list item comes without its bullet or number, with its sub-items under it, indented; a callout's text is one block. A toast confirms it.
+- The pane draws these blocks itself: bold, italic, `code`, underlined links, strikethrough, bullets and numbers indented by level, and a dim `▎` bar for quotes. Code blocks, tables, headings, front matter and the history's `## You · …` headings keep what they had. A quote or callout holding code, a heading or a table, and a list nested more than six levels, stay Markdown as before.
+- The `⧉ text` buttons (a section's on hover, the reply view's) are gone while it is on. **Click to copy** in the plugin's settings turns it off, and the pane draws as in 0.9.0, the `⧉ text` buttons included. VS Code and the mobile apps keep the 0.9.0 drawing either way, since they draw a clickable block as its label alone.
+- A very long file keeps within the drawing's limits: blocks past what it has room for are drawn as Markdown, as before, without the click.
+
 ## 0.9.0 (2026-12-10)
 - `/view --history` shows this session as it was, including what compaction folded away. Each compaction gets a `✂ Compacted · …` line saying how much context it freed, and what Claude still keeps is marked "kept in Claude's memory".
 - The history follows earlier session files across compact and clear. `↑ earlier` loads more, `↻` re-reads, and it opens at the latest compaction. When the earlier part is not in the file before, it says so. A very long history draws its newest part, about 90,000 characters.

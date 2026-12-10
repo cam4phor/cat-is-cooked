@@ -1,6 +1,6 @@
 {
   "name": "file-viewer",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "/view <path> shows a file in a side pane beside the chat, refreshed as it changes: rendered Markdown, highlighted code, outline, find, links, bookmarks, Claude's replies and the files it writes. /view --history and /view --sessions show the session as it was, compaction included. /view --help lists everything.",
   "license": "MIT",
   "keywords": [
@@ -13,5 +13,13 @@
   "types": "./types/index.d.ts",
   "author": {
     "name": "Chirag Vaswani"
+  },
+  "userConfig": {
+    "clickToCopy": {
+      "type": "boolean",
+      "title": "Click to copy",
+      "description": "Click a paragraph, list item or quote to copy it as plain text. Off brings back the ⧉ text buttons.",
+      "default": true
+    }
   }
 }

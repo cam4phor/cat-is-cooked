@@ -1,4 +1,4 @@
-import { groupTargets, openHistory, anchorLine, calloutOf, memoryPage, tilde, VERSION, around, asText, blockIndex, groupReplies, linksIn, slug, splitTarget, targetsIn, changesSince, columnWidths, cutLeft, findLines, formatSize, formatTime, resolvePath, sectionEnd, segments, shortTokens } from '../hooks/register'
+import { blockText, inlineRuns, proseBlocks, groupTargets, openHistory, anchorLine, calloutOf, memoryPage, tilde, VERSION, around, asText, blockIndex, groupReplies, linksIn, slug, splitTarget, targetsIn, changesSince, columnWidths, cutLeft, findLines, formatSize, formatTime, resolvePath, sectionEnd, segments, shortTokens } from '../hooks/register'
 import { expect, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
@@ -42,7 +42,7 @@ test('a wide table draws as wrapped columns that fit the pane', async ($, on) =>
     const ui = await $.ui.mount({ ...PANE, surface })
     expect((await ui.find({ type: 'Text', text: /^Fire$/ }))?.text).toBe('Fire')
     expect((await ui.find({ type: 'Text', text: /actually use a skill/ }))?.text).toContain('Did Claude')
-    expect((await ui.find({ type: 'Markdown', text: /after/ }))?.text).toContain('after')
+    expect((await ui.find({ key: 'blk:2:0' }))?.text).toBe('after')
     await ui.unmount()
   }
 })
@@ -195,6 +195,311 @@ test('a click on a table cell copies just that cell and says so', async ($, on) 
   expect(copied).toEqual(['Did Claude actually use a skill at all in this run?', 'x stays', 'Did Claude actually use a skill at all in this run?', 'x stays'])
   expect(toasts[0]).toBe('Copied: Did Claude actually use a skill at all…')
   expect(toasts[1]).toBe('Copied: x stays')
+})
+
+// What a test's clicks copied, and what the pane said about it.
+const clipboard = (on: On) => {
+  const copied: string[] = []
+  const toasts: string[] = []
+  on('ui.copy', (_, e) => { copied.push(e.text); return { value: { isCopied: true } } })
+  on('ui.toast', (_, e) => { toasts.push(String(e.text)); return { value: undefined } })
+  return { copied, toasts }
+}
+// Prose as drawn: a click-to-copy block, or Markdown where the pane leaves it so.
+type Finds = { find: (q: { type: string; text: RegExp }) => Promise<{ text: string; props: Record<string, unknown> } | undefined> }
+const prose = async (ui: Finds, text: RegExp) => (await ui.find({ type: 'Button', text })) ?? (await ui.find({ type: 'Markdown', text }))
+// The keys of the click-to-copy blocks drawn.
+const blockKeys = async (ui: { findAll: (q: { type: string }) => Promise<{ key: string | undefined }[]> }) =>
+  (await ui.findAll({ type: 'Button' })).map(b => b.key ?? '').filter(k => k.startsWith('blk:'))
+
+test('plain text starts a new line after a closing fence, quoted or not', () => {
+  expect(asText('> ```\n>   File "a.py", line 3\n> ```\n> can you fix it?')).toBe('  File "a.py", line 3\ncan you fix it?')
+  expect(asText('```\ncode\n```\nafter')).toBe('code\nafter')
+})
+
+test('plain text keeps > inside fenced code', () => {
+  expect(asText('```\n>>> print(1)\necho hi > out.txt\n```')).toBe('>>> print(1)\necho hi > out.txt')
+  expect(asText('```\n> out.txt\n```')).toBe('> out.txt')
+  // Code in a quote loses the quote's own mark only.
+  expect(asText('> ```\n> >>> x\n> ```')).toBe('>>> x')
+})
+
+test('task items draw and copy with their boxes', async ($, on) => {
+  expect(blockText(proseBlocks('- [ ] x')[0]!)).toBe('☐ x')
+  expect(blockText(proseBlocks('> - [x] y')[0]!)).toBe('- ☑ y')
+  seat(on, { '/x/a.md': '- [ ] x\n- [x] y\n\n> - [ ] quoted\n\n> [!NOTE]\n> - [X] noted' })
+  const { copied } = clipboard(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  for (const key of ['blk:0:0', 'blk:0:1', 'blk:1:0', 'blk:2:0']) await ui.press({ key })
+  expect(copied).toEqual(['☐ x', '☑ y', '- ☐ quoted', '- ☑ noted'])
+  const doc = (await ui.find({ key: 'doc' }))?.text ?? ''
+  for (const shown of ['☐ x', '☑ y', '☐ quoted', '☑ noted']) expect(doc).toContain(shown)
+  expect(doc).not.toContain('[ ]')
+  await ui.unmount()
+})
+
+test('prose splits into paragraphs, list items and quotes, and each copies as plain text', () => {
+  const blocks = proseBlocks('Intro line\nsecond line\n- one\n  more of one\n  - one a\n\n  one again\n- two\n> said\nlazily\n\nafter\n\n    code\n***\nTitle\n===')
+  expect(blocks.map(b => [b.kind, b.start, b.end])).toEqual([
+    ['para', 0, 2], ['item', 2, 7], ['item', 7, 8], ['quote', 8, 10], ['para', 11, 12], ['raw', 13, 14], ['raw', 14, 15], ['raw', 15, 17],
+  ])
+  expect(blocks.map(b => blockText(b))).toEqual([
+    'Intro line\nsecond line', 'one\nmore of one\n  - one a\n\none again', 'two', 'said\nlazily', 'after', '    code', '***', 'Title\n===',
+  ])
+  expect(inlineRuns('a **b *c* d** `d*e*` ~~f~~ [g](h.md) ![i](j.png) \\*k\\* _l_ snake_case_name')).toEqual([
+    { text: 'a ' }, { text: 'b ', bold: true }, { text: 'c', bold: true, italic: true }, { text: ' d', bold: true }, { text: ' ' }, { text: 'd*e*', code: true }, { text: ' ' },
+    { text: 'f', strike: true }, { text: ' ' }, { text: 'g', link: true, href: 'h.md' }, { text: ' ' }, { text: 'i', link: true, href: 'j.png' }, { text: ' *k* ' }, { text: 'l', italic: true },
+    { text: ' snake_case_name' },
+  ])
+})
+
+test('a click on a paragraph copies it as plain text', async ($, on) => {
+  seat(on, { '/x/a.md': 'Hello **world** and `x`' })
+  const { copied, toasts } = clipboard(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    // Drawn by the pane, the marks gone and their styles kept.
+    expect((await ui.find({ type: 'Text', text: /^world$/ }))?.props.bold).toBe(true)
+    expect((await ui.find({ type: 'Text', text: /^x$/ }))?.props.color).toBe('permission')
+    expect(await ui.find({ type: 'Markdown' })).toBeUndefined()
+    await ui.press({ key: 'blk:0:0' })
+    await ui.unmount()
+  }
+  expect(copied).toEqual(['Hello world and x', 'Hello world and x'])
+  expect(toasts).toEqual(['Copied: Hello world and x', 'Copied: Hello world and x'])
+})
+
+test('a copy is the text as drawn: code, escapes, strikes, hard breaks and links', async ($, on) => {
+  const paras = ['Run `__init__.py` now', 'Use `**/*.ts`', 'the `**` operator', 'escaped \\*not em\\*', '~~gone~~',
+    'line one\\\nline two', 'see [label](https://x.y/a_(b)) here']
+  seat(on, { '/x/a.md': paras.join('\n\n') })
+  const { copied } = clipboard(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  for (let n = 0; n < paras.length; n++) await ui.press({ key: `blk:${n}:0` })
+  expect(copied).toEqual(['Run __init__.py now', 'Use **/*.ts', 'the ** operator', 'escaped *not em*', 'gone',
+    'line one\nline two', 'see label (https://x.y/a_(b)) here'])
+  // The drawing says the same, the URL aside.
+  expect((await ui.find({ key: 'blk:5:0' }))?.text).toBe('line one\nline two')
+  expect((await ui.findAll({ type: 'Text', text: /^label$/ })).some(t => t.props.underline === true)).toBe(true)
+  expect((await ui.find({ key: 'blk:6:0' }))?.text).toBe('see label here')
+  await ui.unmount()
+})
+
+test('a callout containing a fence stays Markdown', async ($, on) => {
+  seat(on, { '/x/a.md': '> [!NOTE]\n> run:\n> ```\n>   x = 1\n> ```\n\n> said\n> # loud\n\n> | a |\n> |---|' })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  // No blocks: the callout with code, and quotes holding a heading or a table, draw as in 0.9.0.
+  expect(await blockKeys(ui)).toEqual([])
+  expect((await ui.find({ type: 'Markdown', text: /x = 1/ }))?.text).toBe('run:\n```\n  x = 1\n```')
+  expect((await ui.find({ type: 'Markdown', text: /loud/ }))?.text).toBe('> said\n> # loud')
+  await ui.unmount()
+})
+
+test('a list nested past six levels is drawn as Markdown', async ($, on) => {
+  const deep = Array.from({ length: 9 }, (_, k) => `${'  '.repeat(k)}- level ${k}`).join('\n')
+  seat(on, { '/x/a.md': `${deep}\n- shallow` })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await blockKeys(ui)).toEqual(['blk:0:1'])
+  expect((await ui.find({ type: 'Markdown', text: /level 8/ }))?.text).toBe(deep)
+  await ui.unmount()
+})
+
+// Every element and string in a drawn tree, as the engine counts toward its 20,000.
+const nodeCount = (node: unknown): number =>
+  typeof node === 'string' ? 1
+  : node && typeof node === 'object' ? 1 + ((node as { children?: unknown[] }).children ?? []).reduce((a: number, c) => a + nodeCount(c), 0)
+  : 0
+
+test('a table that takes most of the nodes leaves cards only the rest', async ($, on) => {
+  // About 12,000 nodes of table from about 13 KB of source, and items that, given the cards'
+  // whole share, would pass 20,000 nodes; the characters stay inside the limit.
+  const table = ['| A | B | C | D |', '|---|---|---|---|', ...Array.from({ length: 600 }, (_, k) => `| a${k} | b | c | d |`)].join('\n')
+  const items = Array.from({ length: 3000 }, (_, k) => `- ${k % 10}`).join('\n')
+  seat(on, { '/x/a.md': `${table}\n\n${items}` })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ key: 'doc' })).toBeDefined()
+  const tree = await ui.drawn()
+  expect(JSON.stringify(tree).includes('not drawn')).toBe(false)
+  expect(nodeCount(tree)).toBeLessThan(20000)
+  expect((await blockKeys(ui)).length).toBeGreaterThan(0)   // cards still get what is left
+  await ui.unmount()
+})
+
+test('a big table and many short items stay drawn', async ($, on) => {
+  const table = ['| A | B | C | D |', '|---|---|---|---|', ...Array.from({ length: 600 }, (_, k) => `| a${k} | b | c | d |`)].join('\n')
+  const items = Array.from({ length: 17500 }, (_, k) => `- ${k % 10}`).join('\n')
+  seat(on, { '/x/a.md': `${table}\n\n${items}` })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  // The pane draws (0.9.0 already ran past the character limit here; cards add nothing).
+  expect(await ui.find({ key: 'doc' })).toBeDefined()
+  expect(await ui.find({ key: 'cell:0:599:0' })).toBeDefined()
+  expect(await blockKeys(ui)).toEqual([])
+  await ui.unmount()
+})
+
+test('a click on a list item copies that item only', async ($, on) => {
+  seat(on, { '/x/a.md': '- one\n- two *is* [here](https://x.y/two)\n- three' })
+  const { copied, toasts } = clipboard(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect(await blockKeys(ui)).toEqual(['blk:0:0', 'blk:0:1', 'blk:0:2'])
+    expect((await ui.find({ type: 'Text', text: /^is$/ }))?.props.italic).toBe(true)
+    expect((await ui.find({ type: 'Text', text: /^here$/ }))?.props.underline).toBe(true)
+    await ui.press({ key: 'blk:0:1' })
+    await ui.unmount()
+  }
+  expect(copied).toEqual(['two is here (https://x.y/two)', 'two is here (https://x.y/two)'])
+  expect(toasts[0]).toBe('Copied: two is here (https://x.y/two)')
+})
+
+test('a list item copies its sub-items with it, indented', async ($, on) => {
+  seat(on, { '/x/a.md': '1. one\n2. two\n   - two a\n     still a\n   - two b\n     1. deeper\n3. three' })
+  const { copied } = clipboard(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await blockKeys(ui)).toEqual(['blk:0:0', 'blk:0:1', 'blk:0:2'])
+  await ui.press({ key: 'blk:0:1' })
+  await ui.press({ key: 'blk:0:2' })
+  expect(copied).toEqual(['two\n  - two a\n    still a\n  - two b\n    1. deeper', 'three'])
+  // The numbers and bullets are drawn, each level further in.
+  expect(await ui.find({ type: 'Text', text: /^2\. $/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^- $/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a quote copies without its marks', async ($, on) => {
+  seat(on, { '/x/a.md': 'Before.\n\n> quoted **text**\n> more\n>\n> next\n\nAfter.' })
+  const { copied } = clipboard(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect(await blockKeys(ui)).toEqual(['blk:0:0', 'blk:1:0', 'blk:2:0'])
+    // A dim bar where the ">" was.
+    expect((await ui.findAll({ type: 'Text', text: /^▎ $/ })).map(t => t.props.dimColor)).toEqual([true, true, true, true])
+    await ui.press({ key: 'blk:1:0' })
+    await ui.unmount()
+  }
+  // A ">" line alone parts two paragraphs of the quote.
+  expect(copied).toEqual(['quoted text\nmore\n\nnext', 'quoted text\nmore\n\nnext'])
+})
+
+test('a callout copies its body as one block', async ($, on) => {
+  seat(on, { '/x/a.md': '> [!NOTE]\n> Keep **this**.\n>\n> - and this' })
+  const { copied } = clipboard(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /^ℹ Note$/ })).toBeDefined()
+  expect(await blockKeys(ui)).toEqual(['blk:0:0'])
+  await ui.press({ key: 'blk:0:0' })
+  expect(copied).toEqual(['Keep this.\n\n- and this'])
+  await ui.unmount()
+})
+
+test('the text buttons are gone when click to copy is on', async ($, on) => {
+  seat(on, { '/x/a.md': DOC })
+  on('session.messages', () => ({ value: MESSAGES }) as never)
+  on('session.cwd', () => ({ value: '/w' }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ key: 'sec-copy:2' })).toBeDefined()
+  expect(await ui.find({ key: 'sec-ask:2' })).toBeDefined()
+  expect((await ui.findAll({ type: 'Button' })).filter(b => (b.key ?? '').startsWith('sec-text:'))).toEqual([])
+  await $.command.run({ command: 'view', args: '--reply', ...typed })
+  expect(await ui.find({ key: 'reply-md' })).toBeDefined()
+  expect(await ui.find({ key: 'reply-text' })).toBeUndefined()
+  expect((await blockKeys(ui)).length).toBeGreaterThan(0)
+  await ui.unmount()
+})
+
+test('with click to copy off the pane is as before', { options: { clickToCopy: false } }, async ($, on) => {
+  seat(on, { '/x/a.md': `${DOC}\n\n- a\n- b\n\n> quote` })
+  on('session.messages', () => ({ value: MESSAGES }) as never)
+  on('session.cwd', () => ({ value: '/w' }))
+  const { copied } = clipboard(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect(await ui.find({ key: 'sec-text:2' })).toBeDefined()
+    expect(await blockKeys(ui)).toEqual([])
+    expect((await ui.find({ type: 'Markdown', text: /intro needle/ }))?.text).toBe('intro needle')
+    expect((await ui.find({ type: 'Markdown', text: /- a/ }))?.text).toBe('- a\n- b')
+    expect((await ui.find({ type: 'Markdown', text: /quote/ }))?.text).toBe('> quote')
+    await ui.unmount()
+  }
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'sec-text:2' })
+  expect(copied).toEqual(['Steps\n\nfirst\n\nsecond needle'])
+  await $.command.run({ command: 'view', args: '--reply', ...typed })
+  expect(await ui.find({ key: 'reply-text' })).toBeDefined()
+  expect(await blockKeys(ui)).toEqual([])
+  await ui.unmount()
+})
+
+test('code blocks and tables are not click targets', async ($, on) => {
+  seat(on, { '/x/a.md': '---\ntitle: T\n---\n\n# Head\n\ntext\n\n    indented code\n\n```sh\nnpm test\n```\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n---' })
+  const { copied } = clipboard(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    // Only the paragraph: the front matter, heading, code, table and rule are not blocks.
+    expect(await blockKeys(ui)).toEqual(['blk:2:0'])
+    expect((await ui.find({ key: 'raw:2:1' }))?.text).toBe('    indented code')
+    expect((await ui.find({ type: 'Markdown', text: /npm test/ }))?.text).toBe('```sh\nnpm test\n```')
+    expect(await ui.find({ type: 'Markdown', text: /^---$/ })).toBeDefined()
+    expect(await ui.find({ key: 'code:0' })).toBeDefined()
+    await ui.press({ key: 'cell:4:0:0' })
+    await ui.unmount()
+  }
+  expect(copied).toEqual(['1', '1'])
+})
+
+test('a surface that draws a card as its label alone keeps the Markdown', async ($, on) => {
+  seat(on, { '/x/a.md': 'Hello **world**\n\n## Part\n\nmore' })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  for (const surface of ['vscode', 'mobile'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect(await blockKeys(ui)).toEqual([])
+    expect((await ui.find({ type: 'Markdown', text: /world/ }))?.text).toBe('Hello **world**')
+    await ui.unmount()
+  }
+})
+
+test('a long file of short items stays inside the drawing limits', async ($, on) => {
+  const doc = Array.from({ length: 9000 }, (_, k) => `- ${k % 10}`).join('\n')
+  seat(on, { '/x/a.md': `# Many\n\n${doc}\n\nlast **line**` })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  // Drawn, nothing cut: the first items are blocks, the rest is Markdown as before.
+  expect(JSON.stringify(await ui.drawn())).not.toContain('not drawn')
+  expect(await ui.find({ key: 'blk:1:0' })).toBeDefined()
+  expect(await ui.find({ key: 'blk:1:8999' })).toBeUndefined()
+  expect((await ui.find({ type: 'Markdown', text: /^- \d\n/ }))?.text).toMatch(/- 9$/)
+  expect((await ui.find({ key: 'doc' }))?.text).toContain('last')
+  await ui.unmount()
 })
 
 test('the footer counts the characters', async ($, on) => {
@@ -488,14 +793,14 @@ test('a click on the path copies it, and raw shows the source', async ($, on) =>
   await ui.press({ key: 'key-copy-path' })
   expect(copied).toEqual(['/x/a.md', '/x/a.md'])
   const drawn = async () => (await ui.find({ key: 'doc' }))?.text ?? ''
-  expect(await drawn()).toContain('- ☐ todo')
-  expect(await drawn()).toContain('- ☑ done')
+  expect(await drawn()).toMatch(/- +☐ todo/)
+  expect(await drawn()).toMatch(/- +☑ done/)
   expect(await drawn()).toContain('- [ ] code stays')
   await ui.press({ key: 'raw' })
   expect(await drawn()).toContain('# Title')
   expect(await drawn()).toContain('- [ ] todo')
   await ui.press({ key: 'key-raw' })
-  expect(await drawn()).toContain('- ☐ todo')
+  expect(await drawn()).toMatch(/- +☐ todo/)
 })
 
 test('files Claude reads or writes are listed, newest first, and failed calls are not', async ($, on) => {
@@ -665,9 +970,9 @@ test('a long outline takes the page instead of nesting a second scroll box, and 
   const outline = await ui.find({ key: 'outline' })
   expect(outline?.props.overflowY).toBeUndefined()
   expect(await ui.find({ key: 'ol:24' })).toBeDefined()           // the 13th heading
-  expect(await ui.find({ type: 'Markdown', text: /text 3/ })).toBeUndefined()   // the page waits behind it
+  expect(await prose(ui, /text 3/)).toBeUndefined()   // the page waits behind it
   await ui.press({ key: 'outline' })
-  expect(await ui.find({ type: 'Markdown', text: /text 3/ })).toBeDefined()
+  expect(await prose(ui, /text 3/)).toBeDefined()
   asked.length = 0
   await ui.press({ key: 'find' })
   expect(asked).toEqual([true])
@@ -702,7 +1007,8 @@ test('replies, plain text, anchors, line targets and links are worked out right'
   expect(targetsIn('Edit docs/plan.md:12 and `a.md#setup`.')).toEqual([{ path: 'a.md', anchor: 'setup' }, { path: 'docs/plan.md', line: 12 }])
 })
 
-test("the reply view shows Claude's replies, steps between them and copies one as plain text", async ($, on) => {
+// The ⧉ text buttons are there with click to copy off.
+test("the reply view shows Claude's replies, steps between them and copies one as plain text", { options: { clickToCopy: false } }, async ($, on) => {
   const copied: string[] = []
   seat(on, {})
   on('session.messages', () => ({ value: MESSAGES }) as never)
@@ -875,6 +1181,13 @@ test('/view --help lists everything; an update shows its note once', async ($, o
   const help = JSON.stringify(await $.command.run({ command: 'view', args: '--help', ...typed }))
   for (const flag of ['--reply', '--memory', '--history', '--full', '--follow', '--questions', '--bookmark', '--close', 'outline']) expect(help).toContain(flag)
   expect(help).not.toContain('**')
+  // Click to copy, the setting that turns it off, and the buttons that come back then.
+  expect(help).toContain('a click on a paragraph, list item or quote copies it as plain text')
+  expect(help).toContain('Click to copy')
+  expect(help).toContain('⧉ text buttons come back')
+  expect(help).toContain('Tab walks the table cells and the click-to-copy blocks, Enter copies the one it is on')
+  expect(VERSION).toBe('0.10.0')
+  expect(toasts[0]).toContain('click any paragraph, list item or quote to copy it as plain text (turn off under Click to copy in the plugin\'s settings)')
 })
 
 test('paths under the home folder show from ~', () => {
@@ -949,11 +1262,11 @@ test('--history opens at the latest compaction, and ↑ earlier loads more', asy
     .toContain('Showing this session at the latest compaction (3 Dec 10:03), what compaction hid included, beside the chat.')
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await ui.find({ type: 'Text', text: /✂ Compacted · 3 Dec 10:03 \(auto\) · Claude's context went from 142k to 18k tokens/ })).toBeDefined()
-  expect(await ui.find({ type: 'Markdown', text: /after the cut/ })).toBeDefined()
-  expect(await ui.find({ type: 'Markdown', text: /earliest question/ })).toBeUndefined()
+  expect(await prose(ui, /after the cut/)).toBeDefined()
+  expect(await prose(ui, /earliest question/)).toBeUndefined()
   expect(String((await ui.find({ key: 'hist-earlier' }))?.props.label)).toMatch(/^↑ earlier \(\d+ B more\)$/)
   await ui.press({ key: 'hist-earlier' })
-  expect(await ui.find({ type: 'Markdown', text: /earliest question/ })).toBeDefined()
+  expect(await prose(ui, /earliest question/)).toBeDefined()
   expect(await ui.find({ key: 'hist-earlier' })).toBeUndefined()      // the whole file is read
   await ui.unmount()
 })
@@ -966,7 +1279,7 @@ test('a character split by a page edge is shown whole', async ($, on) => {
   await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
   await $.command.run({ command: 'view', args: '--history', ...typed })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ type: 'Markdown', text: /naïve/ }))?.text).toContain('> naïve café 🎉')
+  expect((await prose(ui, /naïve/))?.text).toContain('▎  naïve café 🎉')
   expect((await ui.find({ key: 'doc' }))?.text).not.toContain('�')
   await ui.unmount()
 })
@@ -979,7 +1292,7 @@ test('a line longer than a page is read whole', async ($, on) => {
   await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
   await $.command.run({ command: 'view', args: '--history', ...typed })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ type: 'Markdown', text: /finish/ }))?.text).toContain(`> ${long}`)
+  expect((await prose(ui, /finish/))?.text).toContain(`▎  ${long}`)
   await ui.unmount()
 })
 
@@ -992,10 +1305,10 @@ test('history continues into the parent file, and a loop stops', async ($, on) =
   await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
   await $.command.run({ command: 'view', args: '--history', ...typed })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await ui.find({ type: 'Markdown', text: /in the child/ })).toBeDefined()
+  expect(await prose(ui, /in the child/)).toBeDefined()
   await ui.press({ key: 'hist-earlier' })
-  expect(await ui.find({ type: 'Markdown', text: /from the parent file/ })).toBeDefined()
-  expect(await ui.find({ type: 'Markdown', text: /— continued from the session file before \(compacted\) —/ })).toBeDefined()
+  expect(await prose(ui, /from the parent file/)).toBeDefined()
+  expect(await prose(ui, /— continued from the session file before \(compacted\) —/)).toBeDefined()
   expect(await ui.find({ key: 'hist-earlier' })).toBeUndefined()      // done: s0 leads back to s1
   expect(reads).toEqual({ '/p/s1.jsonl': 1, '/p/s0.jsonl': 1 })
   await ui.unmount()
@@ -1006,7 +1319,7 @@ test('a missing parent says so', async ($, on) => {
   await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
   await $.command.run({ command: 'view', args: '--history', ...typed })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await ui.find({ type: 'Markdown', text: /still here/ })).toBeDefined()
+  expect(await prose(ui, /still here/)).toBeDefined()
   expect((await ui.find({ type: 'Text', text: /no longer exists/ }))?.text)
     .toBe("The earlier part of this session was in a file that no longer exists (Claude Code's cleanup may have deleted it).")
   expect(await ui.find({ key: 'hist-earlier' })).toBeUndefined()
@@ -1030,8 +1343,10 @@ test('a forked session links to the one it came from', async ($, on) => {
   await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
   expect(JSON.stringify(await $.command.run({ command: 'view', args: '--history', ...typed }))).toContain('at its end')
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ type: 'Markdown', text: /forked from/ }))?.text).toBe('[↖ forked from "Cart fix"](claude:session:s0)')
-  expect(await ui.find({ type: 'Markdown', text: /parent/ })).toBeUndefined()
+  expect((await prose(ui, /forked from/))?.text).toBe('↖ forked from "Cart fix"')
+  // The link's label, underlined; the ↗ under it opens the session.
+  expect((await ui.findAll({ type: 'Text', text: /forked from/ })).some(t => t.props.underline === true)).toBe(true)
+  expect(await prose(ui, /parent/)).toBeUndefined()
   await ui.unmount()
 })
 
@@ -1048,9 +1363,9 @@ test('two presses of ↑ earlier at once still read the parent file', async ($, 
   await $.command.run({ command: 'view', args: '--history', ...typed })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   await Promise.all([ui.press({ key: 'hist-earlier' }), ui.press({ key: 'hist-earlier' })])
-  expect(await ui.find({ type: 'Markdown', text: /from the parent file/ })).toBeDefined()
-  expect((await ui.findAll({ type: 'Markdown', text: /earliest in the child/ })).length).toBe(1)
-  expect(await ui.find({ type: 'Markdown', text: /continued from the session file before \(cleared\)/ })).toBeDefined()
+  expect(await prose(ui, /from the parent file/)).toBeDefined()
+  expect((await ui.findAll({ type: 'Button', text: /earliest in the child/ })).length).toBe(1)
+  expect(await prose(ui, /continued from the session file before \(cleared\)/)).toBeDefined()
   expect(reads).toEqual({ '/p/s1.jsonl': 2, '/p/s0.jsonl': 1 })
   await ui.unmount()
 })
@@ -1065,12 +1380,12 @@ test('a failed read says so and stops', async ($, on) => {
   // A stub that throws is skipped, so the host's own refusal is the reason given.
   expect((await ui.find({ type: 'Text', text: /Couldn't read/ }))?.text).toMatch(/^Couldn't read further back: \S.*fs\.read/)
   expect(await ui.find({ key: 'hist-earlier' })).toBeUndefined()
-  expect(await ui.find({ type: 'Markdown', text: /after the cut/ })).toBeDefined()
+  expect(await prose(ui, /after the cut/)).toBeDefined()
   // Failing on the first view: the command still answers, and the pane says why.
   options.page = undefined
   expect(JSON.stringify(await $.command.run({ command: 'view', args: '--history', ...typed }))).toContain('at its end')
   expect((await ui.find({ type: 'Text', text: /Couldn't read/ }))?.text).toMatch(/^Couldn't read further back: \S/)
-  expect(await ui.find({ type: 'Markdown', text: /after the cut/ })).toBeUndefined()
+  expect(await prose(ui, /after the cut/)).toBeUndefined()
   await ui.unmount()
 })
 
@@ -1081,9 +1396,9 @@ test('a line too large to read is skipped with a note', async ($, on) => {
   await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
   await $.command.run({ command: 'view', args: '--history', ...typed })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await ui.find({ type: 'Markdown', text: /after big/ })).toBeDefined()
-  expect(await ui.find({ type: 'Markdown', text: /first prompt/ })).toBeDefined()   // the walk went on past it
-  expect(await ui.find({ type: 'Markdown', text: /yyyy/ })).toBeUndefined()
+  expect(await prose(ui, /after big/)).toBeDefined()
+  expect(await prose(ui, /first prompt/)).toBeDefined()   // the walk went on past it
+  expect(await prose(ui, /yyyy/)).toBeUndefined()
   expect((await ui.find({ type: 'Text', text: /too large to show/ }))?.text).toBe('One entry too large to show was skipped.')
   await ui.unmount()
 })
@@ -1102,8 +1417,8 @@ test('a lineage list continues into the nearest ancestor, not the oldest', async
   await $.command.run({ command: 'view', args: '--history', ...typed })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   await ui.press({ key: 'hist-earlier' })
-  expect(await ui.find({ type: 'Markdown', text: /from the nearest file/ })).toBeDefined()
-  expect(await ui.find({ type: 'Markdown', text: /from the oldest file/ })).toBeUndefined()
+  expect(await prose(ui, /from the nearest file/)).toBeDefined()
+  expect(await prose(ui, /from the oldest file/)).toBeUndefined()
   expect(Object.keys(reads)).not.toContain('/p/s0.jsonl')
   await ui.unmount()
 })
@@ -1120,8 +1435,8 @@ test('an earlier part missing from the file before stops after a budget, with a 
   await ui.press({ key: 'hist-earlier' })
   expect((await ui.find({ type: 'Text', text: /could not be found/ }))?.text).toBe('The earlier part could not be found in the file before.')
   expect(await ui.find({ key: 'hist-earlier' })).toBeUndefined()
-  expect(await ui.find({ type: 'Markdown', text: /continued from the session file before/ })).toBeUndefined()
-  expect(await ui.find({ type: 'Markdown', text: /in the child/ })).toBeDefined()
+  expect(await prose(ui, /continued from the session file before/)).toBeUndefined()
+  expect(await prose(ui, /in the child/)).toBeDefined()
   // 16 pages of 400 bytes, not the whole 20 KB file.
   expect(reads['/p/s0.jsonl']).toBeGreaterThan(10)
   expect(reads['/p/s0.jsonl']).toBeLessThanOrEqual(18)
@@ -1135,9 +1450,9 @@ test('a press of ↑ earlier that finds nothing on the first page keeps reading'
   await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
   await $.command.run({ command: 'view', args: '--history', ...typed })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await ui.find({ type: 'Markdown', text: /the oldest words/ })).toBeUndefined()
+  expect(await prose(ui, /the oldest words/)).toBeUndefined()
   await ui.press({ key: 'hist-earlier' })
-  expect(await ui.find({ type: 'Markdown', text: /the oldest words/ })).toBeDefined()
+  expect(await prose(ui, /the oldest words/)).toBeDefined()
   await ui.unmount()
 })
 
@@ -1174,9 +1489,9 @@ test('a page finds its first line start from a small window of bytes', async ($,
   await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
   await $.command.run({ command: 'view', args: '--history', ...typed })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await ui.find({ type: 'Markdown', text: /last reply/ })).toBeDefined()
-  expect(await ui.find({ type: 'Markdown', text: /first words/ })).toBeDefined()
-  expect((await ui.find({ type: 'Markdown', text: /big end/ }))?.text).toContain('> big start y')
+  expect(await prose(ui, /last reply/)).toBeDefined()
+  expect(await prose(ui, /first words/)).toBeDefined()
+  expect((await prose(ui, /big end/))?.text).toContain('▎  big start y')
   expect(bytes[0]).toBe(64 * 1024)
   expect(Math.max(...bytes)).toBeLessThan(page)
   await ui.unmount()
@@ -1252,6 +1567,33 @@ test("put back keeps a reply's own quote lines", async ($, on) => {
   await ui.unmount()
 })
 
+test('a history page copies a prompt by a click, and its headings are not blocks', async ($, on) => {
+  const copied: string[] = []
+  on('ui.copy', (_, e) => { copied.push(e.text); return { value: { isCopied: true } } })
+  const { ui, filled } = await putBack($, on, jsonl(Pr('u1', null, 'why is the **sky** blue', 1), Re('a1', 'u1', 'Because of scattering.\n\n- short waves', 2)))
+  const keys = await blockKeys(ui)
+  expect(keys.length).toBeGreaterThanOrEqual(3)
+  const prompt = (await ui.findAll({ type: 'Button' })).find((b: { key?: string; text: string }) => (b.key ?? '').startsWith('blk:') && b.text.includes('sky'))
+  expect(prompt).toBeDefined()
+  await ui.press({ key: prompt!.key! })
+  expect(copied).toEqual(['why is the sky blue'])
+  // The "## You · …" heading keeps its buttons and is no block; ⧉ text is gone.
+  expect((await ui.findAll({ type: 'Button' })).filter((b: { key?: string }) => (b.key ?? '').startsWith('sec-text:'))).toEqual([])
+  expect(await ui.find({ key: 'sec-copy:1' })).toBeDefined()
+  expect(keys.some(k => k.startsWith('blk:1:'))).toBe(false)
+  await ui.press({ key: 'sec-back:1' })
+  expect(filled[0]).toContain('why is the **sky** blue')
+  await ui.unmount()
+})
+
+test('a history prompt containing a fenced code block is drawn as code with its indentation', async ($, on) => {
+  const { ui } = await putBack($, on, jsonl(Pr('u1', null, 'look:\n```\n  File "a.py", line 3\n```\ncan you fix it?', 1), Re('a1', 'u1', 'Yes.', 2)))
+  expect((await ui.find({ type: 'Markdown', text: /File "a.py"/ }))?.text).toContain('> ```\n>   File "a.py", line 3\n> ```')
+  expect((await ui.findAll({ type: 'Button', text: /File "a.py"/ })).filter((b: { key?: string }) => (b.key ?? '').startsWith('blk:'))).toEqual([])
+  expect((await blockKeys(ui)).length).toBeGreaterThan(0)   // the reply still is one
+  await ui.unmount()
+})
+
 // /view --sessions: the project's sessions with the days left before cleanup.
 const sessionsSetup = (on: On, files: Record<string, string>, mtimes: Record<string, number>, days?: number) => {
   const list = [
@@ -1278,7 +1620,7 @@ test('/view --sessions lists sessions and opens one', async ($, on) => {
   expect((await ui.find({ type: 'Text', text: /cleanupPeriodDays/ }))?.text).toContain('now 30, the default')
   expect((await ui.find({ type: 'Text', text: /this one prompt/ }))?.text).toContain('(this one)')
   await ui.press({ key: 'sess:s2' })
-  expect((await ui.find({ type: 'Markdown', text: /the other prompt/ }))?.text).toContain('the other prompt')
+  expect((await prose(ui, /the other prompt/))?.text).toContain('the other prompt')
   await ui.unmount()
 })
 
@@ -1341,7 +1683,7 @@ test('tool lines in the history show home paths from ~', async ($, on) => {
   await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
   await $.command.run({ command: 'view', args: '--history', ...typed })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  const text = (await ui.find({ type: 'Markdown', text: /● Read/ }))?.text ?? ''
+  const text = (await prose(ui, /● Read/))?.text ?? ''
   expect(text).toContain('● Read(~/code/README.md)')
   expect(text).toContain('● Bash(W=~/x && cat ~/y /h/meme/z)')
   await ui.unmount()
@@ -1369,7 +1711,7 @@ test('a fork link opens its session, and an odd id in the file is no link', asyn
   await $.command.run({ command: 'view', args: '--history', ...typed })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   await ui.press({ key: 'link:0:0' })
-  expect((await ui.find({ type: 'Markdown', text: /the original prompt/ }))?.text).toContain('the original prompt')
+  expect((await prose(ui, /the original prompt/))?.text).toContain('the original prompt')
   await ui.unmount()
   expect(Object.keys(reads).some(p => p.includes('..'))).toBe(false)
 })
@@ -1382,8 +1724,8 @@ test('a fork from an odd id in the file is not followed', async ($, on) => {
   await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
   await $.command.run({ command: 'view', args: '--history', ...typed })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await ui.find({ type: 'Markdown', text: /forked from/ })).toBeUndefined()
-  expect(await ui.find({ type: 'Markdown', text: /sneaky/ })).toBeDefined()
+  expect(await prose(ui, /forked from/)).toBeUndefined()
+  expect(await prose(ui, /sneaky/)).toBeDefined()
   await ui.unmount()
   expect(Object.keys(reads)).toEqual(['/p/s2.jsonl'])
 })
