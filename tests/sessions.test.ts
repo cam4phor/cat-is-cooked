@@ -41,3 +41,15 @@ test('metaFrom falls back to the first prompt', async () => {
   expect(m.end).toBe(t2)
   expect(metaFrom(head, J({ type: 'ai-title', aiTitle: 'AI' }) + '\n' + J({ type: 'custom-title', customTitle: 'Mine' })).title).toBe('Mine')
 })
+
+test('the first-prompt title skips what the person did not type, and keeps whole characters', async () => {
+  const J = JSON.stringify
+  const head = [
+    J({ type: 'user', origin: { kind: 'task-notification' }, message: { content: '<task-notification>done</task-notification>' } }),
+    J({ type: 'user', message: { content: '<local-command-stdout>Bye</local-command-stdout>' } }),
+    J({ type: 'user', message: { content: '<command-name>/exit</command-name>\n<command-message>exit</command-message>\n<command-args></command-args>' } }),
+  ].join('\n')
+  expect(metaFrom(head, '').firstPrompt).toBe('/exit')
+  const emoji = J({ type: 'user', message: { content: [{ type: 'text', text: `${'x'.repeat(59)}🎉 more` }, { type: 'image' }] } })
+  expect(metaFrom(emoji, '').firstPrompt).toBe(`${'x'.repeat(59)}🎉`)
+})

@@ -36,10 +36,121 @@ test('parseLines reads parents, title and leaf', () => {
     L({ type: 'ai-title', aiTitle: 'AI2' }),
     L({ type: 'user', uuid: 'u1', message: { content: 'hi' }, timestamp: T(1) }),
     L({ type: 'last-prompt', leafUuid: 'u1' }),
+    L({ type: 'assistant', uuid: 'a1', parentUuid: 'u1', message: { content: [{ type: 'text', text: 'hello' }] }, timestamp: T(2) }),
   ].join('\n'), 'self')
   expect(p.parents).toEqual([{ id: 'p1', via: 'fork' }, { id: 'p2', via: 'compact' }])
   expect(p.title).toBe('Mine')
-  expect(p.leaf).toBe('u1')
+  expect(p.leaf).toBe('a1')   // where the path ends, not where last-prompt points
+})
+
+test('the walk starts at the last main-path entry, so a reply written after last-prompt shows', () => {
+  const lines = [
+    L({ type: 'user', uuid: 'u1', parentUuid: null, timestamp: T(1), message: { content: 'read three files, reply ok' } }),
+    L({ type: 'assistant', uuid: 'a1', parentUuid: 'u1', timestamp: T(2), message: { content: [{ type: 'tool_use', name: 'Read', input: { file_path: 'a.md' } }] } }),
+    L({ type: 'user', uuid: 't1', parentUuid: 'a1', timestamp: T(2), message: { content: [{ type: 'tool_result', content: 'x' }] } }),
+    L({ type: 'last-prompt', leafUuid: 'u1' }),
+    L({ type: 'attachment', uuid: 'at1', parentUuid: 't1', timestamp: T(3) }),
+    L({ type: 'assistant', uuid: 'a2', parentUuid: 'at1', timestamp: T(3), message: { content: [{ type: 'text', text: 'ok' }] } }),
+    L({ type: 'system', subtype: 'turn_duration', uuid: 'd1', parentUuid: 'a2', timestamp: T(3) }),
+    L({ type: 'assistant', uuid: 's1', parentUuid: 'd1', isSidechain: true, timestamp: T(4), message: { content: [{ type: 'text', text: 'sub' }] } }),
+    L({ type: 'last-prompt', leafUuid: 'u1' }),
+  ]
+  const p = parseLines(lines.join('\n'), 'self')
+  expect(p.leaf).toBe('d1')
+  const { shown } = walkBack(p.nodes, p.leaf)
+  expect(shown.map(t => t.uuid)).toEqual(['u1', 'a1', 'a2'])
+  expect(historyMarkdown(shown, [], 0)).toContain('ok')
+})
+
+const user = (uuid: string, content: unknown, extra: Record<string, unknown> = {}) =>
+  L({ type: 'user', uuid, parentUuid: null, timestamp: T(1), message: { role: 'user', content }, ...extra })
+const promptsOf = (...lines: string[]) =>
+  parseLines(lines.join('\n'), 'self').nodes.flatMap(n => (n.turn?.kind === 'prompt' ? [n.turn.text] : []))
+
+test('only what the person typed is a prompt: notifications and command output are not', () => {
+  expect(promptsOf(
+    user('n1', '<task-notification>\n<task-id>x</task-id>\n</task-notification>', { origin: { kind: 'task-notification' } }),
+    user('n2', 'from a peer', { origin: { kind: 'peer' } }),
+    user('h1', 'typed by hand', { origin: { kind: 'human' } }),
+    user('c1', '<command-name>/model</command-name>\n            <command-message>model</command-message>\n            <command-args>sonnet</command-args>'),
+    user('c2', '<command-message>exit</command-message>\n<command-name>/exit</command-name>\n<command-args></command-args>', { origin: { kind: 'human' } }),
+    user('b1', '<bash-input>ls -la</bash-input>'),
+    user('b2', '<bash-stdout>a\nb</bash-stdout><bash-stderr></bash-stderr>'),
+    user('b3', '<bash-stderr>oops</bash-stderr>'),
+    user('o1', '<local-command-stdout>Set model to sonnet</local-command-stdout>'),
+    user('m1', 'mentions <command-name>/x</command-name> mid-sentence'),
+  )).toEqual(['typed by hand', '/model sonnet', '/exit', '! ls -la', 'mentions <command-name>/x</command-name> mid-sentence'])
+})
+
+test('a prompt with an image keeps its text and marks the image', () => {
+  expect(promptsOf(
+    user('i1', [{ type: 'text', text: 'look at this' }, { type: 'image', source: {} }], { origin: { kind: 'human' } }),
+    user('i2', [{ type: 'image', source: {} }, { type: 'image', source: {} }, { type: 'text', text: 'and these' }]),
+    user('t1', [{ type: 'tool_result', content: 'x' }, { type: 'text', text: 'not a prompt' }]),
+    user('r1', [{ type: 'text', text: '[Request interrupted by user for tool use]' }]),
+  )).toEqual(['look at this\n\n[image]', 'and these\n\n[image] [image]'])
+})
+
+test("Claude's own headings sit below the history's, and code is left alone", () => {
+  const reply = '# Plan\n\nintro\n\n## Steps\n\n```sh\n# a comment\n## another\n```\n\n~~~\n# tilde fence\n~~~\n\n#### Four\n\n###### Six'
+  const md = historyMarkdown([
+    { kind: 'prompt', uuid: 'p', at: T(1), text: 'go' },
+    { kind: 'reply', uuid: 'r', at: T(2), text: reply, tools: [] },
+  ], [], 0)
+  expect(md).toContain('\n### Plan\n')
+  expect(md).toContain('\n#### Steps\n')
+  expect(md).toContain('```sh\n# a comment\n## another\n```')
+  expect(md).toContain('~~~\n# tilde fence\n~~~')
+  expect(md).toContain('\n###### Four\n')
+  expect(md).toContain('\n###### Six')
+  // Outside the code, the only top two levels are the history's own.
+  const outside = md.replace(/```[\s\S]*?```|~~~[\s\S]*?~~~/g, '')
+  expect(outside.split('\n').filter(l => /^#{1,2} /.test(l)).every(l => /^# \d+ \w{3}$|^## You · /.test(l))).toBe(true)
+})
+
+const toolsOf = (...blocks: unknown[]) => {
+  const p = parseLines(L({ type: 'assistant', uuid: 'a', timestamp: T(1), message: { content: blocks } }), 'self')
+  return (p.nodes[0]?.turn as Extract<Turn, { kind: 'reply' }>).tools
+}
+
+test('a tool line names what the call is about, or has no parens', () => {
+  expect(toolsOf(
+    { type: 'tool_use', name: 'Agent', input: { description: 'Find the bug', prompt: 'a long brief '.repeat(20), subagent_type: 'general-purpose' } },
+    { type: 'tool_use', name: 'SendMessage', input: { to: 'reviewer', message: 'a long message '.repeat(20), summary: 'status' } },
+    { type: 'tool_use', name: 'SendMessage', input: { to: 'reviewer', message: 'm', summary: 'a summary far too long to sit in a tool line at all' } },
+    { type: 'tool_use', name: 'Custom', input: { n: 5, long: 'z'.repeat(200), mode: 'fast' } },
+    { type: 'tool_use', name: 'TodoWrite', input: { todos: [{ content: 'x' }] } },
+    { type: 'tool_use', name: 'Bash', input: { command: 'npm test', description: 'Run tests' } },
+  )).toEqual(['Agent(Find the bug)', 'SendMessage(reviewer · status)', 'SendMessage(reviewer)', 'Custom(fast)', 'TodoWrite', 'Bash(npm test)'])
+})
+
+test('a rewind from a turn-less entry is marked where the earlier attempt branched off', () => {
+  const lines = [
+    L({ type: 'user', uuid: 'p1', parentUuid: null, timestamp: T(1), message: { content: 'first' } }),
+    L({ type: 'assistant', uuid: 'r1', parentUuid: 'p1', timestamp: T(2), message: { content: [{ type: 'text', text: 'one' }] } }),
+    L({ type: 'system', subtype: 'turn_duration', uuid: 'd1', parentUuid: 'r1', timestamp: T(2) }),
+    L({ type: 'user', uuid: 'x1', parentUuid: 'd1', timestamp: T(3), message: { content: 'abandoned' } }),
+    L({ type: 'assistant', uuid: 'xr', parentUuid: 'x1', timestamp: T(3), message: { content: [{ type: 'text', text: 'gone' }] } }),
+    L({ type: 'user', uuid: 'p2', parentUuid: 'd1', timestamp: T(4), message: { content: 'second' } }),
+    L({ type: 'assistant', uuid: 'r2', parentUuid: 'p2', timestamp: T(5), message: { content: [{ type: 'text', text: 'two' }] } }),
+  ]
+  const p = parseLines(lines.join('\n'), 'self')
+  const w = walkBack(p.nodes, p.leaf)
+  expect(w.rewoundAt).toEqual(['d1'])
+  const md = historyMarkdown(w.shown, w.rewoundAt, 0)
+  const mark = md.indexOf('↺ rewound here')
+  expect(mark).toBeGreaterThan(md.indexOf('one'))
+  expect(mark).toBeLessThan(md.search(/## You · \d\d:\d\d · second/))
+  expect(md).not.toContain('abandoned')
+})
+
+test('a cut heading never splits a character', () => {
+  const text = `${'a'.repeat(49)}🎉 and more`
+  const md = historyMarkdown([{ kind: 'prompt', uuid: 'p', at: T(1), text }], [], 0)
+  const heading = md.split('\n').find(l => l.startsWith('## You'))!
+  expect(heading.endsWith(`${'a'.repeat(49)}🎉`)).toBe(true)
+  const long = toolsOf({ type: 'tool_use', name: 'Bash', input: { command: `${'b'.repeat(59)}🎉 tail` } })[0]!
+  expect(historyMarkdown([{ kind: 'reply', uuid: 'r', at: T(1), text: '', tools: [long] }], [], 0)).toContain(`Bash(${'b'.repeat(59)}🎉)`)
 })
 
 const prompt = (uuid: string, parent?: string): Node => ({ uuid, parent, turn: { kind: 'prompt', uuid, at: T(1), text: uuid } })

@@ -1,7 +1,7 @@
 // The project's sessions as a list: title, date, size and the days left before Claude Code's
 // cleanup deletes each. Pure: file contents and times in, rows out. No I/O.
 
-import { dayOf, isSessionId } from './transcript'
+import { cutChars, dayOf, isSessionId, typedPrompt } from './transcript'
 
 export { isSessionId }
 
@@ -37,9 +37,9 @@ export function metaFrom(head: string, tail: string): { title?: string; firstPro
       else if (e.type === 'ai-title' && str(e.aiTitle)) ai = e.aiTitle
       const at = str(e.timestamp)
       if (at && !isNaN(Date.parse(at))) { start ??= at; end = at }
-      if (!firstPrompt && e.type === 'user' && !e.isMeta && !e.isSidechain && !e.isCompactSummary && typeof e.message?.content === 'string') {
-        const p = oneLine(e.message.content)
-        if (p) firstPrompt = p.slice(0, 60)
+      if (!firstPrompt) {
+        const p = oneLine(typedPrompt(e) ?? '')
+        if (p) firstPrompt = cutChars(p, 60)
       }
     }
   }
