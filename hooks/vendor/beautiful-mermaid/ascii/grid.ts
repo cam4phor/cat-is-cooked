@@ -638,5 +638,7 @@ function getChildren(graph: AsciiGraph, node: AsciiNode): AsciiNode[] {
     index = { length: graph.edges.length, byName }
     childIndex.set(graph.edges, index)
   }
-  return (index.byName.get(node.name) ?? []).slice()
+  const children = index.byName.get(node.name) ?? []
+  spendWork(children.length) // claude-file-viewer edit: work budget (the copy below, per call)
+  return children.slice()
 }

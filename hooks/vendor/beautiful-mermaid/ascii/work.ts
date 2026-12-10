@@ -19,7 +19,9 @@
 //     WRITE_COST (~65 ns);
 //   - a Map entry in a repeated layout scan: MAP_STEP_COST (~275 ns), a
 //     subgraph scanned for a node: SUBGRAPH_SCAN_COST (~100 ns), and an array
-//     element or step: 1.
+//     element or step: 1;
+//   - a flowchart edge: EDGE_COST when parsed, BUNDLE_EDGE_COST when grouped
+//     into bundles, and JUNCTION_NODE_COST per node a junction is placed among.
 // A NaN charge, and a loop that stops advancing (noProgress), also throw.
 //
 // Whole diagrams then cost 0.85–1.13 times the plan's large diagram's time
@@ -28,7 +30,7 @@
 // Tests check the cliffs in units, which are deterministic. Everyday
 // diagrams use far less: a 60-node chain about 4.0M units, a 100-node chain
 // 10.9M, 120 ER entities 9.7M. The plan's large diagram (a 120-node chain
-// with 50 cross edges) needs 36.38M, 83.6% of the limit.
+// with 50 cross edges) needs 36.42M, 83.7% of the limit.
 // ============================================================================
 
 /** Units per render, or per withWorkBudget call. */
@@ -49,6 +51,12 @@ export const MERGE_CELL_COST = 1
 export const WRITE_COST = 7
 /** Units charged per subgraph scanned for a node, on top of one per node in it (~100 ns a subgraph). */
 export const SUBGRAPH_SCAN_COST = 10
+/** Units charged per edge the flowchart parser emits (~0.35 µs to parse and convert it): `A & B --> C & D` makes 4, and 1 KB of `&` groups makes 62,001. */
+export const EDGE_COST = 100
+/** Units charged per edge when TD edges are grouped into bundles (~0.9 µs: two groupings, the subgraph checks, the marking). */
+export const BUNDLE_EDGE_COST = 100
+/** Units charged per node a bundle's junction is placed among (~0.4 µs: four min/max spreads and a map). */
+export const JUNCTION_NODE_COST = 50
 export const WORK_LIMIT_MESSAGE = 'mermaid: work limit'
 
 let left = WORK_LIMIT

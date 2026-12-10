@@ -17,6 +17,7 @@ import type {
 import { Up, Down, Left, Right, Middle, gridKey, gridCoordEquals } from './types'
 import { getPath, mergePath } from './pathfinder'
 import { getNodeSubgraph } from './grid'
+import { BUNDLE_EDGE_COST, JUNCTION_NODE_COST, spendWork } from './work' // claude-file-viewer edit: work budget
 
 // ============================================================================
 // Bundle analysis
@@ -43,6 +44,7 @@ export function analyzeEdgeBundles(graph: AsciiGraph): EdgeBundle[] {
   if (graph.config.graphDirection !== 'TD') {
     return []
   }
+  spendWork(graph.edges.length * BUNDLE_EDGE_COST) // claude-file-viewer edit: work budget (every edge grouped, checked and marked)
   const bundles: EdgeBundle[] = []
   const bundledEdges = new Set<AsciiEdge>()
 
@@ -186,6 +188,7 @@ export function calculateJunctionPoint(
   bundle: EdgeBundle,
 ): GridCoord {
   const dir = graph.config.graphDirection
+  spendWork(bundle.otherNodes.length * JUNCTION_NODE_COST) // claude-file-viewer edit: work budget (the spreads below)
   const sharedCoord = bundle.sharedNode.gridCoord!
   const otherCoords = bundle.otherNodes.map(n => n.gridCoord!)
 

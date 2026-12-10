@@ -1,6 +1,6 @@
 import type { MermaidGraph, MermaidNode, MermaidEdge, MermaidSubgraph, Direction, NodeShape, EdgeStyle } from './types'
 import { normalizeBrTags } from './multiline-utils'
-import { spendWork } from './ascii/work' // claude-file-viewer edit: work budget
+import { EDGE_COST, spendWork } from './ascii/work' // claude-file-viewer edit: work budget
 
 // ============================================================================
 // Mermaid parser — flowcharts and state diagrams
@@ -503,6 +503,7 @@ function parseEdgeLine(
     // Emit Cartesian product of edges: every source × every target
     for (const sourceId of prevGroupIds) {
       for (const targetId of nextGroup.ids) {
+        spendWork(EDGE_COST) // claude-file-viewer edit: work budget (an edge the layout will carry)
         graph.edges.push({
           source: sourceId,
           target: targetId,

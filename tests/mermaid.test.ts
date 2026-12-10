@@ -175,7 +175,7 @@ const reference = () => {
   }
   return referenceNs
 }
-/** The shape's time per unit, as a multiple of the reference's. Within 2× means WORK_LIMIT bounds its time as it bounds the reference's. */
+/** The shape's time per unit, as a multiple of the reference's. Within 1.5× means WORK_LIMIT bounds its time as it bounds the reference's. */
 const perUnit = (m: { units: number; ms: number }) => Math.round((10 * (m.ms * 1e6) / m.units) / reference()) / 10
 
 // The costliest shapes at the work limit's cliff: `under` is the largest size within WORK_LIMIT (98–100% of it at
@@ -190,7 +190,7 @@ const NEAR_LIMIT: [string, (n: number) => string, number][] = [
   ['a chain of subgraphs', n => ['flowchart TD', ...Array.from({ length: n }, (_, i) => `  subgraph S${i}\n    A${i} --> B${i}\n  end`),
     ...Array.from({ length: n - 1 }, (_, i) => `  B${i} --> A${i + 1}`)].join('\n'), 66],
   ['a stack of nested subgraphs', n => ['flowchart TD', ...Array.from({ length: n }, (_, i) => `  subgraph S${i}`), '  A --> B', ...Array.from({ length: n }, () => '  end')].join('\n'), 59],
-  ['a state chain', n => ['stateDiagram-v2', '  [*] --> S0', ...Array.from({ length: n - 1 }, (_, i) => `  S${i} --> S${i + 1}`), `  S${n - 1} --> [*]`].join('\n'), 187],
+  ['a state chain', n => ['stateDiagram-v2', '  [*] --> S0', ...Array.from({ length: n - 1 }, (_, i) => `  S${i} --> S${i + 1}`), `  S${n - 1} --> [*]`].join('\n'), 186],
   ['a chain with cross edges', n => [chain(120), ...Array.from({ length: n }, (_, i) => `  N${i % 80} --> N${(i % 80) + 40}`)].join('\n'), 88],
   ['a flowchart fan-out', n => ['flowchart TD', ...Array.from({ length: n }, (_, i) => `  R --> C${i}`)].join('\n'), 106],
   ['a flowchart fan-in', n => ['flowchart TD', ...Array.from({ length: n }, (_, i) => `  C${i} --> R`)].join('\n'), 115],
@@ -201,8 +201,8 @@ for (const [name, gen, under] of NEAR_LIMIT) {
     const b = measure(gen(under + 1))
     expect(`${name} ${under}: ${a.over ? 'over' : 'within'} the limit, ${b.over ? 'over' : 'within'} at ${under + 1}`)
       .toBe(`${name} ${under}: within the limit, over at ${under + 1}`)
-    expect(`${name}: ${Math.max(perUnit(a), perUnit(b)) <= 2 ? 'within 2×' : `${Math.max(perUnit(a), perUnit(b))}×`} the reference's time per unit`)
-      .toBe(`${name}: within 2× the reference's time per unit`)
+    expect(`${name}: ${Math.max(perUnit(a), perUnit(b)) <= 1.5 ? 'within 1.5×' : `${Math.max(perUnit(a), perUnit(b))}×`} the reference's time per unit`)
+      .toBe(`${name}: within 1.5× the reference's time per unit`)
   })
 }
 
@@ -215,13 +215,15 @@ const PAST_LIMIT: [string, string][] = [
   ['600 subgraphs', 'flowchart TD\n' + Array.from({ length: 600 }, (_, i) => `subgraph s${i}\nx${i}\nend`).join('\n')],
   ['a chain declared in reverse', 'flowchart TD\n' + Array.from({ length: 900 }, (_, i) => id(900 - i)).join('\n') + '\n' +
     Array.from({ length: 899 }, (_, i) => `${id(i)}-->${id(i + 1)}`).join('\n')],
+  // 4 KB that the parser expands to 248,004 edges (249 × 249 a line).
+  ['four lines of 249 & 249 groups', 'flowchart TD\n' + Array.from({ length: 4 }, () => Array(249).fill('a').join('&') + ' --> ' + Array(249).fill('b').join('&')).join('\n')],
 ]
 for (const [name, src] of PAST_LIMIT) {
   test(`${name} is too big, and the budget counts its time`, { timeoutMs: 15000 }, () => {
     expect(src.length).toBeLessThanOrEqual(MERMAID_MAX)
     const m = measure(src)
-    expect(`${name}: ${m.over ? 'over' : 'within'} the limit, ${perUnit(m) <= 2 ? 'within 2×' : `${perUnit(m)}×`} the reference's time per unit`)
-      .toBe(`${name}: over the limit, within 2× the reference's time per unit`)
+    expect(`${name}: ${m.over ? 'over' : 'within'} the limit, ${perUnit(m) <= 1.5 ? 'within 1.5×' : `${perUnit(m)}×`} the reference's time per unit`)
+      .toBe(`${name}: over the limit, within 1.5× the reference's time per unit`)
     expect(drawMermaid(src, 80)).toEqual({ ok: false, kind: src.startsWith('state') ? 'stateDiagram-v2' : 'flowchart', reason: 'too big to draw' })
   })
 }
