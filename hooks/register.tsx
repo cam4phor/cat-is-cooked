@@ -780,8 +780,21 @@ async function copyText($: EngineInterface, text: string, surface: RenderSurface
 // A part of the history goes into the prompt: as text when short, else as a file in the
 // session's scratchpad (or the temp folder) that the prompt points at. Never sent.
 export const PUT_BACK_INLINE = 4000
+// Takes off only the "> " the history put on a prompt's lines: the run of quoted lines after
+// a "## You ·" heading. A reply's own blockquotes and code lines stay as written.
+export const unquotePrompts = (source: string): string => {
+  let state: 'none' | 'waiting' | 'inside' = 'none'
+  return source.split('\n').map(line => {
+    if (/^## You · /.test(line)) { state = 'waiting'; return line }
+    if (state === 'none') return line
+    if (line.startsWith('>')) { state = 'inside'; return line.replace(/^> ?/, '') }
+    if (state === 'inside') { state = 'none'; return line }
+    if (line.trim() !== '' && line !== "*kept in Claude's memory*") state = 'none'
+    return line
+  }).join('\n')
+}
 async function putBack($: EngineInterface, source: string): Promise<void> {
-  const text = source.replace(/^> ?/gm, '')
+  const text = unquotePrompts(source)
   const toast = (said: string) => { try { $.ui.toast(clean(said)) } catch { /* nothing to tell */ } }
   const fill = (what: string) => $.prompt.fill({ text: what, mode: 'insert' }).catch(() => ({ isFilled: false }))
   if (Array.from(text).length <= PUT_BACK_INLINE) {

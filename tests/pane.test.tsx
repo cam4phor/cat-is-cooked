@@ -1130,3 +1130,15 @@ test('put back is not offered on ordinary files', async ($, on) => {
   expect(await ui.find({ key: 'sec-back:2' })).toBeUndefined()
   await ui.unmount()
 })
+
+test("put back keeps a reply's own quote lines", async ($, on) => {
+  const reply = 'Here:\n\n> quoted line\n\n```\n> in code\n```'
+  const { ui, filled } = await putBack($, on, jsonl(Pr('u1', null, 'line one\n\n> mine\nline three', 1), Re('a1', 'u1', reply, 2)))
+  await ui.press({ key: 'sec-back:1' })
+  expect(filled).toHaveLength(1)
+  expect(filled[0]).toContain('\n\nline one\n\n> mine\nline three\n\n')   // prompt unquoted once, blank line kept
+  expect(filled[0]).not.toContain('> line one')
+  expect(filled[0]).toContain('\n\n> quoted line\n\n')
+  expect(filled[0]).toContain('```\n> in code\n```')
+  await ui.unmount()
+})
