@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { compactHeading, historyMarkdown, parseLines, walkBack } from '../hooks/transcript'
+import { compactHeading, historyMarkdown, parseLines, tildeAll, walkBack } from '../hooks/transcript'
 import type { Node, Turn } from '../hooks/transcript'
 
 const L = (o: unknown) => JSON.stringify(o)
@@ -236,4 +236,11 @@ test('a head after the boundary keeps the cut at the boundary', () => {
   expect(md.indexOf('first')).toBeLessThan(md.indexOf('✂ Compacted'))
   expect(md.indexOf('✂ Compacted')).toBeLessThan(md.indexOf('after'))
   expect(md).not.toContain("kept in Claude's memory")
+})
+
+test('tool lines write home paths from ~, every one, and only whole ones', () => {
+  const md = historyMarkdown([{ kind: 'reply', uuid: 'r', at: T(1), text: '', tools: ['Bash(W=/h/me/x && cat "/h/me" /h/meme/z)'] }], [], 0, '/h/me')
+  expect(md).toContain('● Bash(W=~/x && cat "~" /h/meme/z)')
+  expect(tildeAll('/h/me/a /x/h/me/b', '/h/me')).toBe('~/a /x/h/me/b')
+  expect(tildeAll('/h/me/a', undefined)).toBe('/h/me/a')
 })

@@ -800,6 +800,8 @@ export const unquotePrompts = (source: string): string => {
     return line
   }).join('\n')
 }
+// The files put back this session, so no two share a name.
+const putBackPaths = new Set<string>()
 async function putBack($: EngineInterface, source: string): Promise<void> {
   const text = unquotePrompts(source)
   const toast = (said: string) => { try { $.ui.toast(clean(said)) } catch { /* nothing to tell */ } }
@@ -813,7 +815,10 @@ async function putBack($: EngineInterface, source: string): Promise<void> {
     const dir = ((await $.session.info()).scratchpadDir ?? (await $.env.get('TMPDIR')) ?? '/tmp').replace(/\/+$/, '') || '/tmp'
     const now = new Date()
     const stamp = [now.getHours(), now.getMinutes(), now.getSeconds()].map(n => String(n).padStart(2, '0')).join('')
-    const path = `${dir}/earlier-${stamp}.md`
+    // Milliseconds, and a count when even those match, so a second put-back keeps the first.
+    let path = `${dir}/earlier-${stamp}-${String(now.getMilliseconds()).padStart(3, '0')}.md`
+    if (putBackPaths.has(path)) path = path.replace(/\.md$/, `-${putBackPaths.size}.md`)
+    putBackPaths.add(path)
     await $.fs.write(path, text)
     const filled = await fill(`@${path} `)
     toast(filled.isFilled ? `Put back as a file: ${showPath(path)}` : 'Could not reach the prompt box')
@@ -1119,7 +1124,7 @@ const historyBody = (r: Reader): string => {
     out.push(`[↖ forked from "${title}"](${SESSION_PREFIX}${r.forkedFrom.id})`)
   }
   r.parts.forEach((part, k) => {
-    const md = historyMarkdown(part.turns, r.rewoundAt, Date.now())
+    const md = historyMarkdown(part.turns, r.rewoundAt, Date.now(), homeDir)
     if (md) out.push(md)
     if (md && k < r.parts.length - 1) out.push(`— continued from the session file before (${part.via === 'clear' ? 'cleared' : 'compacted'}) —`)
   })
@@ -1212,6 +1217,9 @@ const SESSION_HEAD = 64 * 1024
 const SESSION_TAIL = 256 * 1024
 const SESSION_READS = 200
 const sessionCache = new Map<string, { title: string; start?: string; end?: string }>()
+// The current session grows all the time: what was read of it is kept this long.
+const CURRENT_HOLD_MS = 10_000
+let currentHeld: { id: string; at: number; found: { title: string; start?: string; end?: string } } | undefined
 
 // Whole lines of a part cut from a file: the partial line at a cut edge is dropped.
 const wholeLines = (text: string, cutStart: boolean, cutEnd: boolean) => {
@@ -1221,13 +1229,20 @@ const wholeLines = (text: string, cutStart: boolean, cutEnd: boolean) => {
   return out
 }
 
-async function sessionMeta($: EngineInterface, dir: string, id: string, size: number, mtimeMs: number, isRead: boolean): Promise<SessionMeta> {
+async function sessionMeta($: EngineInterface, dir: string, id: string, size: number, mtimeMs: number, isRead: boolean, isCurrent: boolean): Promise<SessionMeta> {
   const path = `${dir}/${id}.jsonl`
   const base = { id, path, size, mtimeMs }
   if (!isRead) return { ...base, title: '(not read)' }
   const key = `${id}:${mtimeMs}`
   const hit = sessionCache.get(key)
   if (hit) return { ...base, ...hit }
+  if (isCurrent && currentHeld?.id === id && Date.now() - currentHeld.at < CURRENT_HOLD_MS) return { ...base, ...currentHeld.found }
+  const keep = (found: { title: string; start?: string; end?: string }) => {
+    sessionCache.set(key, found)
+    if (sessionCache.size > 2000) sessionCache.delete(sessionCache.keys().next().value as string)
+    if (isCurrent) currentHeld = { id, at: Date.now(), found }
+    return { ...base, ...found }
+  }
   try {
     let head: string
     let tail: string
@@ -1238,12 +1253,10 @@ async function sessionMeta($: EngineInterface, dir: string, id: string, size: nu
       tail = wholeLines(await $.fs.read(path, { as: 'text', offset: size - SESSION_TAIL, length: SESSION_TAIL }), true, false)
     }
     const m = metaFrom(head, tail)
-    const found = { title: m.title ?? m.firstPrompt ?? '(untitled)', start: m.start, end: m.end }
-    sessionCache.set(key, found)
-    if (sessionCache.size > 2000) sessionCache.delete(sessionCache.keys().next().value as string)
-    return { ...base, ...found }
+    return keep({ title: m.title ?? m.firstPrompt ?? '(untitled)', start: m.start, end: m.end })
   } catch {
-    return { ...base, title: '(untitled)' }
+    // A failed read is not tried again until the file changes.
+    return keep({ title: '(untitled)' })
   }
 }
 
@@ -1251,17 +1264,21 @@ async function loadSessions($: EngineInterface): Promise<{ list: SessionMeta[]; 
   const own = await $.session.info().then(i => i.transcriptPath ?? '', () => '')
   const dir = own ? dirOf(own) : ''
   const setting = await $.settings.read({ key: 'cleanupPeriodDays' }).catch(() => undefined)
-  const isSet = typeof setting === 'number' && isFinite(setting) && setting > 0
+  // 0 is a value too: only an absent (or not numeric) setting means the default.
+  const isSet = typeof setting === 'number' && isFinite(setting) && setting >= 0
   const entries = dir ? await $.fs.list(dir).catch(() => []) : []
   const files = entries
     .filter(f => f.kind === 'file' && f.name.endsWith('.jsonl') && isSessionId(f.name.slice(0, -6)))
     .sort((a, b) => b.mtimeMs - a.mtimeMs)
+  const current = idOf(own)
   const list: SessionMeta[] = []
   for (let i = 0; i < files.length; i += 8) {
-    list.push(...await Promise.all(files.slice(i, i + 8).map((f, k) =>
-      sessionMeta($, dir, f.name.slice(0, -6), f.size, f.mtimeMs, i + k < SESSION_READS))))
+    list.push(...await Promise.all(files.slice(i, i + 8).map((f, k) => {
+      const id = f.name.slice(0, -6)
+      return sessionMeta($, dir, id, f.size, f.mtimeMs, i + k < SESSION_READS, id === current)
+    })))
   }
-  return { list, current: idOf(own), period: isSet ? (setting as number) : DEFAULT_PERIOD, isDefault: !isSet }
+  return { list, current, period: isSet ? (setting as number) : DEFAULT_PERIOD, isDefault: !isSet }
 }
 
 async function openPage($: EngineInterface, page: string): Promise<void> {
@@ -1279,7 +1296,9 @@ const isOwnFile = (path: string) => /\/\.claude\//.test(path) && !/\/\.claude\/p
 export function groupTargets(calls: ReadonlyArray<{ tool: string; input: unknown }>): { files: string[]; patterns: string[] } {
   const files: string[] = []
   const patterns: string[] = []
-  for (const { tool, input } of calls) {
+  for (const call of calls) {
+    if (!call || typeof call !== 'object') continue
+    const { tool, input } = call
     if (!input || typeof input !== 'object') continue
     const i = input as Record<string, unknown>
     for (const key of ['file_path', 'notebook_path']) {
@@ -1382,8 +1401,9 @@ export const register: Register = on => {
   // Under a folded run of tool calls ("Read 3 files"), which files and patterns it holds.
   // Buttons where a click can land, dim text elsewhere. Nothing here touches the disk.
   on('ui.render', { component: 'ToolGroup' }, async ($, e, next) => {
+    if (!Array.isArray(e.props.calls)) return next(e)
     const row = await next(e)
-    if (e.props.isExpanded) return row
+    if (row === null || row === undefined || e.props.isExpanded) return row
     const { files, patterns } = groupTargets(e.props.calls)
     if (files.length === 0 && patterns.length === 0) return row
     const { Box, Text, Button } = $.ui.resolve(e)
@@ -1521,13 +1541,15 @@ export const register: Register = on => {
       const { path: current } = await read($, viewed)
       return { text: current ? await toggleBookmark($, current) : 'Nothing to bookmark yet: /view a file first.' }
     }
+    const pres = e.presentation as { isFullscreen?: boolean; columns?: number } | undefined
+    const place = placementNote(pres?.isFullscreen ?? false, pres?.columns ?? 0)
     if (typed === '--history') {
       const where = await openHistory($)
-      return { text: `Showing this session in the pane ${where}, what compaction hid included. ↑ earlier at the top reads further back.` }
+      return { text: `Showing this session ${where}, what compaction hid included, ${place} ↑ earlier at the top reads further back.` }
     }
     if (typed === '--sessions') {
       await openPage($, SESSIONS)
-      return { text: 'Showing this project\'s sessions in the pane, with the days left before Claude Code deletes each.' }
+      return { text: `Showing this project's sessions, with the days left before Claude Code deletes each, ${place}` }
     }
     // Every known flag is handled above: a leftover --word is a typo, not a file.
     if (typed.startsWith('--') && !typed.includes('/')) {
@@ -1560,8 +1582,6 @@ export const register: Register = on => {
       if (missed) return { text: missed }
     }
 
-    const pres = e.presentation as { isFullscreen?: boolean; columns?: number } | undefined
-    const place = placementNote(pres?.isFullscreen ?? false, pres?.columns ?? 0)
     const why = opened.isPlaced ? '' : ` Not drawn yet: ${(opened as { reason?: string }).reason ?? 'no reason given'}.`
 
     const at = where.line ? ` at line ${where.line}` : where.anchor ? ` at "${where.anchor}"` : ''
@@ -1753,7 +1773,7 @@ export const register: Register = on => {
         <Box flexDirection="column">
           {banner && <Text key="sess-banner" color="warning">{clean(banner)}</Text>}
           {rows.map(row => (
-            <Button key={`sess:${row.id}`} plain onPress={() => openHistory($, row.id)}>
+            <Button key={`sess:${row.id}`} plain onPress={() => (row.isCurrent ? openHistory($) : openHistory($, row.id))}>
               <Text color={row.isClose ? 'warning' : undefined} dimColor={!row.isClose && !row.isCurrent}>{clean(`↗ ${row.label}`)}</Text>
             </Button>
           ))}

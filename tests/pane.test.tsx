@@ -897,7 +897,10 @@ const jsonl = (...lines: string[]) => lines.join('\n') + '\n'
 // The host's fs for transcripts: bytes as base64, text decoded (a cut character as U+FFFD).
 // `page` is the page size the viewer reads, through FILE_VIEWER_PAGE_BYTES; `fails` makes
 // the text reads it matches reject. Both can change during a test.
-type HistoryOptions = { page?: number; transcriptPath?: string; scratchpadDir?: string; list?: unknown[]; fails?: (offset: number) => boolean; bytes?: number[] }
+type HistoryOptions = {
+  page?: number; transcriptPath?: string; scratchpadDir?: string; list?: unknown[]; fails?: (offset: number, path: string) => boolean; bytes?: number[]
+  home?: string; tries?: Record<string, number>
+}
 const history = (on: On, files: Record<string, string>, options: HistoryOptions = {}) => {
   const reads: Record<string, number> = {}
   const { transcriptPath = '/p/s1.jsonl' } = options
@@ -908,7 +911,7 @@ const history = (on: On, files: Record<string, string>, options: HistoryOptions 
   on('session.cwd', () => ({ value: '/w' }))
   on('session.info', () => ({ value: { transcriptPath, scratchpadDir: options.scratchpadDir } }) as never)
   on('fs.list', () => ({ value: options.list ?? [] }) as never)
-  on('env.get', (_, e) => ({ value: e.name === 'FILE_VIEWER_PAGE_BYTES' && options.page ? String(options.page) : undefined }))
+  on('env.get', (_, e) => ({ value: e.name === 'FILE_VIEWER_PAGE_BYTES' && options.page ? String(options.page) : e.name === 'HOME' ? options.home : undefined }))
   on('fs.stat', (_, e) => {
     const text = files[e.path]
     if (text === undefined) throw new Error(`stat ${e.path} failed: ENOENT`)
@@ -918,7 +921,8 @@ const history = (on: On, files: Record<string, string>, options: HistoryOptions 
     const text = files[e.path]
     if (text === undefined) throw new Error(`read ${e.path} failed: ENOENT`)
     const from = e.offset ?? 0
-    if (e.as !== 'bytes' && options.fails?.(from)) throw new Error('EIO')
+    if (e.as !== 'bytes' && options.tries) options.tries[e.path] = (options.tries[e.path] ?? 0) + 1
+    if (e.as !== 'bytes' && options.fails?.(from, e.path)) throw new Error('EIO')
     if (e.as !== 'bytes') reads[e.path] = (reads[e.path] ?? 0) + 1   // text reads
     const all = enc.encode(text)
     const part = all.subarray(from, e.length === undefined ? all.length : from + e.length)
@@ -942,7 +946,7 @@ test('--history opens at the latest compaction, and ↑ earlier loads more', asy
   await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
   // Opened at the ✂ heading: the anchor was found in the page, so it says where.
   expect(JSON.stringify(await $.command.run({ command: 'view', args: '--history', ...typed })))
-    .toContain('Showing this session in the pane at the latest compaction (3 Dec 10:03)')
+    .toContain('Showing this session at the latest compaction (3 Dec 10:03), what compaction hid included, beside the chat.')
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await ui.find({ type: 'Text', text: /✂ Compacted · 3 Dec 10:03 \(auto\) · Claude's context went from 142k to 18k tokens/ })).toBeDefined()
   expect(await ui.find({ type: 'Markdown', text: /after the cut/ })).toBeDefined()
@@ -1209,10 +1213,20 @@ test('put back hands a long section over as a file', async ($, on) => {
   const { ui, filled, written, toasts } = await putBack($, on, jsonl(Pr('u1', null, 'q', 1), Re('a1', 'u1', 'x'.repeat(5000), 2)))
   await ui.press({ key: 'sec-back:1' })
   expect(written).toHaveLength(1)
-  expect(written[0]!.path).toMatch(/^\/scratch\/earlier-\d{6}\.md$/)
+  expect(written[0]!.path).toMatch(/^\/scratch\/earlier-\d{6}-\d{3}(-\d+)?\.md$/)
   expect(written[0]!.text).toContain('x'.repeat(5000))
   expect(filled).toEqual([`@${written[0]!.path} `])
   expect(toasts.join('\n')).toContain(`Put back as a file: ${written[0]!.path}`)
+  await ui.unmount()
+})
+
+test('two put-backs in the same second go to two files', async ($, on) => {
+  const { ui, written, filled } = await putBack($, on, jsonl(Pr('u1', null, 'q', 1), Re('a1', 'u1', 'x'.repeat(5000), 2)))
+  await ui.press({ key: 'sec-back:1' })
+  await ui.press({ key: 'sec-back:1' })
+  expect(written).toHaveLength(2)
+  expect(written[0]!.path).not.toBe(written[1]!.path)
+  expect(filled).toEqual(written.map(w => `@${w.path} `))
   await ui.unmount()
 })
 
@@ -1268,6 +1282,71 @@ test('/view --sessions lists sessions and opens one', async ($, on) => {
   await ui.unmount()
 })
 
+test('the sessions page holds the current session a while, and a failed read is not tried again', async ($, on) => {
+  const tries: Record<string, number> = {}
+  const files: Record<string, string> = {
+    '/p/s1.jsonl': jsonl(Pr('u1', null, 'this one prompt', 1)),
+    '/p/s2.jsonl': jsonl(Pr('v1', null, 'the other prompt', 1)),
+    '/p/s3.jsonl': jsonl(Pr('w1', null, 'unreadable', 1)),
+  }
+  const list = Object.entries(files).map(([p, text]) => ({ name: p.slice(3), kind: 'file', size: text.length, mtimeMs: 1000 }))
+  history(on, files, { list, tries, fails: (_, path) => path === '/p/s3.jsonl' })
+  on('settings.read', () => ({ value: {} }) as never)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '--sessions', ...typed })
+  const first = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await first.find({ type: 'Text', text: /this one prompt/ })).toBeDefined()
+  await first.unmount()
+  const after = { ...tries }
+  // The current session grew and the other changed: only the other is read again.
+  list[0]!.mtimeMs = 2000
+  list[1]!.mtimeMs = 2000
+  const second = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await second.find({ type: 'Text', text: /this one prompt/ })).toBeDefined()
+  await second.unmount()
+  expect(tries['/p/s1.jsonl']).toBe(after['/p/s1.jsonl'])
+  expect(tries['/p/s2.jsonl']).toBe((after['/p/s2.jsonl'] ?? 0) + 1)
+  expect(tries['/p/s3.jsonl'] ?? 0).toBe(after['/p/s3.jsonl'] ?? 0)
+})
+
+test('the current session opens as this session, and a cleanup period of 0 counts as set', async ($, on) => {
+  sessionsSetup(on, {
+    '/p/s1.jsonl': jsonl(Pr('u1', null, 'this one prompt', 1)),
+    '/p/s2.jsonl': jsonl(Pr('v1', null, 'the other prompt', 1)),
+  }, { '/p/s2.jsonl': Date.now() - 86_400_000 }, 0)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  const said = JSON.stringify(await $.command.run({ command: 'view', args: '--sessions', ...typed }))
+  expect(said).toContain('beside the chat.')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /cleanupPeriodDays/ }))?.text).toContain('(now 0).')
+  await ui.press({ key: 'sess:s1' })
+  expect(await ui.find({ type: 'Text', text: /^This session as it was/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Session: / })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('--history says where the pane is, as /view does', async ($, on) => {
+  history(on, { '/p/s1.jsonl': jsonl(Pr('u1', null, 'hello', 1)) })
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  expect(JSON.stringify(await $.command.run({ command: 'view', args: '--history', ...typed }))).toContain('beside the chat.')
+  const inline = { origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 160 } } as const
+  expect(JSON.stringify(await $.command.run({ command: 'view', args: '--history', ...inline }))).toContain('inline above the prompt')
+})
+
+test('tool lines in the history show home paths from ~', async ($, on) => {
+  const tool = J({ type: 'assistant', uuid: 'a1', parentUuid: 'u1', timestamp: at(2), message: { content: [
+    { type: 'tool_use', name: 'Read', input: { file_path: '/h/me/code/README.md' } },
+    { type: 'tool_use', name: 'Bash', input: { command: 'W=/h/me/x && cat /h/me/y /h/meme/z' } }] } })
+  history(on, { '/p/s1.jsonl': jsonl(Pr('u1', null, 'look', 1), tool) }, { home: '/h/me' })
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '--history', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const text = (await ui.find({ type: 'Markdown', text: /● Read/ }))?.text ?? ''
+  expect(text).toContain('● Read(~/code/README.md)')
+  expect(text).toContain('● Bash(W=~/x && cat ~/y /h/meme/z)')
+  await ui.unmount()
+})
+
 test('a session link with an odd id reads no file', async ($, on) => {
   const reads = sessionsSetup(on, { '/p/s1.jsonl': jsonl(Pr('u1', null, 'hello', 1)) }, {})
   await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
@@ -1318,6 +1397,7 @@ test('groupTargets takes files and patterns, not folders', () => {
     { tool: 'Glob', input: { pattern: '**/*.md', path: '/a/docs' } },
     { tool: 'Bash', input: { command: 'ls', pattern: 'no' } },
     { tool: 'Read', input: null },
+    null as never,   // the hook's other guards (calls not a list, nothing drawn beneath) cannot be staged: the engine refuses both
   ])
   expect(got).toEqual({ files: ['/a/x.ts', '/a/n.ipynb'], patterns: ['foo', '**/*.md'] })
 })
