@@ -895,41 +895,44 @@ const READERS_KEPT = 4
 const dirOf = (p: string) => p.slice(0, p.lastIndexOf('/'))
 const idOf = (p: string) => (p.split('/').pop() ?? '').replace(/\.jsonl$/, '')
 const turnsOf = (r: Reader) => r.parts.flatMap(part => part.turns)
-const utf8 = new TextDecoder()
+// Base64 to bytes, by hand where the runtime has no Uint8Array.fromBase64 (no atob needed).
+const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
 const fromBase64 = (base64: string): Uint8Array => {
   const native = (Uint8Array as unknown as { fromBase64?: (s: string) => Uint8Array }).fromBase64
   if (native) return native.call(Uint8Array, base64)
-  const bin = atob(base64)
-  const out = new Uint8Array(bin.length)
-  for (let k = 0; k < bin.length; k++) out[k] = bin.charCodeAt(k)
-  return out
+  const clean64 = base64.replace(/[^A-Za-z0-9+/]/g, '')
+  const out = new Uint8Array(Math.floor((clean64.length * 3) / 4))
+  let bits = 0
+  let held = 0
+  let n = 0
+  for (const ch of clean64) {
+    bits = (bits << 6) | B64.indexOf(ch)
+    held += 6
+    if (held >= 8) { held -= 8; out[n++] = (bits >> held) & 0xff }
+  }
+  return out.subarray(0, n)
 }
 
-// The whole lines before `end`, as bytes decoded together, so a character cut by a page
-// edge is never split: a page starts just after its first newline, and the part line
-// before that is read again with the next page. A line longer than a page reads on back.
+// The whole lines before `end`. The bytes only find where they start: just after the
+// page's first newline; the part line before it is read again with the next page, and a
+// line longer than a page reads on back. The text read then runs from one line start to
+// another, so no character is ever cut.
 async function readPage($: EngineInterface, r: Reader): Promise<{ text: string; read: number }> {
-  const chunks: Uint8Array[] = []
   let end = r.end
-  let start = end
-  let k = -1
-  for (;;) {
-    start = Math.max(0, end - r.pageBytes)
+  let lineStart = 0
+  for (let first = true; ; first = false) {
+    const start = Math.max(0, end - r.pageBytes)
+    if (start === 0) break
     const bytes = fromBase64((await $.fs.read(r.file, { as: 'bytes', offset: start, length: end - start })).base64)
-    chunks.unshift(bytes)
-    if (start === 0) { k = -1; break }
     // The newline that ends the newest piece starts nothing in it: its line began earlier.
-    const limit = chunks.length === 1 ? bytes.length - 1 : bytes.length
-    k = bytes.indexOf(10)
-    if (k >= 0 && k < limit) break
+    const k = bytes.indexOf(10)
+    if (k >= 0 && k < (first ? bytes.length - 1 : bytes.length)) { lineStart = start + k + 1; break }
     end = start
   }
-  const read = chunks.reduce((a, c) => a + c.length, 0)
-  const all = new Uint8Array(read)
-  let at = 0
-  for (const c of chunks) { all.set(c, at); at += c.length }
-  r.end = start + k + 1
-  return { text: utf8.decode(all.subarray(k + 1)), read }
+  const text = await $.fs.read(r.file, { as: 'text', offset: lineStart, length: r.end - lineStart })
+  const read = r.end - lineStart
+  r.end = lineStart
+  return { text, read }
 }
 
 // A session's title from the end of its file, where Claude Code writes it.
@@ -937,8 +940,8 @@ async function sessionTitleOf($: EngineInterface, file: string): Promise<string 
   try {
     const { size } = await $.fs.stat(file)
     const start = Math.max(0, size - 256 * 1024)
-    const { base64 } = await $.fs.read(file, { as: 'bytes', offset: start, length: size - start })
-    return parseLines(utf8.decode(fromBase64(base64)), idOf(file)).title
+    // A part first line fails to parse and is skipped, cut character and all.
+    return parseLines(await $.fs.read(file, { as: 'text', offset: start, length: size - start }), idOf(file)).title
   } catch {
     return undefined
   }

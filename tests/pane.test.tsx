@@ -914,7 +914,7 @@ const history = (on: On, files: Record<string, string>, { page, transcriptPath =
   on('fs.read', (_, e) => {
     const text = files[e.path]
     if (text === undefined) throw new Error(`read ${e.path} failed: ENOENT`)
-    reads[e.path] = (reads[e.path] ?? 0) + 1
+    if (e.as !== 'bytes') reads[e.path] = (reads[e.path] ?? 0) + 1   // text reads
     const all = enc.encode(text)
     const from = e.offset ?? 0
     const part = all.subarray(from, e.length === undefined ? all.length : from + e.length)
