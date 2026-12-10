@@ -32,6 +32,7 @@ I use it to keep a plan, report or design doc open while Claude keeps editing it
 | 🧭 **Move around** | Outline (`o`), find (`/`), open at a line or heading (`/view file.md:40`, `#heading`), follow links, back and forward (`[` `]`), full window (`f`). |
 | 🤖 **Keep up with Claude** | New Markdown files Claude writes open by themselves; a green bar marks what Claude changed; `❝` reads Claude's replies; questions show the reply the dialog hides. |
 | 📋 **Copy and ask** | Copy a code block, a table cell, a section (as Markdown or plain text) or the path; `@ ask` puts a section's lines in your prompt. |
+| 🕰 **Look back** | `/view --history` shows this session as it was, with what compaction folded away; `↩ put back` returns a part to your prompt; `/view --sessions` lists this project's sessions and the days left before Claude Code deletes them. |
 | 🔖 **Organise** | Bookmarks shared across sessions, a list of files Claude touched, and `/view --memory` for the instruction files the session loaded. |
 
 Type `?` in the pane or `/view --help` for every key and flag. [CHANGELOG.md](CHANGELOG.md) lists what each version added.
@@ -95,6 +96,10 @@ claude plugin install file-viewer --marketplace cam4phor/cat-is-cooked
 - **Sections**: hover a heading for `⧉ copy`, which copies the whole section as written in Markdown, `⧉ text`, which copies it as plain text with paragraphs joined, and `@ ask`, which puts `path:lines (section "…")` in your prompt for you to finish. `@ ask` on the path row does the same for the whole file.
 - **Full window**: `f` (or `/view --full`) gives the whole window to the pane for reading; Esc brings back the side-by-side view.
 - **New files**: when Claude writes a new Markdown file (a report, a plan), it opens in the pane. Files under `~/.claude/` (memory notes, scratch) don't, except plans. `/view --follow` turns this off or on again (kept across sessions).
+- **History**: `/view --history` shows this session as it was, including what compaction folded away. Each compaction gets a `✂ Compacted · …` line saying how much context it freed; what Claude still keeps is marked "kept in Claude's memory". It follows earlier session files across compact and clear, opens at the latest compaction, `↑ earlier` loads more and `↻` re-reads.
+- **Put back**: hover a heading in the history for `↩ put back`, which puts that part back into your prompt. A long part goes in as an `@file`.
+- **Sessions**: `/view --sessions` lists this project's sessions, newest first, with title, date, size and the days left before Claude Code's cleanup deletes them (7 or fewer show in the warning colour; the `cleanupPeriodDays` setting changes it). Click one to read it the same way as the history.
+- **Files under folded rows**: a folded tool row such as "Read 8 files" lists its files as `↗` buttons that open in the pane (fullscreen layout); outside fullscreen it lists them as plain text. Glob and Grep patterns show too.
 - **Instructions**: `/view --memory` lists the instruction files this session loaded (CLAUDE.md files, CLAUDE.local.md, the memory index, `@` imports) by tier, with each one's lines and rough tokens, and warns when a file was only partly loaded. `↗` opens one.
 - **Missing links**: a link to a file that isn't there shows as `✗ name (missing)`.
 - **Changes**: when a Markdown file changes after you open it (Claude edited it, say), a green bar marks each new or changed paragraph. The footer counts them: `↓ next` visits each one and `✓ seen` clears the marks. This is kept for the session only.

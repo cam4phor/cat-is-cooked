@@ -597,8 +597,8 @@ export const cutLeft = (text: string, width: number) =>
 
 // This build's version (bump it with .claude-plugin/plugin.json's; checked at release), and
 // the one-line note the first session after an update shows.
-export const VERSION = '0.8.1'
-export const WHATS_NEW = 'paths under your home folder show from ~ (shorter, and safe to screenshot)'
+export const VERSION = '0.9.0'
+export const WHATS_NEW = '/view --history shows this session before compaction, /view --sessions shows days left before cleanup, folded rows list their files'
 const SEEN_VERSION_KEY = 'seenVersion'
 
 // Everything the viewer does, for /view --help: the pane's own list, without its emphasis.
@@ -627,6 +627,8 @@ const KEYS = [
   '- **f** fills the window with the pane for reading (Esc goes back); `/view --full` does the same',
   '- `/view --history` shows this whole session, from before each compaction too; **↑ earlier** at the top reads further back',
   '- `/view --sessions` lists this project\'s sessions with the days left before Claude Code deletes each; click one to read it',
+  '- in the history, hover a heading for **↩ put back**: it puts that part back into your prompt (a long part goes in as an @file)',
+  '- in the fullscreen layout, a folded tool row ("Read 8 files") lists its files as **↗** buttons that open here',
   '- `/view --memory` lists the instruction files this session loads (CLAUDE.md, memory, imports) with their sizes',
   '- a new Markdown file Claude writes opens here by itself; `/view --follow` turns that off or on',
   '- **o** outline: every heading with its size in tokens; click one to jump there',
