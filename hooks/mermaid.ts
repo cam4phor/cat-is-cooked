@@ -164,7 +164,9 @@ export function fitToWidth(body: string, w: number, render: (src: string) => str
 
 // An LRU of drawings, bounded by the characters it holds, so a few dozen widths of a few
 // dozen diagrams stay without thrashing. A hit moves its entry to the newest end.
-let cacheChars = 2_000_000
+/** The most characters the cache holds, unless a test sets less. */
+export const CACHE_CHARS = 2_000_000
+let cacheChars = CACHE_CHARS
 const sizes = new Map<string, number>()
 let held = 0
 /** For tests: the most characters the cache holds. */

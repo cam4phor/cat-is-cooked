@@ -1,5 +1,6 @@
 export type Viewed = { path: string; mtimeMs: number }
-export type Overlays = { list: boolean; help: boolean; raw: boolean; outline: boolean }
+// rawFor: the diagram file a line jump or find shows as code, that file only ('' for none).
+export type Overlays = { list: boolean; help: boolean; raw: boolean; outline: boolean; rawFor: string }
 export type Touched = { path: string; isWrite: boolean }
 export type Trail = { back: string[]; forward: string[] }
 // The find bar: whether it shows, what it looks for, and which match is current.

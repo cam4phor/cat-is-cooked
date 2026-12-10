@@ -3,7 +3,7 @@ import type { EngineInterface, Register, RenderChildren, RenderSurface } from 'c
 
 import type { Viewed, Touched, Finder, Seen, ReplyAt, Goto, Instruction } from '../types'
 import { SESSIONS, isSessionId, metaFrom, sessionRows, sessionsBanner, DEFAULT_PERIOD, type SessionMeta } from './sessions'
-import { drawMermaid, isCached, setCacheLimit, kindOf, mermaidKey, isMermaidPath, type Drawn } from './mermaid'
+import { CACHE_CHARS, drawMermaid, isCached, setCacheLimit, kindOf, mermaidKey, isMermaidPath, type Drawn } from './mermaid'
 import { parseLines, walkBack, historyMarkdown, compactHeading, dayOf, hhmm, type Turn, type Lineage } from './transcript'
 
 const PANE = 'file-viewer'
@@ -758,9 +758,10 @@ const bookmarks = atom({ plugin: 'file-viewer', key: 'bookmarks' } as const, [] 
   shape: 'bookmarks-1',
 })
 // Which overlays are pinned open: the bookmark list (a click on its icon, or l) and the
-// key list (?). Hovering the icon shows the bookmark list without pinning it.
-const overlays = atom({ plugin: 'file-viewer', key: 'overlays' } as const, { list: false, help: false, raw: false, outline: false }, {
-  shape: 'overlays-3',
+// key list (?). Hovering the icon shows the bookmark list without pinning it. `rawFor` is the
+// diagram file a line jump or find opened at its code: that file only, until another opens.
+const overlays = atom({ plugin: 'file-viewer', key: 'overlays' } as const, { list: false, help: false, raw: false, outline: false, rawFor: '' }, {
+  shape: 'overlays-4',
 })
 // The ```mermaid blocks switched from the diagram to their code, by mermaidKey (absent: the diagram).
 const mermaidCode = atom({ plugin: 'file-viewer', key: 'mermaidCode' } as const, {} as Record<string, true>, {
@@ -770,12 +771,20 @@ const mermaidCode = atom({ plugin: 'file-viewer', key: 'mermaidCode' } as const,
 const mermaidTick = atom({ plugin: 'file-viewer', key: 'mermaidTick' } as const, 0, { shape: 'mermaidTick-1' })
 // The diagrams the engine has drawn once in the view now open, by path, state key and width.
 // One that misses the cache again (the cache is full of others) says so rather than being
-// drawn again and again; so the engine's calls in a view are at most its diagrams.
+// drawn again and again; so the engine's calls in a view are at most its diagrams. A view
+// starts each time a file opens (`opened` counts them), and a block switched back to its
+// diagram may draw once more.
 const drawnOnce = new Set<string>()
 let drawnPath = ''
+let drawnView = -1
+let opened = 0
 const DRAWN_MAX = 5000
-// Whether a redraw is already waiting on the clock.
-let tickPending = false
+// When the redraw now waiting on the clock was asked for (0: none). One older than
+// TICK_STALE_MS is taken as lost, should the clock never call back, and another is asked for.
+let tickPendingSince = 0
+const TICK_STALE_MS = 1000
+// Why a diagram drawn once in this view is not drawn again (the cache let it go since).
+const DRAWN_BEFORE = 'drawn before; reopen the file to draw it again'
 const finder = atom({ plugin: 'file-viewer', key: 'finder' } as const, { isOpen: false, query: '', at: 0 } as Finder, {
   shape: 'finder-1',
 })
@@ -935,13 +944,22 @@ async function show($: EngineInterface, path: string): Promise<string | undefine
     return `File not found: ${showPath(path)}`
   }
   const { path: before } = await read($, viewed)
+  opened++
   if (before && before !== path) {
     await update($, trail, t => ({ back: [...t.back, before].slice(-TRAIL_LENGTH), forward: [] }))
   }
   await update($, viewed, (): Viewed => ({ path, mtimeMs }))
   await update($, goto, (): Goto => ({ path: '', line: -1 }))
+  await scopeRaw($, path)
   await markSeen($, path, false)
   return undefined
+}
+
+// Code forced for another diagram file is not this one's. With find open, a diagram file
+// opens at its code, as if find had been opened there.
+async function scopeRaw($: EngineInterface, path: string): Promise<void> {
+  const rawFor = isMermaidPath(path) && !isPage(path) && (await read($, finder)).isOpen ? path : ''
+  await update($, overlays, o => (o.rawFor === rawFor ? o : { ...o, rawFor }))
 }
 
 // One step back or forward. A file that has gone since is dropped and the next one tried.
@@ -963,7 +981,9 @@ async function step($: EngineInterface, way: 'back' | 'forward'): Promise<void> 
     }
     const kept = current ? [...now[other], current] : now[other]
     await update($, trail, t => ({ ...t, [way]: left, [other]: kept }))
+    opened++
     await update($, viewed, (): Viewed => ({ path: target, mtimeMs }))
+    await scopeRaw($, target)
     await markSeen($, target, false)
     await $.ui.open({ id: PANE, title: titleOf(target) })
     return
@@ -1105,7 +1125,7 @@ async function openAt($: EngineInterface, path: string, where: { line?: number; 
   await update($, goto, (): Goto => ({ path, line: line ?? -1 }))
   if (line === undefined) return undefined
   // A diagram has no lines to land on: the code opens, where the mark and the scroll work.
-  if (isMermaidPath(path)) await update($, overlays, o => ({ ...o, raw: true }))
+  if (isMermaidPath(path)) await update($, overlays, o => ({ ...o, rawFor: path }))
   const { raw } = await read($, overlays)
   const body = await bodyOf()
   const formatted = (isPage(path) || isMarkdownPath(path)) && !raw
@@ -1561,7 +1581,8 @@ export const register: Register = (on, options) => {
   // it as plain text, and the ⧉ text buttons go. Off, the pane draws as 0.9.0 did.
   const isClickToCopy = options.clickToCopy !== false
   // Not a setting in the manifest: a test shrinks the diagram cache to see what happens when it is full.
-  if (typeof options.mermaidCacheChars === 'number') setCacheLimit(options.mermaidCacheChars)
+  // Absent, the default: a module loaded once keeps what an earlier registration set.
+  setCacheLimit(typeof options.mermaidCacheChars === 'number' ? options.mermaidCacheChars : CACHE_CHARS)
   // Note what Claude reads and changes. The call itself is passed on untouched.
   on('tool.call', { tool: 'Read' }, async ($, e, next) => {
     const ran = await next(e)
@@ -1840,16 +1861,18 @@ export const register: Register = (on, options) => {
     const reader = isHistory ? readers.get(path) : undefined
     if (isHistory) await read($, histTick)
     const isMarkdown = isPage(path) || isMarkdownPath(path)
-    const isFormatted = isMarkdown && !pinned.raw
+    // Raw: the switch, or this diagram file opened at its code by a line jump or find.
+    const isRaw = pinned.raw || pinned.rawFor === path
+    const isFormatted = isMarkdown && !isRaw
     // A .mmd / .mermaid file is one diagram: it has the raw / formatted switch, but is not Markdown
     // (no outline, no cards, no change marks).
     const isDiagramFile = !isPage(path) && isMermaidPath(path)
-    const showsDiagram = isDiagramFile && !pinned.raw
+    const showsDiagram = isDiagramFile && !isRaw
     // VS Code and the phone draw a Button card as its label alone, which would hide the text:
     // there prose stays Markdown, and the ⧉ text buttons stay.
     const isClickCopy = isClickToCopy && (e.surface === 'terminal' || e.surface === 'desktop')
     const copyPath = (surface: RenderSurface) => copyText($, path, surface, `Copied the path: ${baseName(path)}`)
-    const toggleRaw = () => update($, overlays, o => ({ ...o, raw: !o.raw }))
+    const toggleRaw = () => update($, overlays, o => (o.raw || o.rawFor === path ? { ...o, raw: false, rawFor: '' } : { ...o, raw: true }))
     const toggleList = () => update($, overlays, o => ({ ...o, list: !o.list }))
     const toggleHelp = () => update($, overlays, o => ({ ...o, help: !o.help }))
     const toggleOutline = () => (isFormatted ? update($, overlays, o => ({ ...o, outline: !o.outline })) : undefined)
@@ -1860,7 +1883,7 @@ export const register: Register = (on, options) => {
     // A click on ⌕ leaves the keyboard with the prompt: ask for it, then put it in the field.
     const openFind = async () => {
       // Find marks lines, which a diagram has none of: show the code.
-      if (isDiagramFile) await update($, overlays, o => ({ ...o, raw: true }))
+      if (isDiagramFile) await update($, overlays, o => ({ ...o, rawFor: path }))
       await update($, finder, f => ({ ...f, isOpen: true }))
       await $.ui.open({ id: PANE, title: titleOf(path), focus: true }).catch(() => undefined)
       const moved = await $.ui.focus({ requestId: PANE, key: 'find-input' }).catch(() => ({ deny: 'failed' }))
@@ -1947,7 +1970,7 @@ export const register: Register = (on, options) => {
         <Button key="copy-path" plain dimColor label={cutLeft(showPath(path), columns - 26)} onPress={press => copyPath(press.surface)} />
         <Box flexDirection="row" columnGap={2}>
           <Button key="ask-file" plain dimColor label="@ ask" onPress={() => ask(`${path} `)} />
-          {(isMarkdown || isDiagramFile) && <Button key="raw" plain dimColor label={pinned.raw ? 'formatted' : 'raw'} onPress={toggleRaw} />}
+          {(isMarkdown || isDiagramFile) && <Button key="raw" plain dimColor label={isRaw ? 'formatted' : 'raw'} onPress={toggleRaw} />}
         </Box>
       </Box>
       )}
@@ -2296,37 +2319,42 @@ export const register: Register = (on, options) => {
     }
     // What the budget pass settled for each ```mermaid block, by segment: the drawing, or why
     // there is none. Two identical diagrams get a state key each (the occurrence counts).
-    if (drawnPath !== path) { drawnOnce.clear(); drawnPath = path }
-    const planned = new Map<number | 'file', Drawn | 'pending'>()
+    if (drawnPath !== path || drawnView !== opened) { drawnOnce.clear(); drawnPath = path; drawnView = opened }
+    // 'plain': drawn as a plain code block, with no row, once the budget has no room for more.
+    const planned = new Map<number | 'file', Drawn | 'pending' | 'plain'>()
     // The engine draws one diagram that is not cached per render; the others say so and wait
     // for the next render (a tick later), so a file of many diagrams never stalls a frame.
     let missed = false
-    const attempt = (source: string, id: string): Drawn | 'pending' => {
-      if (!isCached(source, width)) {
-        const was = `${id}\u0000${width}`
-        if (drawnOnce.has(was)) return { ok: false, reason: 'the pane is full' }
+    const attempt = (source: string, id: string, w: number): Drawn | 'pending' => {
+      if (!isCached(source, w)) {
+        const was = `${id}\u0000${w}`
+        if (drawnOnce.has(was)) return { ok: false, reason: DRAWN_BEFORE }
         if (missed) return 'pending'
         missed = true
         if (drawnOnce.size >= DRAWN_MAX) drawnOnce.clear()
         drawnOnce.add(was)
       }
-      return drawMermaid(source, width)
+      return drawMermaid(source, w)
     }
     let waiting = false
     const stateKeys = new Map<number, string>()
     // A diagram, or the reason it is not one and its code; switchable ones have the
     // ◇ diagram / ‹› code switch, which a diagram file has no use for.
     // `text` is the fence as written, for the code; without it one is made that the code cannot close.
-    const drawDiagram = (source: string, n: number | 'file', opts: { stateKey: string; switchable: boolean; text?: string }) => {
+    // `w`: the columns it may use (2 fewer beside the change bar).
+    const drawDiagram = (source: string, n: number | 'file', opts: { stateKey: string; switchable: boolean; text?: string; w: number }) => {
       const view = opts.switchable && switched[opts.stateKey] ? 'code' : 'diagram'
       // The code view never asks the engine; the diagram view asks it later.
-      const drawn: Drawn | 'pending' = view === 'code' ? { ok: false, reason: '' } : planned.get(n) ?? attempt(source, opts.stateKey)
+      const planOf = planned.get(n)
+      const drawn: Drawn | 'pending' = view === 'code' ? { ok: false, reason: '' } : planOf !== undefined && planOf !== 'plain' ? planOf : attempt(source, opts.stateKey, opts.w)
       if (drawn === 'pending') waiting = true
       const kind = drawn !== 'pending' && drawn.kind ? drawn.kind : kindOf(source) ?? 'diagram'
       const note = drawn !== 'pending' && drawn.ok && drawn.note ? ` · ${drawn.note}` : ''
       const mark = '`'.repeat(Math.max(3, ...(source.match(/`+/g) ?? []).map(r => r.length + 1)))
       const fence = opts.text ?? `${mark}mermaid\n${source}\n${mark}`
       const setView = (to: 'code' | 'diagram') => async () => {
+        // Switched back to its diagram, a block may be drawn once more.
+        if (to === 'diagram') for (const k of drawnOnce) if (k.startsWith(`${opts.stateKey}\u0000`)) drawnOnce.delete(k)
         await update($, mermaidCode, m => {
           const { [opts.stateKey]: _gone, ...rest } = m
           return to === 'code' ? { ...rest, [opts.stateKey]: true as const } : rest
@@ -2401,10 +2429,16 @@ export const register: Register = (on, options) => {
     const order = [...segs.keys()]
     if (isHistory) order.reverse()
     const tally = { chars: 0, nodes: 0 }
-    let charsLeft = MAX_BYTES - segs.reduce((a, seg, i) => a + (isDiagram[i] ? 0 : segmentChars(seg)), 0)
-    let nodesLeft = CARD_NODES - segs.reduce((a, seg, i) => a + (isDiagram[i] ? 0 : segmentNodes(seg)), 0)
+    // Every block is charged up front, a diagram as the plain code block it can always fall
+    // back to, so the diagrams settled first can't spend what the later ones need.
+    let charsLeft = MAX_BYTES - segs.reduce((a, seg) => a + segmentChars(seg), 0)
+    let nodesLeft = CARD_NODES - segs.reduce((a, seg) => a + segmentNodes(seg), 0)
+    // The columns a block may use: 2 fewer beside the change bar.
+    const widthAt = (n: number) => (changed.has(n) ? width - 2 : width)
     // Diagrams spend the same budget as the cards, in document order (a history page's is
     // newest first): what is left after the rest of the document, and after the ones before.
+    // Each costs what it shows over its up-front charge (a wait costs less than its code); with
+    // no room for that, it is plain code.
     {
       const seenSource = new Map<string, number>()
       segs.forEach((seg, n) => {
@@ -2413,26 +2447,34 @@ export const register: Register = (on, options) => {
         seenSource.set(seg.code, at + 1)
         stateKeys.set(n, `${mermaidKey(path, seg.code)}:${at}`)
       })
+      // Beyond what it shows, a block's row, three buttons and keys: about this much.
+      const rowChars = 120
+      const rowNodes = 16
+      const full: Drawn = { ok: false, reason: 'the pane is full' }
       for (const n of order) {
         const seg = segs[n]
         if (!seg || !isDiagram[n] || seg.kind !== 'code') continue
-        const full: Drawn = { ok: false, reason: 'the pane is full' }
-        // Beyond what it shows, a block's row, three buttons and keys: about this much.
-        const rowChars = 120
-        const rowNodes = 16
-        let chars = seg.raw.length + 60 + rowChars
-        let nodes = 12 + rowNodes
+        const base = { chars: segmentChars(seg), nodes: segmentNodes(seg) }
+        const fits = (c: { chars: number; nodes: number }) =>
+          (c.chars <= base.chars || c.chars - base.chars <= charsLeft) && (c.nodes <= base.nodes || c.nodes - base.nodes <= nodesLeft)
+        // The code with its row: the code view, or a fallback that says why.
+        const withRow = (reason: string) => ({ chars: seg.raw.length + reason.length + 60 + rowChars, nodes: 12 + rowNodes })
+        let cost = withRow('')
         if (!switched[stateKeys.get(n) ?? '']) {
           // What is shown is charged: the diagram, the fallback, or a one-line wait.
-          // An uncached one that turns out too big costs its draw, and no more.
-          const drawn: Drawn | 'pending' = charsLeft < 8 || nodesLeft < 8 ? full : attempt(seg.code, stateKeys.get(n) ?? '')
-          if (drawn === 'pending') { chars = 24 + rowChars; nodes = 8 + rowNodes; planned.set(n, drawn) }
-          else if (drawn.ok) { chars = drawn.lines.join('\n').length + rowChars; nodes = drawn.lines.length + 4 + rowNodes; planned.set(n, drawn) }
-          else { chars = seg.raw.length + drawn.reason.length + 40 + rowChars; nodes = 12 + rowNodes; planned.set(n, drawn) }
-          if (chars > charsLeft || nodes > nodesLeft) { planned.set(n, full); chars = seg.raw.length + 60 + rowChars; nodes = 12 + rowNodes }
+          // An uncached one that turns out too big costs its draw, and no more; with no room
+          // even to say the pane is full, the engine isn't asked.
+          const wait = { chars: 24 + rowChars, nodes: 8 + rowNodes }
+          const drawn: Drawn | 'pending' = fits(withRow(full.reason)) ? attempt(seg.code, stateKeys.get(n) ?? '', widthAt(n)) : full
+          cost = drawn === 'pending' ? wait
+            : drawn.ok ? { chars: drawn.lines.join('\n').length + rowChars, nodes: drawn.lines.length + 4 + rowNodes }
+            : withRow(drawn.reason)
+          planned.set(n, drawn)
+          if (!fits(cost)) { planned.set(n, full); cost = withRow(full.reason) }
         }
-        charsLeft -= Math.min(charsLeft, chars)
-        nodesLeft -= Math.min(nodesLeft, nodes)
+        if (!fits(cost)) { planned.set(n, 'plain'); cost = base }
+        charsLeft -= cost.chars - base.chars
+        nodesLeft -= cost.nodes - base.nodes
       }
     }
     const runsOf = (text: string): RenderChildren[] => inlineRuns(clean(text)).map(r => {
@@ -2628,18 +2670,19 @@ export const register: Register = (on, options) => {
     // the engine's limits (MAX_BYTES characters, CARD_NODES nodes), or it says the pane is full.
     let fileDrawing: RenderChildren = null
     if (showsDiagram) {
-      let d = attempt(body, mermaidKey(path, body))
+      let d = attempt(body, mermaidKey(path, body), width)
       if (d !== 'pending' && d.ok && (d.lines.join('\n').length + 400 > MAX_BYTES || d.lines.length + 40 > CARD_NODES)) {
         d = { ok: false, reason: 'the pane is full' }
       }
       planned.set('file', d)
-      fileDrawing = drawDiagram(body, 'file', { stateKey: mermaidKey(path, body), switchable: false })
+      fileDrawing = drawDiagram(body, 'file', { stateKey: mermaidKey(path, body), switchable: false, w: width })
     }
     const content = showsDiagram ? fileDrawing : segs.map((seg, n) => {
       const drawn =
         seg.kind === 'meta' ? drawMeta(seg.pairs, n)
         : seg.kind === 'md' ? prose.get(n)
-        : seg.kind === 'code' && isDiagram[n] ? drawDiagram(seg.code, n, { stateKey: stateKeys.get(n) ?? mermaidKey(path, seg.code), switchable: true, text: seg.text })
+        : seg.kind === 'code' && isDiagram[n] && planned.get(n) !== 'plain'
+          ? drawDiagram(seg.code, n, { stateKey: stateKeys.get(n) ?? mermaidKey(path, seg.code), switchable: true, text: seg.text, w: widthAt(n) })
         : seg.kind === 'code' ? drawCode(seg.text, seg.code, n)
         : seg.kind === 'heading' ? drawHeading(seg, n)
         : drawTable(seg.head, seg.rows, n, changed.has(n) ? width - 2 : width)
@@ -2662,10 +2705,11 @@ export const register: Register = (on, options) => {
       )
     })
     // Diagrams left waiting draw on the next render: ask for it once, a moment from now.
-    if (waiting && !tickPending) {
-      tickPending = true
+    if (waiting && Date.now() - tickPendingSince > TICK_STALE_MS) {
+      const since = Date.now()
+      tickPendingSince = since
       $.clock.after(30, () => {
-        tickPending = false
+        if (tickPendingSince === since) tickPendingSince = 0
         update($, mermaidTick, n => n + 1).catch(() => {})
       })
     }
