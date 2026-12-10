@@ -28,7 +28,7 @@ claude plugin install file-viewer --marketplace cam4phor/cat-is-cooked
 /view docs/report.md
 ```
 
-- Markdown (`.md`, `.markdown`, `.txt`) is rendered; other files are shown as plain text.
+- Markdown (`.md`, `.markdown`, `.txt`) is rendered; code and other text files are shown with syntax colours and line numbers (Claude Code's own highlighter). Front matter (`---` … `---` at the top) shows as a small box of its keys, and GitHub callouts (`> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`) as coloured boxes.
 - Headings are coloured by level (H1, H2 and H3 each in their own theme colour, H4 and below bold), so they read on light and dark themes. A `#` line inside a code fence stays code.
 - Images and other binary files (known by their name, or by a NUL byte near the start) show a short message instead of their bytes.
 - The pane refreshes about every 1.5 seconds when the file's modified time changes.
@@ -36,7 +36,7 @@ claude plugin install file-viewer --marketplace cam4phor/cat-is-cooked
 - Tables that are too wide for the pane are redrawn as wrapped columns, or as a stacked list if even that does not fit.
 - Click a table cell to copy just that cell's text (a toast confirms it). Selecting with the mouse takes whole screen lines, so it would also take the neighbouring columns of a wrapped cell.
 - Bookmarks: the star at the top right of the pane (or `b`) adds or removes the current file; filled means bookmarked. Hover the bookmark icon at the top left to see the list (the entry under the pointer goes bold); click one to open it. A click on the icon (or `l`) keeps the list open. Bookmarks are kept across sessions; `/view --bookmark` toggles the current file too.
-- Keys, while the pane has the keyboard (click an empty part of it; Esc goes back to the prompt): `o` outline, `/` find, `n`/`p` next/previous match, `b` bookmark, `l` bookmark list, `1`-`9` open a bookmark, `q` close, `?` show the keys. The arrows, PageUp/PageDown and Home/End scroll; Tab walks the table cells and Enter copies one. Letters typed at the prompt stay in the prompt.
+- Keys, while the pane has the keyboard (click an empty part of it; Esc goes back to the prompt): `f` full window, `o` outline, `/` find, `n`/`p` next/previous match, `b` bookmark, `l` bookmark list, `1`-`9` open a bookmark, `q` close, `?` show the keys. The arrows, PageUp/PageDown and Home/End scroll; Tab walks the table cells and Enter copies one. Letters typed at the prompt stay in the prompt.
 - `/view --close` closes the pane; `/view` with no path reopens the last file.
 - Paths may be relative to the session's folder, start with `~`, be written as an `@path` mention, or be quoted (`/view "My Notes/plan.md"`) when they hold spaces.
 
@@ -50,6 +50,10 @@ claude plugin install file-viewer --marketplace cam4phor/cat-is-cooked
 - **Outline**: `≡` (or `o`) lists every heading with a rough token size for its section. Click one to jump to it.
 - **Find**: `⌕` (or `/`) opens a find bar. Type, then Enter (or `n`) goes to the next matching line and `p` to the one before. The match is shown above its paragraph with its line number.
 - **Sections**: hover a heading for `⧉ copy`, which copies the whole section as written in Markdown, `⧉ text`, which copies it as plain text with paragraphs joined, and `@ ask`, which puts `path:lines (section "…")` in your prompt for you to finish. `@ ask` on the path row does the same for the whole file.
+- **Full window**: `f` (or `/view --full`) gives the whole window to the pane for reading; Esc brings back the side-by-side view.
+- **New files**: when Claude writes a new Markdown file (a report, a plan), it opens in the pane. Files under `~/.claude/` (memory notes, scratch) don't, except plans. `/view --follow` turns this off or on again (kept across sessions).
+- **Instructions**: `/view --memory` lists the instruction files this session loaded (CLAUDE.md files, CLAUDE.local.md, the memory index, `@` imports) by tier, with each one's lines and rough tokens, and warns when a file was only partly loaded. `↗` opens one.
+- **Missing links**: a link to a file that isn't there shows as `✗ name (missing)`.
 - **Changes**: when a Markdown file changes after you open it (Claude edited it, say), a green bar marks each new or changed paragraph. The footer counts them: `↓ next` visits each one and `✓ seen` clears the marks. This is kept for the session only.
 
 `←` and `→` (or `[` and `]`) go back and forward through the files you opened in this session. The buttons on the top row are padded so they are easy to click; their symbols are as big as your terminal font. Bookmarks are shared by all your sessions; an open pane catches up within a couple of seconds.
