@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import { renderMermaidASCII } from '../hooks/vendor/beautiful-mermaid/ascii/index'
-import { canvasToString, mkCanvas } from '../hooks/vendor/beautiful-mermaid/ascii/canvas'
-import { WORK_LIMIT, withWorkBudget } from '../hooks/vendor/beautiful-mermaid/ascii/work'
+import { canvasToString, increaseRoleCanvasSize, increaseSize, mergeCanvases, mkCanvas, mkRoleCanvas } from '../hooks/vendor/beautiful-mermaid/ascii/canvas'
+import { COLUMN_COST, COPY_CELL_COST, MERGE_CELL_COST, TEXT_CELL_COST, WORK_LIMIT, withWorkBudget, workLeft } from '../hooks/vendor/beautiful-mermaid/ascii/work'
 
 test('the vendored engine draws a flowchart', () => {
   const out = renderMermaidASCII('flowchart LR\n  A --> B', { colorMode: 'none' })
@@ -65,9 +65,9 @@ test('the work limit throws instead of running on', () => {
 })
 
 test('one work budget spans every render inside withWorkBudget', () => {
-  const src = chain('TD', 60) // about 1.8M units per render
+  const src = chain('TD', 60) // about 3.7M units per render
   expect(renderMermaidASCII(src, { colorMode: 'none' })).toContain('n59')
-  expect(() => withWorkBudget(3_000_000, () => {
+  expect(() => withWorkBudget(5_000_000, () => {
     renderMermaidASCII(src, { colorMode: 'none' })
     renderMermaidASCII(src, { colorMode: 'none' })
   })).toThrow('mermaid: work limit')
@@ -75,13 +75,13 @@ test('one work budget spans every render inside withWorkBudget', () => {
 })
 
 test('a nested withWorkBudget gives the outer budget back', () => {
-  const src = chain('TD', 60) // about 1.8M units per render
-  expect(() => withWorkBudget(3_000_000, () => {
+  const src = chain('TD', 60) // about 3.7M units per render
+  expect(() => withWorkBudget(5_000_000, () => {
     withWorkBudget(100_000_000, () => {
       renderMermaidASCII(src, { colorMode: 'none' })
       renderMermaidASCII(src, { colorMode: 'none' })
     })
-    renderMermaidASCII(src, { colorMode: 'none' }) // the outer 3M budget still holds
+    renderMermaidASCII(src, { colorMode: 'none' }) // the outer 5M budget still holds
     renderMermaidASCII(src, { colorMode: 'none' })
   })).toThrow('mermaid: work limit')
 })
@@ -129,8 +129,25 @@ test("the plan's large diagram leaves 15% of the work limit spare", () => {
   expect(withWorkBudget(Math.floor(WORK_LIMIT * 0.85), () => renderMermaidASCII(src, { colorMode: 'none' }))).toContain('n119')
 })
 
-test('turning a canvas into text is charged to the work budget', () => {
+test('each kind of canvas work is charged what it costs in the mod', () => {
+  // Units are calibrated to time (VENDORED.md edit 6): a new cell is 1, reading a cell into text TEXT_CELL_COST,
+  // copying a cell when a canvas grows COPY_CELL_COST, and reading a cell to merge it MERGE_CELL_COST.
+  const spent = (fn: () => unknown) => withWorkBudget(1e12, () => { fn(); return 1e12 - workLeft() })
+  const fresh = () => withWorkBudget(1e12, () => mkCanvas(99, 49)) // 100 columns × 50 rows
+  const cells = 100 * 50
+  expect(spent(() => mkCanvas(99, 49))).toBe(cells + 100 * COLUMN_COST)
+  expect(spent(() => canvasToString(fresh()))).toBe(cells * TEXT_CELL_COST)
+  const grown = 101 * 50 // one column wider
+  expect(spent(() => increaseSize(fresh(), 100, 49))).toBe(grown + 101 * COLUMN_COST + grown * COPY_CELL_COST)
+  const roles = withWorkBudget(1e12, () => mkRoleCanvas(99, 49))
+  expect(spent(() => increaseRoleCanvasSize(roles, 100, 49))).toBe(grown + 101 * COLUMN_COST + grown * COPY_CELL_COST)
+  const c = fresh()
+  expect(spent(() => mergeCanvases(c, { x: 0, y: 0 }, false, c, c))).toBe(cells + 100 * COLUMN_COST + 3 * cells * MERGE_CELL_COST)
+  expect([TEXT_CELL_COST, COPY_CELL_COST, MERGE_CELL_COST].every(n => n >= 1)).toBe(true)
+})
+
+test('the work limit throws while turning a canvas into text', () => {
   const canvas = withWorkBudget(1e9, () => mkCanvas(999, 999)) // 1,000 × 1,000 cells
-  expect(() => withWorkBudget(999_999, () => canvasToString(canvas))).toThrow('mermaid: work limit')
-  expect(withWorkBudget(1_000_000, () => canvasToString(canvas)).length).toBe(1000 * 1000 + 999)
+  expect(() => withWorkBudget(1_000_000 * TEXT_CELL_COST - 1, () => canvasToString(canvas))).toThrow('mermaid: work limit')
+  expect(withWorkBudget(1_000_000 * TEXT_CELL_COST, () => canvasToString(canvas)).length).toBe(1000 * 1000 + 999)
 })

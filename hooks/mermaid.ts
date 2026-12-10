@@ -10,8 +10,8 @@ export const MERMAID_KINDS: readonly string[] = [
 export const MERMAID_MAX = 20_000
 
 // Parsing isn't charged to the engine's work budget, and some of its regexes take
-// time quadratic in a line's length (V8: ~5 ns per character squared). Up to six
-// renders parse the source, so these bounds keep all the parsing at most ~125 ms.
+// time quadratic in a line's length (V8: ~5 ns per character squared). Up to two
+// renders parse the source, so these bounds keep all the parsing at most ~40 ms.
 const LINE_MAX = 1_000
 const SQUARES_MAX = 4_000_000 // Σ (line length)²
 
@@ -58,12 +58,15 @@ export function kindOf(source: string): string | undefined {
   return word && (MERMAID_KINDS.includes(word) || OTHER_KINDS.includes(word)) ? word : undefined
 }
 
-/** Code points in `l`: UTF-16 units minus the low halves of surrogate pairs. */
+/** Code points in `l`, as Array.from counts them: UTF-16 units minus the low halves of surrogate pairs. A lone surrogate (the engine splits pairs) counts as one. */
 function codePoints(l: string): number {
   let n = l.length
-  for (let i = 0; i < l.length; i++) {
+  for (let i = 1; i < l.length; i++) {
     const c = l.charCodeAt(i)
-    if (c >= 0xdc00 && c <= 0xdfff) n--
+    if (c >= 0xdc00 && c <= 0xdfff) {
+      const prev = l.charCodeAt(i - 1)
+      if (prev >= 0xd800 && prev <= 0xdbff) n--
+    }
   }
   return n
 }

@@ -150,6 +150,33 @@ test('a sequence diagram as big as the work limit is too big, within 600 ms', ()
   expect(ms).toBeLessThan(600)
 })
 
+// The costliest shapes at the work limit's cliff: `under` is the largest size within WORK_LIMIT (98–100% of it),
+// `over` the next size up (sizes found by measuring units at WORK_LIMIT = 41.5M). A drawMermaid call runs synchronously in Claude Code's UI, so each must return in 600 ms.
+const seqFan = (n: number) => ['sequenceDiagram', ...Array.from({ length: n }, (_, i) => `  P${i + 1}->>P0: m${i + 1}\n  P0-->>P${i + 1}: r${i + 1}`)].join('\n')
+const NEAR_LIMIT: [string, (n: number) => string, number][] = [
+  ['a sequence fan-out and fan-in', seqFan, 370],
+  ['a class tree with members', n => ['classDiagram', ...Array.from({ length: n }, (_, i) => `  class C${i} {\n    +int a${i}\n    +m${i}()\n  }`),
+    ...Array.from({ length: n - 1 }, (_, i) => `  C${(i + 1) >> 1} --> C${i + 1} : r${i}`)].join('\n'), 107],
+  ['a class inheritance chain', n => ['classDiagram', ...Array.from({ length: n }, (_, i) => `  C${i} <|-- C${i + 1}`)].join('\n'), 654],
+  ['an ER chain', n => ['erDiagram', ...Array.from({ length: n - 1 }, (_, i) => `  E${i} ||--o{ E${i + 1} : r${i}`)].join('\n'), 242],
+  ['a chain of subgraphs', n => ['flowchart TD', ...Array.from({ length: n }, (_, i) => `  subgraph S${i}\n    A${i} --> B${i}\n  end`),
+    ...Array.from({ length: n - 1 }, (_, i) => `  B${i} --> A${i + 1}`)].join('\n'), 69],
+  ['a stack of nested subgraphs', n => ['flowchart TD', ...Array.from({ length: n }, (_, i) => `  subgraph S${i}`), '  A --> B', ...Array.from({ length: n }, () => '  end')].join('\n'), 65],
+  ['a state chain', n => ['stateDiagram-v2', '  [*] --> S0', ...Array.from({ length: n - 1 }, (_, i) => `  S${i} --> S${i + 1}`), `  S${n - 1} --> [*]`].join('\n'), 189],
+  ['a chain with cross edges', n => [chain(120), ...Array.from({ length: n }, (_, i) => `  N${i % 80} --> N${(i % 80) + 40}`)].join('\n'), 87],
+  ['a flowchart fan-out', n => ['flowchart TD', ...Array.from({ length: n }, (_, i) => `  R --> C${i}`)].join('\n'), 106],
+  ['a flowchart fan-in', n => ['flowchart TD', ...Array.from({ length: n }, (_, i) => `  C${i} --> R`)].join('\n'), 116],
+]
+for (const [name, gen, under] of NEAR_LIMIT) {
+  test(`at the work limit's cliff, ${name} returns within 600 ms`, () => {
+    for (const n of [under, under + 1]) {
+      const { r, ms } = timed(gen(n), 80)
+      const status = r.ok || r.reason.startsWith('too wide') ? 'drawn' : r.reason === 'too big to draw' ? 'too big' : r.reason // drawn: ok, or drawn and too wide
+      expect(`${name} ${n}: ${status}, ${ms <= 600 ? 'in time' : `${ms} ms`}`).toBe(`${name} ${n}: ${n === under ? 'drawn' : 'too big'}, in time`)
+    }
+  })
+}
+
 test('a 20-node chain draws, then comes from the cache', () => {
   const a = drawMermaid(chain(20), 80)
   expect(a.ok).toBe(true)
@@ -219,6 +246,14 @@ test('fitToWidth: only the first render\'s crash is an error; a top-down crash o
   expect(fitToWidth('flowchart LR\nA', 18, fake({ 'flowchart LR': 40, 'flowchart TD': 'limit' }).render)).toEqual({ narrowest: 40 })
   expect(() => fitToWidth('flowchart LR\nA', 20, fake({ 'flowchart LR': 'throw' }).render)).toThrow('Cannot set properties')
   expect(() => fitToWidth('flowchart TD\nA', 20, fake({ 'flowchart TD': 'limit' }).render)).toThrow('mermaid: work limit')
+})
+
+test('a lone surrogate the engine splits off counts as one column', () => {
+  // The ER engine cuts "😀😀" mid-pair: a line of 20 code points (Array.from) that once measured 19.
+  const src = 'erDiagram\n E0 ||--o{ E1 : "𝔸"\n E1 ||--o{ E2 : "😀😀"\n E2 ||--o{ E1 : "a"'
+  const at = (w: number) => { const r = drawMermaid(src, w); return r.ok ? `ok, widest ${Math.max(...r.lines.map(cp))}` : r.reason }
+  expect(at(19)).toBe('too wide for the pane (20 columns, the pane has 19) — f gives it the whole window')
+  expect(at(20)).toBe('ok, widest 20')
 })
 
 test('mermaidKey is stable and differs by source', () => {

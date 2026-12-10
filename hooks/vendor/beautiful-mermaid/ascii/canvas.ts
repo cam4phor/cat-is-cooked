@@ -8,7 +8,7 @@
 
 import type { Canvas, DrawingCoord, RoleCanvas, CharRole, AsciiTheme, ColorMode } from './types'
 import { colorizeLine, DEFAULT_ASCII_THEME } from './ansi'
-import { spendWork, COLUMN_COST } from './work'
+import { spendWork, COLUMN_COST, COPY_CELL_COST, MERGE_CELL_COST, TEXT_CELL_COST } from './work'
 
 // claude-file-viewer edit: roles only feed coloured output. With colorMode 'none'
 // renderMermaidASCII turns tracking off, which skips about a third of the drawing time.
@@ -81,6 +81,7 @@ export function increaseRoleCanvasSize(roleCanvas: RoleCanvas, newX: number, new
   const targetX = Math.max(newX, currX)
   const targetY = Math.max(newY, currY)
   const grown = mkRoleCanvas(targetX, targetY)
+  spendWork((targetX + 1) * (targetY + 1) * COPY_CELL_COST) // claude-file-viewer edit: work budget (visits every cell to copy it)
   for (let x = 0; x < grown.length; x++) {
     for (let y = 0; y < grown[0]!.length; y++) {
       if (x < roleCanvas.length && y < roleCanvas[0]!.length) {
@@ -166,6 +167,7 @@ export function increaseSize(canvas: Canvas, newX: number, newY: number): Canvas
   const targetX = Math.max(newX, currX)
   const targetY = Math.max(newY, currY)
   const grown = mkCanvas(targetX, targetY)
+  spendWork((targetX + 1) * (targetY + 1) * COPY_CELL_COST) // claude-file-viewer edit: work budget (visits every cell to copy it)
   for (let x = 0; x < grown.length; x++) {
     for (let y = 0; y < grown[0]!.length; y++) {
       if (x < canvas.length && y < canvas[0]!.length) {
@@ -242,6 +244,10 @@ export function mergeCanvases(
   }
 
   const merged = mkCanvas(maxX, maxY)
+  // claude-file-viewer edit: work budget (reads every cell of the base and of each overlay)
+  let read = base.length * (base[0]?.length ?? 0)
+  for (const overlay of overlays) read += overlay.length * (overlay[0]?.length ?? 0)
+  spendWork(read * MERGE_CELL_COST)
 
   // Copy base
   for (let x = 0; x <= maxX; x++) {
@@ -297,7 +303,7 @@ export interface CanvasToStringOptions {
  */
 export function canvasToString(canvas: Canvas, options?: CanvasToStringOptions): string {
   const [maxX, maxY] = getCanvasSize(canvas)
-  spendWork((maxX + 1) * (maxY + 1)) // claude-file-viewer edit: work budget (reads every cell, column by column)
+  spendWork((maxX + 1) * (maxY + 1) * TEXT_CELL_COST) // claude-file-viewer edit: work budget (reads every cell, column by column, and the wrapper trims and measures the text)
   const lines: string[] = []
 
   const roleCanvas = options?.roleCanvas
