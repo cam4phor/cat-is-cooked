@@ -2,6 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren, RenderSurface } from 'claude-code'
 
 import type { Viewed, Touched, Finder, Seen, ReplyAt, Goto, Instruction } from '../types'
+import { parseLines, walkBack, historyMarkdown, compactHeading, dayOf, hhmm, type Turn, type Parent } from './transcript'
 
 const PANE = 'file-viewer'
 const viewed = atom({ plugin: 'file-viewer', key: 'viewed' } as const, { path: '', mtimeMs: 0 }, {
@@ -241,7 +242,12 @@ export const around = (line: string, query: string, width: number): [string, str
 export const REPLY = 'claude:reply'
 // And for the list of instruction files this session loaded.
 export const MEMORY = 'claude:memory'
-const isPage = (p: string) => p === REPLY || p === MEMORY
+// And for a session's whole conversation: this one, or another by its id.
+export const HISTORY = 'claude:history'
+export const SESSION_PREFIX = 'claude:session:'
+const isHistoryPage = (p: string) => p === HISTORY || p.startsWith(SESSION_PREFIX)
+const sessionIdOf = (p: string) => (p.startsWith(SESSION_PREFIX) ? p.slice(SESSION_PREFIX.length) : undefined)
+const isPage = (p: string) => p === REPLY || p === MEMORY || isHistoryPage(p)
 
 type Message = { role: 'user' | 'assistant'; text: string; uuid?: string; toolResults?: unknown[] }
 
@@ -556,6 +562,8 @@ const SEEN_FILES = 30
 const replyAt = atom({ plugin: 'file-viewer', key: 'replyAt' } as const, { uuid: '' } as ReplyAt, { shape: 'replyAt-1' })
 // Bumped when a turn ends, so the reply view reads the transcript again.
 const replyTick = atom({ plugin: 'file-viewer', key: 'replyTick' } as const, 0, { shape: 'replyTick-1' })
+// Bumped when a session's history has read more, so its page draws again.
+const histTick = atom({ plugin: 'file-viewer', key: 'histTick' } as const, 0, { shape: 'histTick-1' })
 const goto = atom({ plugin: 'file-viewer', key: 'goto' } as const, { path: '', line: -1 } as Goto, { shape: 'goto-1' })
 // Whether a question from Claude opens its reply in the pane; kept across sessions.
 const FOLLOW_KEY = 'followQuestions'
@@ -598,6 +606,7 @@ const helpText = () => [
   '/view                         reopen the last file',
   '/view --reply                 Claude\'s latest reply in the pane',
   '/view --memory                the instruction files this session loaded',
+  '/view --history               this whole session, what compaction hid included',
   '/view --full                  the pane fills the window (Esc goes back)',
   '/view --follow                new Markdown files Claude writes open here: off or on',
   '/view --questions             the reply behind a question opens here: off or on',
@@ -612,6 +621,7 @@ const KEYS = [
   '- **❝** shows Claude\'s latest reply here (‹ › for earlier ones, ⧉ text copies it as plain text); it also opens by itself when Claude asks you a question',
   '- links in a file open here (↗ another file, ↓ a heading); `/view file.md:40` or `/view file.md#heading` opens at that spot',
   '- **f** fills the window with the pane for reading (Esc goes back); `/view --full` does the same',
+  '- `/view --history` shows this whole session, from before each compaction too; **↑ earlier** at the top reads further back',
   '- `/view --memory` lists the instruction files this session loads (CLAUDE.md, memory, imports) with their sizes',
   '- a new Markdown file Claude writes opens here by itself; `/view --follow` turns that off or on',
   '- **o** outline: every heading with its size in tokens; click one to jump there',
@@ -767,7 +777,10 @@ async function copyText($: EngineInterface, text: string, surface: RenderSurface
   $.ui.toast(done.isCopied ? said : `Could not copy (${done.reason})`)
 }
 
-const titleOf = (path: string) => (path === REPLY ? "Claude's reply" : path === MEMORY ? 'Instructions' : baseName(path))
+const titleOf = (path: string) => (path === REPLY ? "Claude's reply" : path === MEMORY ? 'Instructions'
+  : path === HISTORY ? 'This session'
+  : path.startsWith(SESSION_PREFIX) ? clean(readers.get(path)?.title ?? path.slice(SESSION_PREFIX.length))
+  : baseName(path))
 
 // Bring an element of the pane into view. It may only appear with the redraw an update
 // just asked for, so a refusal is tried again a few times.
@@ -805,18 +818,18 @@ async function openAt($: EngineInterface, path: string, where: { line?: number; 
   await update($, overlays, o => ({ ...o, list: false }))
   const failed = await show($, path)
   if (failed) return failed
-  if (isOpening) await $.ui.open({ id: PANE, title: baseName(path) })
+  if (isOpening) await $.ui.open({ id: PANE, title: titleOf(path) })
+  const bodyOf = () => (isHistoryPage(path) ? Promise.resolve(pageBody(path)) : readBody($, path).then(r => r.body, () => ''))
   let line = where.line !== undefined ? where.line - 1 : undefined
   if (line === undefined && where.anchor) {
-    const body = await readBody($, path).then(r => r.body, () => '')
-    line = anchorLine(body, where.anchor)
-    if (line === undefined) return `No heading "${where.anchor}" in ${baseName(path)}`
+    line = anchorLine(await bodyOf(), where.anchor)
+    if (line === undefined) return `No heading "${where.anchor}" in ${titleOf(path)}`
   }
   await update($, goto, (): Goto => ({ path, line: line ?? -1 }))
   if (line === undefined) return undefined
   const { raw } = await read($, overlays)
-  const body = await readBody($, path).then(r => r.body, () => '')
-  const formatted = isMarkdownPath(path) && !raw
+  const body = await bodyOf()
+  const formatted = (isPage(path) || isMarkdownPath(path)) && !raw
   await scrollTo($, `${formatted ? 'b' : 'r'}${blockIndex(formatted ? segments(body) : undefined, line)}`, 'center')
   return undefined
 }
@@ -849,6 +862,207 @@ async function loadMemory($: EngineInterface) {
   }
   const files = (await Promise.all(found.map(f => sized(f)))).filter((f): f is NonNullable<typeof f> => f !== undefined)
   return { files, isExact: false }
+}
+
+// Session transcripts are read from the end a page at a time, so a session of any size
+// opens at once. The first view reads on until it shows the latest compaction, up to a cap.
+export const PAGE_BYTES = 2 * 1024 * 1024
+const FIRST_VIEW_BYTES = 8 * 1024 * 1024
+// FILE_VIEWER_PAGE_BYTES reads smaller pages (tests: the hooks run in a module of their
+// own, so only something they read through $ reaches them).
+async function pageSize($: EngineInterface): Promise<number> {
+  const asked = Number(await $.env.get('FILE_VIEWER_PAGE_BYTES').catch(() => undefined))
+  return Number.isInteger(asked) && asked > 0 ? Math.min(asked, PAGE_BYTES) : PAGE_BYTES
+}
+const MISSING = "The earlier part of this session was in a file that no longer exists (Claude Code's cleanup may have deleted it)."
+const NOTHING_YET = 'Nothing in this session yet.'
+
+// One session read backwards. Its files are parts, oldest first; the oldest is the one
+// being read, from `end` back. `target` is the next entry on the conversation's path to
+// find; `fresh` until a page names where the path ends.
+type Part = { via?: 'compact' | 'clear'; turns: Turn[] }
+type Reader = {
+  pageBytes: number; files: string[]; file: string; end: number; fresh: boolean; target?: string
+  parts: Part[]; parents: Parent[]; rewoundAt: string[]; strays: Set<string>
+  done: boolean; missing: boolean; seen: Set<string>; loadedAt: number; fileSize: number
+  title?: string; forkedFrom?: { id: string; title: string }; grew?: boolean
+}
+// By page id. Kept here, not in state: they hold a whole conversation's text. Only the
+// last few opened are kept, so reading many sessions does not add up.
+const readers = new Map<string, Reader>()
+const READERS_KEPT = 4
+
+const dirOf = (p: string) => p.slice(0, p.lastIndexOf('/'))
+const idOf = (p: string) => (p.split('/').pop() ?? '').replace(/\.jsonl$/, '')
+const turnsOf = (r: Reader) => r.parts.flatMap(part => part.turns)
+const utf8 = new TextDecoder()
+const fromBase64 = (base64: string): Uint8Array => {
+  const native = (Uint8Array as unknown as { fromBase64?: (s: string) => Uint8Array }).fromBase64
+  if (native) return native.call(Uint8Array, base64)
+  const bin = atob(base64)
+  const out = new Uint8Array(bin.length)
+  for (let k = 0; k < bin.length; k++) out[k] = bin.charCodeAt(k)
+  return out
+}
+
+// The whole lines before `end`, as bytes decoded together, so a character cut by a page
+// edge is never split: a page starts just after its first newline, and the part line
+// before that is read again with the next page. A line longer than a page reads on back.
+async function readPage($: EngineInterface, r: Reader): Promise<{ text: string; read: number }> {
+  const chunks: Uint8Array[] = []
+  let end = r.end
+  let start = end
+  let k = -1
+  for (;;) {
+    start = Math.max(0, end - r.pageBytes)
+    const bytes = fromBase64((await $.fs.read(r.file, { as: 'bytes', offset: start, length: end - start })).base64)
+    chunks.unshift(bytes)
+    if (start === 0) { k = -1; break }
+    // The newline that ends the newest piece starts nothing in it: its line began earlier.
+    const limit = chunks.length === 1 ? bytes.length - 1 : bytes.length
+    k = bytes.indexOf(10)
+    if (k >= 0 && k < limit) break
+    end = start
+  }
+  const read = chunks.reduce((a, c) => a + c.length, 0)
+  const all = new Uint8Array(read)
+  let at = 0
+  for (const c of chunks) { all.set(c, at); at += c.length }
+  r.end = start + k + 1
+  return { text: utf8.decode(all.subarray(k + 1)), read }
+}
+
+// A session's title from the end of its file, where Claude Code writes it.
+async function sessionTitleOf($: EngineInterface, file: string): Promise<string | undefined> {
+  try {
+    const { size } = await $.fs.stat(file)
+    const start = Math.max(0, size - 256 * 1024)
+    const { base64 } = await $.fs.read(file, { as: 'bytes', offset: start, length: size - start })
+    return parseLines(utf8.decode(fromBase64(base64)), idOf(file)).title
+  } catch {
+    return undefined
+  }
+}
+
+// At the start of a file: a compacted or cleared session goes on in the file it came
+// from, read as part of it. Each file once, so a chain that loops stops. A fork or a
+// launch is only named, as a link.
+async function nextFile($: EngineInterface, r: Reader): Promise<void> {
+  const on = r.parents.find(p => p.via === 'compact' || p.via === 'clear')
+  if (on && !r.seen.has(on.id)) {
+    r.seen.add(on.id)
+    const file = `${dirOf(r.file)}/${on.id}.jsonl`
+    const size = await $.fs.stat(file).then(st => st.size, () => -1)
+    if (size < 0) { r.missing = true; r.done = true; return }
+    r.parts.unshift({ via: on.via === 'clear' ? 'clear' : 'compact', turns: [] })
+    r.files.push(file)
+    r.file = file
+    r.end = size
+    r.parents = []
+    r.fresh = r.target === undefined
+    return
+  }
+  r.done = true
+  const link = on ? undefined : r.parents.find(p => p.via === 'fork' || p.via === 'launch')
+  if (link) r.forkedFrom = { id: link.id, title: (await sessionTitleOf($, `${dirOf(r.file)}/${link.id}.jsonl`)) ?? link.id }
+}
+
+// One page further back; the bytes it read.
+async function loadPage($: EngineInterface, r: Reader): Promise<number> {
+  if (r.done) return 0
+  let read = 0
+  if (r.end > 0) {
+    const page = await readPage($, r)
+    read = page.read
+    const parsed = parseLines(page.text, idOf(r.file))
+    if (r.files.length === 1 && r.title === undefined && parsed.title) r.title = parsed.title
+    // The first "derived-from" in the file counts: pages come in from the end.
+    if (parsed.parents.length) r.parents = parsed.parents
+    if (r.fresh && parsed.leaf) { r.target = parsed.leaf; r.fresh = false }
+    if (!r.fresh) {
+      const walked = walkBack(parsed.nodes, r.target, r.strays)
+      const part = r.parts[0]
+      if (part) part.turns = [...walked.shown, ...part.turns]
+      r.rewoundAt = [...walked.rewoundAt, ...r.rewoundAt]
+      r.target = walked.next
+    }
+  }
+  // The file's start, or the start of the path in it.
+  if (r.end === 0 || (!r.fresh && r.target === undefined)) await nextFile($, r)
+  const first = turnsOf(r)[0]
+  const t = first ? Date.parse(first.at) : NaN
+  if (!isNaN(t)) r.loadedAt = t
+  return read
+}
+
+// The page's Markdown: a fork's link, then each file's turns, oldest first.
+const historyBody = (r: Reader): string => {
+  const out: string[] = []
+  if (r.forkedFrom) {
+    const title = r.forkedFrom.title.replace(/[\s\[\]"]+/g, ' ').trim()
+    out.push(`[↖ forked from "${title}"](${SESSION_PREFIX}${r.forkedFrom.id})`)
+  }
+  r.parts.forEach((part, k) => {
+    const md = historyMarkdown(part.turns, r.rewoundAt, Date.now())
+    if (md) out.push(md)
+    if (k < r.parts.length - 1) out.push(`— continued from the session file before (${part.via === 'clear' ? 'cleared' : 'compacted'}) —`)
+  })
+  return clean(out.join('\n\n'))
+}
+const pageBody = (page: string) => {
+  const r = readers.get(page)
+  return r ? historyBody(r) : ''
+}
+
+// Read more of a session's history, at least one page.
+async function loadEarlier($: EngineInterface, page: string, maxBytes?: number): Promise<void> {
+  const r = readers.get(page)
+  if (!r || r.done) return
+  let read = 0
+  do read += await loadPage($, r)
+  while (!r.done && read < (maxBytes ?? r.pageBytes))
+  await update($, histTick, n => n + 1)
+}
+
+async function scrollToEnd($: EngineInterface): Promise<void> {
+  for (let tries = 0; tries < 8; tries++) {
+    const moved = await $.ui.scroll({ to: 'end', in: PANE }).catch(() => ({ deny: 'failed' }))
+    if (!('deny' in moved) || moved.deny === undefined) return
+    await $.clock.sleep(80).catch(() => undefined)
+  }
+}
+
+// A session's history in the pane: this one, or another by id. It opens at the latest
+// compaction, so what it hid is on screen first; with none, or `atEnd`, at the end.
+// Says where it opened.
+export async function openHistory($: EngineInterface, sessionId?: string, atEnd = false): Promise<string> {
+  const page = sessionId ? `${SESSION_PREFIX}${sessionId}` : HISTORY
+  const own = await $.session.info().then(i => i.transcriptPath ?? '', () => '')
+  const file = !sessionId ? own : own ? `${dirOf(own)}/${sessionId}.jsonl` : ''
+  const r: Reader = {
+    pageBytes: await pageSize($), files: file ? [file] : [], file, end: 0, fresh: true, parts: [{ turns: [] }], parents: [], rewoundAt: [],
+    strays: new Set(), done: !file, missing: false, seen: new Set(file ? [idOf(file)] : []), loadedAt: 0, fileSize: 0,
+  }
+  if (file) {
+    const size = await $.fs.stat(file).then(st => st.size, () => -1)
+    if (size < 0) r.done = true
+    else { r.end = size; r.fileSize = size }
+  }
+  readers.delete(page)
+  readers.set(page, r)
+  for (const old of readers.keys()) if (readers.size > READERS_KEPT) readers.delete(old)
+  let read = 0
+  while (!r.done && read < FIRST_VIEW_BYTES && !turnsOf(r).some(t => t.kind === 'compact')) read += await loadPage($, r)
+  await update($, histTick, n => n + 1)
+  await update($, overlays, o => ({ ...o, list: false, raw: false }))
+  const latest = turnsOf(r).filter((t): t is Extract<Turn, { kind: 'compact' }> => t.kind === 'compact').pop()
+  if (latest && !atEnd && !(await openAt($, page, { anchor: slug(compactHeading(latest)) }))) {
+    const d = new Date(latest.at)
+    return `at the latest compaction (${dayOf(d)} ${hhmm(d)})`
+  }
+  await openPage($, page)
+  await scrollToEnd($)
+  return 'at its end'
 }
 
 async function openPage($: EngineInterface, page: string): Promise<void> {
@@ -959,7 +1173,7 @@ export const register: Register = on => {
     await $.command.register({
       name: 'view',
       description: 'Show a file in the side pane: /view path/to/file.md (relative, ~ or absolute)',
-      argumentHint: '<path>[:line|#heading] | --help | --reply | --memory | --full | --follow | --questions | --bookmark | --close',
+      argumentHint: '<path>[:line|#heading] | --help | --reply | --history | --memory | --full | --follow | --questions | --bookmark | --close',
     })
     // Once per new version: a line on what it added (or, on a first install, how to start).
     if (e.isInteractive) {
@@ -982,6 +1196,15 @@ export const register: Register = on => {
       await loadBookmarks($)   // another session may have changed them
       const now = await read($, viewed)
       if (!now.path) return
+      if (isHistoryPage(now.path)) {
+        const r = readers.get(now.path)
+        const own = r?.files[0]
+        if (r && own && !r.grew && (await $.fs.stat(own).then(st => st.size, () => 0)) > r.fileSize) {
+          r.grew = true
+          await update($, histTick, n => n + 1)
+        }
+        return
+      }
       try {
         const { mtimeMs } = await $.fs.stat(now.path)
         if (mtimeMs !== now.mtimeMs) await update($, viewed, v => ({ ...v, mtimeMs }))
@@ -1030,6 +1253,10 @@ export const register: Register = on => {
     if (typed === '--bookmark') {
       const { path: current } = await read($, viewed)
       return { text: current ? await toggleBookmark($, current) : 'Nothing to bookmark yet: /view a file first.' }
+    }
+    if (typed === '--history') {
+      const where = await openHistory($)
+      return { text: `Showing this session in the pane ${where}, what compaction hid included. ↑ earlier at the top reads further back.` }
     }
     // Every known flag is handled above: a leftover --word is a typo, not a file.
     if (typed.startsWith('--') && !typed.includes('/')) {
@@ -1084,6 +1311,9 @@ export const register: Register = on => {
     const touched = await read($, recent)
     const isReply = path === REPLY
     const isMemory = path === MEMORY
+    const isHistory = isHistoryPage(path)
+    const reader = isHistory ? readers.get(path) : undefined
+    if (isHistory) await read($, histTick)
     const isMarkdown = isPage(path) || isMarkdownPath(path)
     const isFormatted = isMarkdown && !pinned.raw
     const copyPath = (surface: RenderSurface) => copyText($, path, surface, `Copied the path: ${baseName(path)}`)
@@ -1157,6 +1387,10 @@ export const register: Register = on => {
       {isMemory ? (
         <Box key="path" flexDirection="row" paddingX={1}>
           <Text dimColor>Instruction files: CLAUDE.md, memory and their imports</Text>
+        </Box>
+      ) : isHistory ? (
+        <Box key="path" flexDirection="row" paddingX={1}>
+          <Text dimColor>{path === HISTORY ? 'This session as it was, what compaction hid included' : `Session: ${titleOf(path)}`}</Text>
         </Box>
       ) : isReply ? (
         <Box key="path" flexDirection="row" justifyContent="space-between" paddingX={1}>
@@ -1241,6 +1475,11 @@ export const register: Register = on => {
       const { files, isExact } = await loadMemory($)
       body = memoryPage(files, isExact, homeDir)
       size = Array.from(body).length
+    } else if (isHistory) {
+      if (!reader) return bare(<Button key="hist-reopen" plain dimColor label="↻ read this session again" onPress={() => openHistory($, sessionIdOf(path))} />)
+      body = historyBody(reader)
+      if (!body.trim() && reader.done) return bare(<Text dimColor>{reader.missing ? MISSING : NOTHING_YET}</Text>)
+      size = Array.from(body).length
     } else if (isReply) {
       if (!replyText) return bare(<Text dimColor>Claude has not replied yet in this session.</Text>)
       body = replyText
@@ -1251,7 +1490,7 @@ export const register: Register = on => {
       return bare(<Text dimColor>File not found: {showPath(path)}</Text>)
     }
     if (looksBinary(body)) return bare(binary)
-    const isCut = size > MAX_BYTES
+    const isCut = !isPage(path) && size > MAX_BYTES
     // Opened as path:line or path#heading: that line is marked until another file opens.
     const landed = await read($, goto)
     const landing = !isPage(path) && landed.path === path && landed.line >= 0 ? landed.line : undefined
@@ -1280,6 +1519,9 @@ export const register: Register = on => {
       : hits.length === 0 ? 'none'
       : at < 0 ? `${hits.length} ${hits.length === 1 ? 'line' : 'lines'}`
       : `"${preview(find.query)}" ${at + 1}/${hits.length}`
+    // How far back a history page has read, since find sees only that.
+    const loadedBack = reader?.loadedAt
+      ? `loaded back to ${dayOf(new Date(reader.loadedAt))} ${hhmm(new Date(reader.loadedAt))}` : ''
     const findBar = find.isOpen ? (
       <Box key="findbar" flexDirection="row" marginTop={1} paddingX={1}>
         <Box flexGrow={1}>
@@ -1288,7 +1530,7 @@ export const register: Register = on => {
             onInput={v => { void update($, finder, f => ({ ...f, query: v, at: -1 })) }}
             onSubmit={() => { void moveFind(1) }} />
         </Box>
-        <Text dimColor>{` ${count} `}</Text>
+        <Text dimColor>{` ${[count, loadedBack].filter(Boolean).join(' · ')} `}</Text>
         <Button key="find-prev" plain label=" ↑ " onPress={() => moveFind(-1)} />
         <Button key="find-next" plain label=" ↓ " onPress={() => moveFind(1)} />
         <Button key="find-close" plain dimColor label=" ✕ " onPress={toggleFind} />
@@ -1362,12 +1604,29 @@ export const register: Register = on => {
     }
     // A long file is only read in part, so its estimate comes from the size of the whole file.
     const tokens = formatTokens(isCut ? size : Array.from(body).length)
+    // A history page's file that grew since it was read: ↻ reads it again, at its end.
+    const own = reader?.files[0]
+    const grew = reader && own ? await $.fs.stat(own).then(st => st.size > reader.fileSize, () => false) : false
+    const facts = <Text dimColor>{isPage(path) ? `${chars} · ${tokens}` : `${formatSize(size)} · ${chars} · ${tokens} · modified ${when}`}</Text>
     const footer = (
       <Box key="footer" flexDirection="column">
         {changeBar}
-        <Text dimColor>{isPage(path) ? `${chars} · ${tokens}` : `${formatSize(size)} · ${chars} · ${tokens} · modified ${when}`}</Text>
+        {grew ? (
+          <Box flexDirection="row" columnGap={2}>
+            {facts}
+            <Button key="hist-refresh" plain label=" ↻ " onPress={() => openHistory($, sessionIdOf(path), true)} />
+          </Box>
+        ) : facts}
       </Box>
     )
+    // At the top of a history page: read further back, or why it cannot.
+    const histTop = !reader ? null
+      : reader.missing ? <Text key="hist-missing" dimColor>{MISSING}</Text>
+      : !reader.done ? (
+        <Box key="hist-top" flexDirection="row">
+          <Button key="hist-earlier" plain dimColor label={`↑ earlier (${formatSize(reader.end)} more)`} onPress={() => loadEarlier($, path)} />
+        </Box>
+      ) : null
     // The frame: top row, the key list, outline and find bar when asked, any note, the
     // padded scrolling document, the footer, and the bookmark list drawn over the document.
     const frame = (outline: RenderChildren, content: RenderChildren) => (
@@ -1377,7 +1636,7 @@ export const register: Register = on => {
         {outline}
         {findBar}
         {cutNote}
-        <Box key="doc" overflowY="scroll" flexDirection="column" flexGrow={1} paddingX={1} marginTop={1}>{content}</Box>
+        <Box key="doc" overflowY="scroll" flexDirection="column" flexGrow={1} paddingX={1} marginTop={1}>{histTop}{content}</Box>
         {footer}
         {keyOnly}
         {list}
@@ -1522,7 +1781,7 @@ export const register: Register = on => {
     // Links under the paragraph that holds them: another file opens here, a #heading jumps.
     type Hop = { label: string; key: string; go: () => unknown }
     const hops = new Map<number, Hop[]>()
-    const base = isReply ? await $.session.cwd() : path.slice(0, path.lastIndexOf('/')) || '/'
+    const base = isReply || isHistory ? await $.session.cwd() : path.slice(0, path.lastIndexOf('/')) || '/'
     const headLine = new Map(heads.map(({ seg, n }) => [slug(seg.text), n]))
     for (const [n, seg] of segs.entries()) {
       if (seg.kind !== 'md') continue

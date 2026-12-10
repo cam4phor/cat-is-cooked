@@ -103,8 +103,8 @@ export function walkBack(nodes: Node[], from: string | undefined, strays: Set<st
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
 const p2 = (n: number) => String(n).padStart(2, '0')
-const hhmm = (d: Date) => `${p2(d.getHours())}:${p2(d.getMinutes())}`
-const dayOf = (d: Date) => `${d.getDate()} ${MONTHS[d.getMonth()]}`
+export const hhmm = (d: Date) => `${p2(d.getHours())}:${p2(d.getMinutes())}`
+export const dayOf = (d: Date) => `${d.getDate()} ${MONTHS[d.getMonth()]}`
 const k = (n: number) => (n >= 1000 ? `${Math.round(n / 1000)}k` : String(n))
 
 export const compactHeading = (t: Extract<Turn, { kind: 'compact' }>): string => {

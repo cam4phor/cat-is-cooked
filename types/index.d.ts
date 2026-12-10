@@ -27,6 +27,7 @@ declare module 'claude-code' {
       replyTick: Shaped<number>
       goto: Shaped<Goto>
       instructions: Shaped<Instruction[]>
+      histTick: Shaped<number>
     }
   }
 }

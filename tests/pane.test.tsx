@@ -873,7 +873,7 @@ test('/view --help lists everything; an update shows its note once', async ($, o
   expect(toasts[0]).toContain(`file-viewer ${VERSION}:`)
   expect(kept.seenVersion).toBe(VERSION)
   const help = JSON.stringify(await $.command.run({ command: 'view', args: '--help', ...typed }))
-  for (const flag of ['--reply', '--memory', '--full', '--follow', '--questions', '--bookmark', '--close', 'outline']) expect(help).toContain(flag)
+  for (const flag of ['--reply', '--memory', '--history', '--full', '--follow', '--questions', '--bookmark', '--close', 'outline']) expect(help).toContain(flag)
   expect(help).not.toContain('**')
 })
 
@@ -883,4 +883,145 @@ test('paths under the home folder show from ~', () => {
   expect(tilde('/h/u', '/h/u')).toBe('~')
   expect(tilde('/x/a.md', undefined)).toBe('/x/a.md')
   expect(memoryPage([{ path: '/h/u/.claude/CLAUDE.md', kind: 'user', loadedChars: 4 }], true, '/h/u')).toContain('[CLAUDE.md](~/.claude/CLAUDE.md)')
+})
+
+// Transcripts for /view --history: one JSON entry a line, served by byte range like the host does.
+const J = (o: unknown) => JSON.stringify(o)
+const at = (m: number) => new Date(2026, 11, 3, 10, m).toISOString()
+const Pr = (uuid: string, parent: string | null, text: string, m: number) => J({ type: 'user', uuid, parentUuid: parent, timestamp: at(m), message: { content: text } })
+const Re = (uuid: string, parent: string, text: string, m: number) => J({ type: 'assistant', uuid, parentUuid: parent, timestamp: at(m), message: { content: [{ type: 'text', text }] } })
+const Cut = (uuid: string, logical: string, m: number) => J({ type: 'system', subtype: 'compact_boundary', uuid, parentUuid: null, logicalParentUuid: logical, timestamp: at(m), compactMetadata: { trigger: 'auto', preTokens: 142000, postTokens: 18000 } })
+const From = (id: string, via: string) => J({ type: 'derived-from', sessions: [{ id, via }] })
+const jsonl = (...lines: string[]) => lines.join('\n') + '\n'
+
+// The host's fs for transcripts: bytes as base64, text decoded (a cut character as U+FFFD).
+// `page` is the page size the viewer reads, through FILE_VIEWER_PAGE_BYTES.
+const history = (on: On, files: Record<string, string>, { page, transcriptPath = '/p/s1.jsonl' }: { page?: number; transcriptPath?: string } = {}) => {
+  const reads: Record<string, number> = {}
+  const enc = new TextEncoder()
+  on('command.register', () => ({ value: { command: 'view' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.cwd', () => ({ value: '/w' }))
+  on('session.info', () => ({ value: { transcriptPath } }) as never)
+  on('fs.list', () => ({ value: [] }))
+  on('env.get', (_, e) => ({ value: e.name === 'FILE_VIEWER_PAGE_BYTES' && page ? String(page) : undefined }))
+  on('fs.stat', (_, e) => {
+    const text = files[e.path]
+    if (text === undefined) throw new Error(`stat ${e.path} failed: ENOENT`)
+    return { value: { kind: 'file', size: enc.encode(text).length, mtimeMs: 1, isLink: false } }
+  })
+  on('fs.read', (_, e) => {
+    const text = files[e.path]
+    if (text === undefined) throw new Error(`read ${e.path} failed: ENOENT`)
+    reads[e.path] = (reads[e.path] ?? 0) + 1
+    const all = enc.encode(text)
+    const from = e.offset ?? 0
+    const part = all.subarray(from, e.length === undefined ? all.length : from + e.length)
+    if (e.as === 'bytes') {
+      let bin = ''
+      for (const b of part) bin += String.fromCharCode(b)
+      return { value: { base64: btoa(bin) } }
+    }
+    return { value: new TextDecoder().decode(part) }
+  })
+  return reads
+}
+
+test('--history opens at the latest compaction, and ↑ earlier loads more', async ($, on) => {
+  const file = jsonl(
+    Pr('u1', null, 'earliest question', 1), Re('a1', 'u1', 'first answer', 2),
+    Cut('c1', 'a1', 3), Pr('u2', 'c1', 'after the cut', 4), Re('a2', 'u2', 'done', 5))
+  // Two pages: the newest starts on the newline just before the compaction point.
+  history(on, { '/p/s1.jsonl': file }, { page: file.length - file.indexOf('{"type":"system"') + 1 })
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  // Opened at the ✂ heading: the anchor was found in the page, so it says where.
+  expect(JSON.stringify(await $.command.run({ command: 'view', args: '--history', ...typed })))
+    .toContain('Showing this session in the pane at the latest compaction (3 Dec 10:03)')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /✂ Compacted · 3 Dec 10:03 \(auto\) · Claude's context went from 142k to 18k tokens/ })).toBeDefined()
+  expect(await ui.find({ type: 'Markdown', text: /after the cut/ })).toBeDefined()
+  expect(await ui.find({ type: 'Markdown', text: /earliest question/ })).toBeUndefined()
+  expect(String((await ui.find({ key: 'hist-earlier' }))?.props.label)).toMatch(/^↑ earlier \(\d+ B more\)$/)
+  await ui.press({ key: 'hist-earlier' })
+  expect(await ui.find({ type: 'Markdown', text: /earliest question/ })).toBeDefined()
+  expect(await ui.find({ key: 'hist-earlier' })).toBeUndefined()      // the whole file is read
+  await ui.unmount()
+})
+
+test('a character split by a page edge is shown whole', async ($, on) => {
+  const file = jsonl(Pr('u1', null, 'naïve café 🎉', 1), Re('a1', 'u1', 'ok', 2))
+  const bytes = new TextEncoder().encode(file)
+  const emoji = new TextEncoder().encode(file.slice(0, file.indexOf('🎉'))).length
+  history(on, { '/p/s1.jsonl': file }, { page: bytes.length - (emoji + 2) })   // the first page starts inside 🎉
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '--history', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Markdown', text: /naïve/ }))?.text).toContain('> naïve café 🎉')
+  expect((await ui.find({ key: 'doc' }))?.text).not.toContain('�')
+  await ui.unmount()
+})
+
+test('a line longer than a page is read whole', async ($, on) => {
+  const long = `start ${'x'.repeat(140)} finish`
+  const file = jsonl(Pr('u1', null, long, 1))
+  expect(file.length).toBeGreaterThan(250)
+  history(on, { '/p/s1.jsonl': file }, { page: 100 })
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '--history', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Markdown', text: /finish/ }))?.text).toContain(`> ${long}`)
+  await ui.unmount()
+})
+
+test('history continues into the parent file, and a loop stops', async ($, on) => {
+  const files = {
+    '/p/s1.jsonl': jsonl(From('s0', 'compact'), Cut('c1', 'b0', 5), Pr('u1', 'c1', 'in the child', 6), Re('a1', 'u1', 'ok', 7)),
+    '/p/s0.jsonl': jsonl(From('s1', 'compact'), Pr('p0', null, 'from the parent file', 1), Re('b0', 'p0', 'parent answer', 2)),
+  }
+  const reads = history(on, files)
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '--history', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Markdown', text: /in the child/ })).toBeDefined()
+  await ui.press({ key: 'hist-earlier' })
+  expect(await ui.find({ type: 'Markdown', text: /from the parent file/ })).toBeDefined()
+  expect(await ui.find({ type: 'Markdown', text: /— continued from the session file before \(compacted\) —/ })).toBeDefined()
+  expect(await ui.find({ key: 'hist-earlier' })).toBeUndefined()      // done: s0 leads back to s1
+  expect(reads).toEqual({ '/p/s1.jsonl': 1, '/p/s0.jsonl': 1 })
+  await ui.unmount()
+})
+
+test('a missing parent says so', async ($, on) => {
+  history(on, { '/p/s1.jsonl': jsonl(From('s0', 'compact'), Cut('c1', 'b0', 5), Pr('u1', 'c1', 'still here', 6)) })
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '--history', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Markdown', text: /still here/ })).toBeDefined()
+  expect((await ui.find({ type: 'Text', text: /no longer exists/ }))?.text)
+    .toBe("The earlier part of this session was in a file that no longer exists (Claude Code's cleanup may have deleted it).")
+  expect(await ui.find({ key: 'hist-earlier' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('an empty session says so', async ($, on) => {
+  history(on, {}, { transcriptPath: '' })
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '--history', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /^Nothing in this session yet\.$/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a forked session links to the one it came from', async ($, on) => {
+  history(on, {
+    '/p/s1.jsonl': jsonl(From('s0', 'fork'), Pr('u1', null, 'the fork', 1)),
+    '/p/s0.jsonl': jsonl(Pr('p0', null, 'parent', 0), J({ type: 'custom-title', customTitle: 'Cart [fix]' })),
+  })
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  expect(JSON.stringify(await $.command.run({ command: 'view', args: '--history', ...typed }))).toContain('at its end')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Markdown', text: /forked from/ }))?.text).toBe('[↖ forked from "Cart fix"](claude:session:s0)')
+  expect(await ui.find({ type: 'Markdown', text: /parent/ })).toBeUndefined()
+  await ui.unmount()
 })
