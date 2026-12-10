@@ -134,12 +134,20 @@ test('long lines are too big to draw before the engine sees them', () => {
   expect((drawMermaid('flowchart TD\n  A[' + 'word '.repeat(150) + '] --> B', 80) as { reason: string }).reason.startsWith('too wide')).toBe(true)
 })
 
-test('when the work limit cuts the retries short, the reason still says how wide', () => {
+test('a wide class diagram says how wide', () => {
   const classes = Array.from({ length: 60 }, (_, i) => `  class C${i} {\n    +int a${i}\n    +m${i}()\n  }`)
   const links = Array.from({ length: 59 }, (_, i) => `  C${i} --> C${(i * 7 + 3) % 60}`)
   const r = drawMermaid(['classDiagram', ...classes, ...links].join('\n'), 24)
   expect(r.ok).toBe(false)
   if (!r.ok) expect(/^too wide for the pane \(\d+ columns, the pane has 24\) — f gives it the whole window$/.test(r.reason)).toBe(true)
+})
+
+test('a sequence diagram as big as the work limit is too big, within 600 ms', () => {
+  // 420 participants each message P0, and P0 replies: a 4,207 × 2,527 canvas.
+  const msgs = Array.from({ length: 420 }, (_, i) => `  P${i + 1}->>P0: m${i + 1}\n  P0-->>P${i + 1}: r${i + 1}`)
+  const { r, ms } = timed(['sequenceDiagram', ...msgs].join('\n'), 80)
+  expect(r).toEqual({ ok: false, kind: 'sequenceDiagram', reason: 'too big to draw' })
+  expect(ms).toBeLessThan(600)
 })
 
 test('a 20-node chain draws, then comes from the cache', () => {
@@ -157,45 +165,60 @@ test('running out of work or stack is too big; other errors are syntax errors', 
 
 test('a self-loop that once crashed tight padding is too wide, not a syntax error', () => {
   const r = drawMermaid('flowchart TD\n A[Receive request] --> B[Validate input]\n B --> C[Store record]\n B -->|retry| B', 20)
-  expect(r.ok ? 'ok' : r.reason).toMatch(/^too wide for the pane \(\d+ columns, the pane has 20\) — f gives it the whole window$/)
+  expect(r.ok ? 'ok' : r.reason).toBe('too wide for the pane (27 columns, the pane has 20) — f gives it the whole window')
 })
 
-test('an LR diagram that once crashed tight padding still fits', () => {
-  expect(drawMermaid('flowchart LR\n N2 --> N0\n N2 --> N1\n N2 --> N3\n N3 --> N0', 18).ok).toBe(true)
+test('a diagram a little too wide is not squeezed into tighter padding', () => {
+  // Tighter padding drew '│Receive┬request│': the edge mark lands on the label.
+  const r = drawMermaid('flowchart TD\n A[Receive request] --> B[Validate input]\n B --> C[Store record]', 18)
+  expect(r.ok ? r.lines.join('\n') : r.reason).toMatch(/^too wide for the pane \(\d+ columns, the pane has 18\)/)
 })
 
-// fitToWidth with a fake engine: `layout` maps "<header> <pad index>" to a width, or 'throw'.
-const PAD_INDEX = (pad: object) => JSON.stringify(pad) === '{}' ? 0 : 'paddingY' in pad ? 2 : 1
-const fake = (layout: Record<string, number | 'throw' | 'limit'>) => (src: string, pad: object) => {
-  const v = layout[`${src.split('\n')[0]} ${PAD_INDEX(pad)}`]
-  if (v === 'throw') throw new TypeError('Cannot set properties of undefined')
-  if (v === 'limit') throw new Error('mermaid: work limit')
-  return `${'x'.repeat(v ?? 1)}\n`
+test('an LR diagram too wide both ways gives the narrower width', () => {
+  // 19 columns LR, 28 top-down. Tighter padding once crashed on it.
+  const r = drawMermaid('flowchart LR\n N2 --> N0\n N2 --> N1\n N2 --> N3\n N3 --> N0', 18)
+  expect(r.ok ? 'ok' : r.reason).toBe('too wide for the pane (19 columns, the pane has 18) — f gives it the whole window')
+})
+
+// fitToWidth with a fake engine: `layout` maps a header line to a width, 'throw' or 'limit'.
+const fake = (layout: Record<string, number | 'throw' | 'limit'>) => {
+  const calls: string[] = []
+  const render = (src: string) => {
+    const header = src.split('\n')[0]!
+    calls.push(header)
+    const v = layout[header]
+    if (v === 'throw') throw new TypeError('Cannot set properties of undefined')
+    if (v === 'limit') throw new Error('mermaid: work limit')
+    return `${'x'.repeat(v ?? 1)}\n`
+  }
+  return { render, calls }
 }
 
-test('fitToWidth: a crash after the first render counts as "doesn\'t fit"', () => {
-  expect(fitToWidth('flowchart TD\nA', 20, fake({ 'flowchart TD 0': 27, 'flowchart TD 1': 'throw', 'flowchart TD 2': 'throw' })))
-    .toEqual({ narrowest: 27 })
-  expect(fitToWidth('flowchart LR\nA', 18, fake({ 'flowchart LR 0': 19, 'flowchart LR 1': 'throw', 'flowchart LR 2': 'throw', 'flowchart TD 0': 14 })))
-    .toEqual({ lines: ['x'.repeat(14)], note: 'drawn top-down to fit' })
-  expect(fitToWidth('flowchart LR\nA', 18, fake({ 'flowchart LR 0': 19, 'flowchart LR 1': 25, 'flowchart LR 2': 30, 'flowchart TD 0': 'throw', 'flowchart TD 1': 12 })))
-    .toEqual({ lines: ['x'.repeat(12)], note: 'drawn top-down to fit' })
+test('fitToWidth: every diagram but an LR/RL flowchart is drawn once, at default padding', () => {
+  for (const header of ['sequenceDiagram', 'classDiagram', 'erDiagram', 'stateDiagram-v2', 'flowchart TD', 'graph BT', 'xychart-beta']) {
+    const f = fake({ [header]: 30 })
+    expect(fitToWidth(`${header}\nA`, 20, f.render)).toEqual({ narrowest: 30 })
+    expect(f.calls).toEqual([header])
+  }
 })
 
-test('fitToWidth: when the middle set crashes, the tightest set that fits is drawn', () => {
-  expect(fitToWidth('flowchart TD\nA', 20, fake({ 'flowchart TD 0': 30, 'flowchart TD 1': 'throw', 'flowchart TD 2': 18 })))
-    .toEqual({ lines: ['x'.repeat(18)] })
+test('fitToWidth: an LR/RL flowchart that is too wide is drawn once more, top-down', () => {
+  let f = fake({ 'flowchart LR': 19, 'flowchart TD': 14 })
+  expect(fitToWidth('flowchart LR\nA', 18, f.render)).toEqual({ lines: ['x'.repeat(14)], note: 'drawn top-down to fit' })
+  expect(f.calls).toEqual(['flowchart LR', 'flowchart TD'])
+  f = fake({ 'graph RL': 30, 'graph TD': 25 })
+  expect(fitToWidth('graph RL\nA', 18, f.render)).toEqual({ narrowest: 25 })
+  expect(f.calls).toEqual(['graph RL', 'graph TD'])
+  f = fake({ 'flowchart LR': 12 })
+  expect(fitToWidth('flowchart LR\nA', 18, f.render)).toEqual({ lines: ['x'.repeat(12)] })
+  expect(f.calls).toEqual(['flowchart LR'])
 })
 
-test('fitToWidth: padding sets go strictly in order, even when a tighter one is wider', () => {
-  expect(fitToWidth('flowchart TD\nA', 8, fake({ 'flowchart TD 0': 9, 'flowchart TD 1': 8, 'flowchart TD 2': 9 })))
-    .toEqual({ lines: ['x'.repeat(8)] })
-})
-
-test('fitToWidth: only the first render\'s crash is an error; the work limit keeps the width seen', () => {
-  expect(() => fitToWidth('flowchart TD\nA', 20, fake({ 'flowchart TD 0': 'throw' }))).toThrow('Cannot set properties')
-  expect(fitToWidth('flowchart LR\nA', 20, fake({ 'flowchart LR 0': 40, 'flowchart LR 1': 'limit' }))).toEqual({ narrowest: 40 })
-  expect(() => fitToWidth('flowchart TD\nA', 20, fake({ 'flowchart TD 0': 'limit' }))).toThrow('mermaid: work limit')
+test('fitToWidth: only the first render\'s crash is an error; a top-down crash or work limit just doesn\'t fit', () => {
+  expect(fitToWidth('flowchart LR\nA', 18, fake({ 'flowchart LR': 19, 'flowchart TD': 'throw' }).render)).toEqual({ narrowest: 19 })
+  expect(fitToWidth('flowchart LR\nA', 18, fake({ 'flowchart LR': 40, 'flowchart TD': 'limit' }).render)).toEqual({ narrowest: 40 })
+  expect(() => fitToWidth('flowchart LR\nA', 20, fake({ 'flowchart LR': 'throw' }).render)).toThrow('Cannot set properties')
+  expect(() => fitToWidth('flowchart TD\nA', 20, fake({ 'flowchart TD': 'limit' }).render)).toThrow('mermaid: work limit')
 })
 
 test('mermaidKey is stable and differs by source', () => {

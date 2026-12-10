@@ -297,6 +297,7 @@ export interface CanvasToStringOptions {
  */
 export function canvasToString(canvas: Canvas, options?: CanvasToStringOptions): string {
   const [maxX, maxY] = getCanvasSize(canvas)
+  spendWork((maxX + 1) * (maxY + 1)) // claude-file-viewer edit: work budget (reads every cell, column by column)
   const lines: string[] = []
 
   const roleCanvas = options?.roleCanvas

@@ -14,12 +14,13 @@
 // an entry).
 //
 // Canvases are arrays of columns, so each column also costs COLUMN_COST units.
+// Turning the final canvas into text costs one more unit per cell.
 //
 // Measured in the mod's runtime with colours off, a unit costs 17–27 ns, so
 // WORK_LIMIT is about 0.35–0.55 s of drawing at most. Everyday diagrams use far
 // less: a 60-node chain about 1.8M units, a 100-node chain 4.9M, 120 ER
 // entities 3.2M. The plan's large diagram (a 120-node chain with 50 cross
-// edges) needs 18.06M, 84% of the limit.
+// edges) needs 18.08M, 84% of the limit.
 // ============================================================================
 
 /** Units per render, or per withWorkBudget call. */

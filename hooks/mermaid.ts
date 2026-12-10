@@ -27,8 +27,6 @@ export type Drawn =
   | { ok: true; kind: string; lines: string[]; note?: 'drawn top-down to fit' }
   | { ok: false; kind?: string; reason: string }
 
-export type Pad = { paddingX?: number; paddingY?: number; boxBorderPadding?: number }
-const PADS: Pad[] = [{}, { paddingX: 1 }, { paddingX: 1, paddingY: 0, boxBorderPadding: 0 }]
 
 /** Index of the header line, after front matter, blank, %% and %%{…}%% lines. */
 function headerIndex(lines: string[]): number {
@@ -60,7 +58,18 @@ export function kindOf(source: string): string | undefined {
   return word && (MERMAID_KINDS.includes(word) || OTHER_KINDS.includes(word)) ? word : undefined
 }
 
-const width = (lines: string[]) => lines.reduce((m, l) => Math.max(m, Array.from(l).length), 0)
+/** Code points in `l`: UTF-16 units minus the low halves of surrogate pairs. */
+function codePoints(l: string): number {
+  let n = l.length
+  for (let i = 0; i < l.length; i++) {
+    const c = l.charCodeAt(i)
+    if (c >= 0xdc00 && c <= 0xdfff) n--
+  }
+  return n
+}
+
+/** The widest line in code points. A line no longer in UTF-16 units than the widest so far can't be wider, so it isn't counted. */
+const width = (lines: string[]) => lines.reduce((m, l) => (l.length > m ? Math.max(m, codePoints(l)) : m), 0)
 
 function tidy(out: string): string[] {
   const lines = out.split('\n').map(l => l.trimEnd())
@@ -112,8 +121,8 @@ function draw(source: string, w: number): Drawn {
   if (tooCostlyToParse(source)) return { ok: false, kind, reason: TOO_BIG }
 
   try {
-    const fit = withWorkBudget(WORK_LIMIT, () => fitToWidth(fromHeader(source), w, (src, pad) =>
-      renderMermaidASCII(src, { useAscii: false, colorMode: 'none', ...pad })))
+    const fit = withWorkBudget(WORK_LIMIT, () => fitToWidth(fromHeader(source), w, src =>
+      renderMermaidASCII(src, { useAscii: false, colorMode: 'none' })))
     if ('lines' in fit) return fit.note ? { ok: true, kind, lines: fit.lines, note: fit.note } : { ok: true, kind, lines: fit.lines }
     return { ok: false, kind, reason: `too wide for the pane (${fit.narrowest} columns, the pane has ${w}) — f gives it the whole window` }
   } catch (e) {
@@ -124,47 +133,30 @@ function draw(source: string, w: number): Drawn {
 export type Fit = { lines: string[]; note?: 'drawn top-down to fit' } | { narrowest: number }
 
 /**
- * Fit a diagram (`body`, header first) to `w` columns. The padding sets are tried in order, and
- * the first drawing no wider than `w` wins. An LR/RL flowchart then gets the same again drawn
- * top-down. Only the very first render's error is the diagram's error. After that, a render
- * that throws just doesn't fit: the engine crashes on some layouts at tight padding. The work
- * limit ends the search, giving the narrowest width seen, or rethrowing if nothing was drawn.
+ * Fit a diagram (`body`, header first) to `w` columns, always at the engine's default padding:
+ * tighter padding drew edge marks over labels and broke box borders. An LR/RL flowchart that is
+ * too wide is drawn once more, top-down. Every other diagram is drawn once. Only the first
+ * render's error is the diagram's error: if the top-down render throws (a crash or the work
+ * limit), the diagram just doesn't fit, and the reason gives the width already drawn.
  */
-export function fitToWidth(body: string, w: number, render: (src: string, pad: Pad) => string): Fit {
-  let narrowest = Infinity
-  let first = true
-  const tryPad = (src: string, pad: Pad): string[] | undefined => {
-    const isFirst = first
-    first = false
-    try {
-      const lines = tidy(render(src, pad))
-      if (!lines.length) throw new Error('nothing to draw')
-      const lw = width(lines)
-      narrowest = Math.min(narrowest, lw)
-      return lw <= w ? lines : undefined
-    } catch (e) {
-      if (isFirst || (e as Error)?.message === WORK_LIMIT_MESSAGE) throw e
-      return undefined
-    }
+export function fitToWidth(body: string, w: number, render: (src: string) => string): Fit {
+  const measure = (src: string) => {
+    const lines = tidy(render(src))
+    if (!lines.length) throw new Error('nothing to draw')
+    return { lines, width: width(lines) }
   }
-  const stage = (src: string): string[] | undefined => {
-    for (const pad of PADS) {
-      const lines = tryPad(src, pad)
-      if (lines) return lines
-    }
-    return undefined
-  }
+  const first = measure(body)
+  if (first.width <= w) return { lines: first.lines }
+  const td = topDown(body)
+  if (!td) return { narrowest: first.width }
+  let second
   try {
-    const lines = stage(body)
-    if (lines) return { lines }
-    const td = topDown(body)
-    const tdLines = td ? stage(td) : undefined
-    if (tdLines) return { lines: tdLines, note: 'drawn top-down to fit' }
-    return { narrowest }
-  } catch (e) {
-    if ((e as Error)?.message === WORK_LIMIT_MESSAGE && narrowest < Infinity) return { narrowest }
-    throw e
+    second = measure(td)
+  } catch {
+    return { narrowest: first.width }
   }
+  if (second.width <= w) return { lines: second.lines, note: 'drawn top-down to fit' }
+  return { narrowest: Math.min(first.width, second.width) }
 }
 
 export function drawMermaid(source: string, w: number): Drawn {

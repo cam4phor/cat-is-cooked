@@ -1,5 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import { renderMermaidASCII } from '../hooks/vendor/beautiful-mermaid/ascii/index'
+import { canvasToString, mkCanvas } from '../hooks/vendor/beautiful-mermaid/ascii/canvas'
 import { WORK_LIMIT, withWorkBudget } from '../hooks/vendor/beautiful-mermaid/ascii/work'
 
 test('the vendored engine draws a flowchart', () => {
@@ -126,4 +127,10 @@ test('self-loops draw at tight padding', () => {
 test("the plan's large diagram leaves 15% of the work limit spare", () => {
   const src = [chain('TD', 120), ...Array.from({ length: 50 }, (_, i) => `  N${i} --> N${i + 40}`)].join('\n')
   expect(withWorkBudget(Math.floor(WORK_LIMIT * 0.85), () => renderMermaidASCII(src, { colorMode: 'none' }))).toContain('n119')
+})
+
+test('turning a canvas into text is charged to the work budget', () => {
+  const canvas = withWorkBudget(1e9, () => mkCanvas(999, 999)) // 1,000 × 1,000 cells
+  expect(() => withWorkBudget(999_999, () => canvasToString(canvas))).toThrow('mermaid: work limit')
+  expect(withWorkBudget(1_000_000, () => canvasToString(canvas)).length).toBe(1000 * 1000 + 999)
 })
