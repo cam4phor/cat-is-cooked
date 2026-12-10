@@ -1,4 +1,4 @@
-import { around, blockIndex, changesSince, columnWidths, cutLeft, findLines, formatSize, formatTime, resolvePath, sectionEnd, segments, shortTokens } from '../hooks/register'
+import { anchorLine, around, asText, blockIndex, groupReplies, linksIn, slug, splitTarget, targetsIn, changesSince, columnWidths, cutLeft, findLines, formatSize, formatTime, resolvePath, sectionEnd, segments, shortTokens } from '../hooks/register'
 import { expect, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
@@ -655,5 +655,93 @@ test('a long outline takes the page instead of nesting a second scroll box, and 
   asked.length = 0
   await ui.press({ key: 'find' })
   expect(asked).toEqual([true])
+  await ui.unmount()
+})
+
+const MESSAGES = [
+  { role: 'user', text: 'first question', toolUses: [] },
+  { role: 'assistant', text: 'Looking.', toolUses: [], uuid: 'a1' },
+  { role: 'user', text: '', toolUses: [], toolResults: [{}] },
+  { role: 'assistant', text: '# Answer one\n\nIt **works**.', toolUses: [], uuid: 'a2' },
+  { role: 'user', text: 'second question', toolUses: [] },
+  { role: 'assistant', text: '## Plan\n\nStep one is\nsplit over lines.\n\n- a\n- b', toolUses: [], uuid: 'a3' },
+]
+
+test('replies, plain text, anchors, line targets and links are worked out right', () => {
+  expect(groupReplies(MESSAGES as never)).toEqual([
+    { uuid: 'a1', text: 'Looking.\n\n# Answer one\n\nIt **works**.' },
+    { uuid: 'a3', text: '## Plan\n\nStep one is\nsplit over lines.\n\n- a\n- b' },
+  ])
+  expect(asText('## Plan\n\nStep **one** is\nsplit `over` lines, see [docs](https://x.y/d).\n\n- a\n  more a\n- b\n\n```sh\nnpm  test\n```'))
+    .toBe('Plan\n\nStep one is split over lines, see docs (https://x.y/d).\n\n- a more a\n- b\n\nnpm  test')
+  expect(slug('Plans, tasks and **Claude\'s** own files')).toBe('plans-tasks-and-claudes-own-files')
+  expect(splitTarget('a.md:12')).toEqual({ path: 'a.md', line: 12 })
+  expect(splitTarget('a.md:12-20')).toEqual({ path: 'a.md', line: 12 })
+  expect(splitTarget('a.md#L7-L9')).toEqual({ path: 'a.md', line: 7 })
+  expect(splitTarget('a.md#set-up')).toEqual({ path: 'a.md', anchor: 'set-up' })
+  expect(splitTarget('a.md')).toEqual({ path: 'a.md' })
+  expect(linksIn('See [b](b.md#x), [up](#plan), [web](https://a.b) and ![pic](p.png).'))
+    .toEqual([{ label: 'b', target: 'b.md#x' }, { label: 'up', target: '#plan' }])
+  expect(anchorLine('# T\n\n## Set up\n\nx', 'set-up')).toBe(2)
+  expect(targetsIn('Edit docs/plan.md:12 and `a.md#setup`.')).toEqual([{ path: 'a.md', anchor: 'setup' }, { path: 'docs/plan.md', line: 12 }])
+})
+
+test("the reply view shows Claude's replies, steps between them and copies one as plain text", async ($, on) => {
+  const copied: string[] = []
+  seat(on, {})
+  on('session.messages', () => ({ value: MESSAGES }) as never)
+  on('ui.copy', (_, e) => { copied.push(e.text); return { value: { isCopied: true } } })
+  on('ui.toast', () => ({ value: undefined }))
+  on('session.cwd', () => ({ value: '/w' }))
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  expect(JSON.stringify(await $.command.run({ command: 'view', args: '--reply', ...typed }))).toContain('latest reply')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /reply 2 of 2 \(latest\)/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Plan$/ })).toBeDefined()
+  await ui.press({ key: 'reply-text' })
+  expect(copied).toEqual(['Plan\n\nStep one is split over lines.\n\n- a\n- b'])
+  await ui.press({ key: 'reply-prev' })
+  expect(await ui.find({ type: 'Text', text: /reply 1 of 2$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Answer one$/ })).toBeDefined()
+  expect(await ui.find({ key: 'bookmark' })).toBeUndefined()   // nothing to bookmark
+  await ui.unmount()
+})
+
+test('a question from Claude opens its reply in the pane, unless turned off', async ($, on) => {
+  let follow: unknown
+  const opened: string[] = []
+  on('command.register', () => ({ value: { command: 'view' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('ui.open', (_, e) => { opened.push(e.title ?? ''); return { value: { isPlaced: true } } })
+  on('session.messages', () => ({ value: MESSAGES }) as never)
+  on('store.get', (_, e) => ({ value: e.key === 'followQuestions' ? follow : undefined }))
+  on('store.set', (_, e) => { if (e.key === 'followQuestions') follow = e.value; return { value: undefined } })
+  on('tool.call', () => ({ result: {} }) as never)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'AskUserQuestion', questions: [] } as never)
+  expect(opened).toEqual(["Claude's reply"])
+  expect(JSON.stringify(await $.command.run({ command: 'view', args: '--questions', ...typed }))).toContain('no longer')
+  await $.tool.call({ tool: 'AskUserQuestion', questions: [] } as never)
+  expect(opened).toEqual(["Claude's reply"])
+})
+
+test('a file opens at path:line or path#heading, and its links lead on', async ($, on) => {
+  const files = {
+    '/x/a.md': '# Top\n\nSee [b](b.md#later) and [down](#steps).\n\n## Steps\n\none\n\ntwo',
+    '/x/b.md': '# B\n\n## Later\n\nhere',
+  }
+  seat(on, files)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect(JSON.stringify(await $.command.run({ command: 'view', args: '/x/a.md:9', ...typed }))).toContain('at line 9')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /▶ line 9$/ })).toBeDefined()
+  expect(String((await ui.find({ key: 'link:1:0' }))?.props.label)).toBe('↗ b')
+  expect(String((await ui.find({ key: 'link:1:1' }))?.props.label)).toBe('↓ down')
+  await ui.press({ key: 'link:1:0' })
+  expect((await ui.find({ key: 'copy-path' }))?.props.label).toBe('/x/b.md')
+  expect(await ui.find({ type: 'Text', text: /▶ line 3$/ })).toBeDefined()              // at "Later"
+  expect(JSON.stringify(await $.command.run({ command: 'view', args: '/x/a.md#steps', ...typed }))).toContain('at \\"steps\\"')
+  expect(await ui.find({ type: 'Text', text: /▶ line 5$/ })).toBeDefined()
+  expect(JSON.stringify(await $.command.run({ command: 'view', args: '/x/a.md#nope', ...typed }))).toContain('No heading')
   await ui.unmount()
 })

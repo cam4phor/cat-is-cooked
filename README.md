@@ -43,9 +43,13 @@ claude plugin install file-viewer --marketplace cam4phor/cat-is-cooked
 - Under a reply of Claude's that names a file, a `↗` button opens it in the pane (fullscreen layout).
 - Hovering the bookmark button also lists the files Claude read or changed (`✎`) in this session. `/view` with no path opens the latest one if you haven't viewed anything yet.
 - Each code block has a `⧉ copy` button. Click the path (or press `c`) to copy it. `raw` (or `r`) shows the source. Task lists show as `☐` and `☑`.
+- **Claude's reply**: `❝` (or `/view --reply`) shows Claude's latest reply in the pane, with the outline, find and section buttons below. It only shows finished replies, so it holds still. `‹` and `›` step through earlier replies; `⧉ text` copies one as plain text with its paragraphs joined, and `⧉ md` copies it as Markdown. `❝` again goes back to the file.
+- **Questions**: when Claude asks you a question, the pane shows the reply it wrote before it, which the question dialog can hide. `/view --questions` turns this off or on again (kept across sessions). The viewer reads this session's transcript for this; nothing leaves your machine.
+- **Open at a spot**: `/view notes.md:40`, `/view notes.md#setup` (a heading's anchor) and the `↗` buttons under replies open at that line or heading, marked `▶`.
+- **Links**: links in a Markdown file show as buttons under their paragraph: `↗` opens another file here (at its `#heading` if given), `↓` jumps to a heading in this file. Web links are left alone.
 - **Outline**: `≡` (or `o`) lists every heading with a rough token size for its section. Click one to jump to it.
 - **Find**: `⌕` (or `/`) opens a find bar. Type, then Enter (or `n`) goes to the next matching line and `p` to the one before. The match is shown above its paragraph with its line number.
-- **Sections**: hover a heading for `⧉ copy`, which copies the whole section as written in Markdown, and `@ ask`, which puts `path:lines (section "…")` in your prompt for you to finish. `@ ask` on the path row does the same for the whole file.
+- **Sections**: hover a heading for `⧉ copy`, which copies the whole section as written in Markdown, `⧉ text`, which copies it as plain text with paragraphs joined, and `@ ask`, which puts `path:lines (section "…")` in your prompt for you to finish. `@ ask` on the path row does the same for the whole file.
 - **Changes**: when a Markdown file changes after you open it (Claude edited it, say), a green bar marks each new or changed paragraph. The footer counts them: `↓ next` visits each one and `✓ seen` clears the marks. This is kept for the session only.
 
 `←` and `→` (or `[` and `]`) go back and forward through the files you opened in this session. The buttons on the top row are padded so they are easy to click; their symbols are as big as your terminal font. Bookmarks are shared by all your sessions; an open pane catches up within a couple of seconds.
