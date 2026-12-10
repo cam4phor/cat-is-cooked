@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { drawMermaid, isMermaidPath, kindOf, mermaidKey } from '../hooks/mermaid'
+import { drawMermaid, failureReason, isMermaidPath, kindOf, mermaidKey } from '../hooks/mermaid'
 
 const cp = (s: string) => Array.from(s).length
 
@@ -8,6 +8,13 @@ test('kindOf reads the header', () => {
   expect(kindOf('%%{init: {"theme":"dark"}}%%\n%% hi\ngraph LR\nA-->B')).toBe('graph')
   expect(kindOf('---\ntitle: x\n---\nsequenceDiagram\nA->>B: hi')).toBe('sequenceDiagram')
   expect(kindOf('')).toBeUndefined()
+  expect(kindOf('\n\n---\ntitle: x\n---\nflowchart TD\nA-->B')).toBe('flowchart')
+  expect(kindOf('%%{init: {\n  "theme": "dark"\n}}%%\ngraph LR\nA-->B')).toBe('graph')
+})
+
+test('a diagram after blank lines, front matter and a multi-line init draws', () => {
+  const r = drawMermaid('\n\n---\ntitle: x\n---\n%%{init: {\n  "theme": "dark"\n}}%%\nflowchart LR\n A --> B', 80)
+  expect(r.ok).toBe(true)
 })
 
 test('a flowchart draws within the width', () => {
@@ -72,26 +79,59 @@ test('emoji and CJK labels never throw', () => {
   expect(typeof r).toBe('object')
 })
 
-const chain = (n: number) =>
-  ['flowchart TD', ...Array.from({ length: n - 1 }, (_, i) => `  N${i}[n${i}] --> N${i + 1}[n${i + 1}]`)].join('\n')
+const chain = (n: number, dir = 'TD') =>
+  [`flowchart ${dir}`, ...Array.from({ length: n - 1 }, (_, i) => `  N${i}[n${i}] --> N${i + 1}[n${i + 1}]`)].join('\n')
 const chainWithCross = (n: number) =>
   [chain(n), ...Array.from({ length: 50 }, (_, i) => `  N${i} --> N${i + 40}`)].join('\n')
+const timed = (src: string, w: number) => {
+  const t0 = Date.now()
+  const r = drawMermaid(src, w)
+  return { r, ms: Date.now() - t0 }
+}
 
-test('diagrams that used to hang the engine return within a second', () => {
+test('diagrams that used to hang the engine draw within a second', () => {
   const cases: [string, string][] = [['26-node chain', chain(26)], ['40-node chain', chain(40)], ['120-node chain', chain(120)],
     ['120-node chain with cross edges', chainWithCross(120)]]
   for (const [name, src] of cases) {
-    const t0 = Date.now()
-    const r = drawMermaid(src, 80)
-    const ms = Date.now() - t0
+    const { r, ms } = timed(src, 80)
     expect(`${name}: ${ms < 1000 ? 'in time' : `${ms} ms`}`).toBe(`${name}: in time`)
-    expect(`${name}: ${r.ok || r.reason === 'too big to draw' ? 'ok or too big' : (r as { reason: string }).reason}`)
-      .toBe(`${name}: ok or too big`)
+    expect(`${name}: ${r.ok ? 'ok' : r.reason}`).toBe(`${name}: ok`)
   }
 })
 
+test('a large diagram draws once, then comes from the cache', () => {
+  const src = chainWithCross(120)
+  const { r: a, ms } = timed(src, 200)
+  expect(ms).toBeLessThan(1000)
+  expect(a.ok).toBe(true)
+  expect(drawMermaid(src, 200)).toBe(a)
+})
+
+test('a 100-node LR chain is drawn top-down to fit 80 columns', () => {
+  const r = drawMermaid(chain(100, 'LR'), 80)
+  expect(r.ok ? r.note : r.reason).toBe('drawn top-down to fit')
+})
+
 test('a diagram past the work limit is too big to draw', () => {
-  expect(drawMermaid(chainWithCross(120), 80)).toEqual({ ok: false, kind: 'flowchart', reason: 'too big to draw' })
+  const src = [chain(120), ...Array.from({ length: 80 }, (_, i) => `  N${i} --> N${i + 40}`)].join('\n')
+  const { r, ms } = timed(src, 80)
+  expect(ms).toBeLessThan(1000)
+  expect(r).toEqual({ ok: false, kind: 'flowchart', reason: 'too big to draw' })
+})
+
+test('long lines are too big to draw before the engine sees them', () => {
+  const cases: [string, string][] = [
+    ['a 1001-character line', `flowchart TD\n  A[${'x'.repeat(1001 - 5)}]`],
+    ['a sequence line with no colon', 'sequenceDiagram\nA->>B: ' + 'x'.repeat(200) + '\nA' + '->'.repeat(9850)],
+    ['a label of long inner spaces', 'flowchart TD\n A["' + 'a<br/>'.repeat(20) + 'x'.repeat(18880) + '"]'],
+    ['many 900-character lines', 'classDiagram\n' + Array.from({ length: 6 }, (_, i) => `C${i} : ` + '('.repeat(895)).join('\n')],
+  ]
+  for (const [name, src] of cases) {
+    const { r, ms } = timed(src, 80)
+    expect(`${name}: ${r.ok ? 'ok' : r.reason} ${ms < 100 ? 'fast' : `${ms} ms`}`).toBe(`${name}: too big to draw fast`)
+  }
+  expect(drawMermaid('flowchart TD\n  A[' + 'word '.repeat(150) + '] --> B', 80).ok).toBe(false) // one 750-char line: drawn (too wide), not refused
+  expect((drawMermaid('flowchart TD\n  A[' + 'word '.repeat(150) + '] --> B', 80) as { reason: string }).reason.startsWith('too wide')).toBe(true)
 })
 
 test('when the work limit cuts the retries short, the reason still says how wide', () => {
@@ -107,6 +147,12 @@ test('a 20-node chain draws, then comes from the cache', () => {
   expect(a.ok).toBe(true)
   if (a.ok) expect(a.lines.join('\n')).toContain('n19')
   expect(drawMermaid(chain(20), 80)).toBe(a)
+})
+
+test('running out of work or stack is too big; other errors are syntax errors', () => {
+  expect(failureReason(new Error('mermaid: work limit'))).toBe('too big to draw')
+  expect(failureReason(new RangeError('Maximum call stack size exceeded'))).toBe('too big to draw')
+  expect(failureReason(new Error('Invalid mermaid header: "x"\nmore'))).toBe('syntax error: Invalid mermaid header: "x"')
 })
 
 test('mermaidKey is stable and differs by source', () => {

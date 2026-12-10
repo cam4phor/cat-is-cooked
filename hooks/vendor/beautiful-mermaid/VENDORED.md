@@ -24,10 +24,24 @@ Left out: SVG renderer, ELK layout, `entities`, styles, and all tests.
 5. `ascii/pathfinder.ts`, `getPath()`: the A* search stays within 2 cells past the largest occupied grid x/y (and `from`/`to`). The extent is cached per grid in a `WeakMap`. The grid used to be open-ended (only x, y >= 0 was blocked), so any unreachable target meant a search that never ended. A shortest path never needs to leave that box, since the column and row just past the grid are empty. Unreachable targets now return `null`, and upstream's existing fallbacks take over. The second spare cell keeps tie-breaking the same as upstream's: with only 1 spare cell, one of 258 corpus renders took a different equal-length route.
 
 6. Work budget, a backstop that makes every render finish:
-   - New file `ascii/work.ts` (not upstream): `WORK_LIMIT = 12_000_000` units, `PATH_STEP_COST = 128`, `resetWork()`, `spendWork()`, `withWorkBudget(limit, fn)`. Spending past the budget throws `Error('mermaid: work limit')`.
+   - New file `ascii/work.ts` (not upstream). It defines `WORK_LIMIT = 18_500_000` units, `PATH_STEP_COST = 256`, `MAP_STEP_COST = 16`, `resetWork()`, `spendWork()` and `withWorkBudget(limit, fn)`. Spending past the budget throws `Error('mermaid: work limit')`. `withWorkBudget` nests: the outer budget is restored afterwards.
    - `ascii/canvas.ts`: `mkCanvas()` and `mkRoleCanvas()` charge one unit per cell. Every canvas, including copies, merges and growth, is made by these two. Drawing makes a full-size canvas per edge, so its cost grows with edges × area.
    - `ascii/pathfinder.ts`: each A* step charges `PATH_STEP_COST`.
    - `ascii/index.ts`: `renderMermaidASCII()` calls `resetWork()` on entry. Inside `withWorkBudget()` that does nothing, so the mod's wrapper spends one budget across all its padding and direction retries.
-   - Sizing, measured in the mod's runtime (`claude plugin test`): a cell costs 20–37 ns and an A* step about 4 µs (hence 128). A render that hits the limit stops after 0.3–0.4 s. Everyday diagrams use far less: a 60-node chain uses 1.8M units, a 100-node chain 4.9M, a 60-node chain with 100 edges 5.0M, 60 classes 4.3M and 120 ER entities 3.2M. On a 258-render corpus, the only outputs that changed (apart from inputs that used to hang) were complete graphs of 30+ nodes (435+ edges), which now throw.
+   - Scans that the layout repeats per node, per edge or per cell, which used to run unbudgeted:
+     - `ascii/class-diagram.ts` `isInsideBox()`: `placed.size × MAP_STEP_COST` per call. A 1,600-class inheritance chain spent 2.2 s here.
+     - `ascii/converter.ts`: the subgraph dedupe's `nodeMap` scan costs `MAP_STEP_COST` per entry, and the parent-subgraph `includes` costs `sg.nodes.length + 1`. 600 nested subgraphs with one edge spent 27 s here.
+     - `ascii/grid.ts` `getNodeSubgraph()` / `isNodeInAnySubgraph()`: `sg.nodes.length + 1` per subgraph scanned.
+   - Sizing, measured in the mod's runtime (`claude plugin test`, JSC) with colours off (edit 7):
+     - A canvas cell costs 17–27 ns, an A* step about 4.2 µs (hence 256), and a Map entry about 290 ns (hence 16).
+     - The limit fits the plan's large diagram (a 120-node chain with 50 cross edges needs 18.0M units at default padding), and a render that hits it stops after 0.3–0.54 s.
+     - Everyday diagrams use far less: a 60-node chain 1.8M, a 100-node chain 4.9M, 120 ER entities 3.2M.
+     - Across 459 corpus renders, no drawing changed: complete graphs of 30+ nodes throw, and three larger diagrams that the old 12M limit refused now draw.
+
+7. `ascii/canvas.ts`, `ascii/draw.ts`, `ascii/index.ts`: role tracking (which character is a border, line, arrow or text) only feeds coloured output. With `colorMode: 'none'`, `renderMermaidASCII()` turns it off: `setRole()` returns at once, and `fillRolesFromCanvas()` / `fillRolesForNodeBox()` skip their full-canvas passes. That is about a third of flowchart drawing time. The text is unchanged: a test checks that plain output equals coloured output with its ANSI codes stripped. The mod always passes `colorMode: 'none'`.
+
+Not changed, for the record:
+- `analyzeEdgeBundles()` returns early unless the layout is TD (BT is laid out as TD), so edit 4 never touches LR/RL. A test pins two LR drawings to upstream's output.
+- Upstream also throws `TypeError: Cannot set properties of undefined` at `paddingX: 1` for some back-edge graphs (e.g. `N0 --> N1; N1 --> N2; N1 --> N0; N2 --> N0`). The stock engine fails on these at that padding too. This is not fixed here.
 
 Upstream code is otherwise unchanged, and tsconfig.json is unchanged.

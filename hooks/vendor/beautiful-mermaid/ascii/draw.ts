@@ -14,7 +14,7 @@ import {
   Up, Down, Left, Right, UpperLeft, UpperRight, LowerLeft, LowerRight, Middle,
   drawingCoordEquals,
 } from './types'
-import { mkCanvas, copyCanvas, getCanvasSize, mergeCanvases, drawText, mkRoleCanvas, setRole, mergeRoleCanvases } from './canvas'
+import { mkCanvas, copyCanvas, getCanvasSize, mergeCanvases, drawText, mkRoleCanvas, setRole, mergeRoleCanvases, isRoleTracking } from './canvas'
 import type { RoleCanvas, CharRole } from './types'
 import { determineDirection, dirEquals } from './edge-routing'
 import { gridToDrawingCoord, lineToDrawing } from './grid'
@@ -1183,6 +1183,7 @@ function fillRolesFromCanvas(
   offset: DrawingCoord,
   role: CharRole,
 ): void {
+  if (!isRoleTracking()) return // claude-file-viewer edit: no colours, no roles
   for (let x = 0; x < canvas.length; x++) {
     for (let y = 0; y < (canvas[0]?.length ?? 0); y++) {
       const char = canvas[x]?.[y]
@@ -1221,6 +1222,7 @@ function fillRolesForNodeBox(
   canvas: Canvas,
   offset: DrawingCoord,
 ): void {
+  if (!isRoleTracking()) return // claude-file-viewer edit: no colours, no roles
   const isBorderChar = (c: string) => /^[┌┐└┘├┤┬┴┼│─╭╮╰╯+\-|.':]$/.test(c)
 
   for (let x = 0; x < canvas.length; x++) {

@@ -20,7 +20,7 @@ import { parseMermaid } from '../parser'
 import { convertToAsciiGraph } from './converter'
 import { createMapping } from './grid'
 import { drawGraph } from './draw'
-import { canvasToString, flipCanvasVertically, flipRoleCanvasVertically } from './canvas'
+import { canvasToString, flipCanvasVertically, flipRoleCanvasVertically, setRoleTracking } from './canvas'
 import { renderSequenceAscii } from './sequence'
 import { renderClassAscii } from './class-diagram'
 import { renderErAscii } from './er-diagram'
@@ -118,6 +118,9 @@ export function renderMermaidASCII(
   const colorMode: ColorMode = options.colorMode === 'auto' || options.colorMode === undefined
     ? detectColorMode()
     : options.colorMode
+
+  // claude-file-viewer edit: track character roles only when colouring
+  setRoleTracking(colorMode !== 'none')
 
   // Merge user theme with defaults
   const theme: AsciiTheme = { ...DEFAULT_ASCII_THEME, ...options.theme }

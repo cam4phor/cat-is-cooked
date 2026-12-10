@@ -17,6 +17,7 @@ import { analyzeEdgeBundles, processBundles } from './edge-bundling'
 import { drawBox } from './draw'
 import { maxLineWidth, lineCount } from './multiline-utils'
 import { getShapeDimensions } from './shapes/index'
+import { spendWork } from './work'
 
 // ============================================================================
 // Grid coordinate → drawing coordinate conversion
@@ -172,7 +173,10 @@ export function increaseGridSizeForPath(graph: AsciiGraph, path: GridCoord[]): v
 // ============================================================================
 
 function isNodeInAnySubgraph(graph: AsciiGraph, node: AsciiNode): boolean {
-  return graph.subgraphs.some(sg => sg.nodes.includes(node))
+  return graph.subgraphs.some(sg => {
+    spendWork(sg.nodes.length + 1) // claude-file-viewer edit: work budget
+    return sg.nodes.includes(node)
+  })
 }
 
 /**
@@ -183,6 +187,7 @@ export function getNodeSubgraph(graph: AsciiGraph, node: AsciiNode): AsciiSubgra
   // Find the innermost (most deeply nested) subgraph containing the node
   let innermost: AsciiSubgraph | null = null
   for (const sg of graph.subgraphs) {
+    spendWork(sg.nodes.length + 1) // claude-file-viewer edit: called per node and per edge
     if (sg.nodes.includes(node)) {
       // Check if this subgraph is deeper (more nested) than current innermost
       if (!innermost || isAncestorOrSelf(innermost, sg)) {

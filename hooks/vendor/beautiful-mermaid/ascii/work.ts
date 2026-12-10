@@ -6,18 +6,25 @@
 // fixed, deterministic budget of work units. Canvas allocation charges one unit
 // per cell (drawing cost is dominated by full-size canvases per edge), and each
 // A* step charges PATH_STEP_COST units (in the mod's runtime an A* step costs
-// about 4 µs, as much as ~128 cells). Past the budget the render throws
+// about 4 µs, as much as ~230 cells). Past the budget the render throws
 // WORK_LIMIT_MESSAGE.
 //
-// Measured in the mod's runtime, a unit costs 20–37 ns, so WORK_LIMIT is about
-// 0.25–0.45 s of drawing at most. Everyday diagrams use far less: a 60-node
-// chain about 1.8M units, a 100-node chain 4.9M, 120 ER entities 3.2M.
+// Scans that the layout repeats per node or per edge are charged too: one unit
+// per array element and MAP_STEP_COST per Map entry (JSC walks a Map at ~300 ns
+// an entry).
+//
+// Measured in the mod's runtime with colours off, a unit costs 17–27 ns, so
+// WORK_LIMIT is about 0.3–0.5 s of drawing at most. Everyday diagrams use far
+// less: a 60-node chain about 1.8M units, a 100-node chain 4.9M, 120 ER
+// entities 3.2M; a 120-node chain with 50 cross edges needs 17.8M.
 // ============================================================================
 
 /** Units per render, or per withWorkBudget call. */
-export const WORK_LIMIT = 12_000_000
+export const WORK_LIMIT = 18_500_000
 /** Units charged per A* step. */
-export const PATH_STEP_COST = 128
+export const PATH_STEP_COST = 256
+/** Units charged per Map entry visited in a repeated scan. */
+export const MAP_STEP_COST = 16
 export const WORK_LIMIT_MESSAGE = 'mermaid: work limit'
 
 let left = WORK_LIMIT
@@ -28,14 +35,17 @@ export function resetWork(): void {
   if (!held) left = WORK_LIMIT
 }
 
-/** Run `fn` with one budget of `limit` units shared by every render inside it. */
+/** Run `fn` with one budget of `limit` units shared by every render inside it. Nests: the outer budget is restored after. */
 export function withWorkBudget<T>(limit: number, fn: () => T): T {
+  const outerLeft = left
+  const outerHeld = held
   left = limit
   held = true
   try {
     return fn()
   } finally {
-    held = false
+    left = outerLeft
+    held = outerHeld
   }
 }
 

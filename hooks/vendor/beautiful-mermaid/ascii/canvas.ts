@@ -10,6 +10,16 @@ import type { Canvas, DrawingCoord, RoleCanvas, CharRole, AsciiTheme, ColorMode 
 import { colorizeLine, DEFAULT_ASCII_THEME } from './ansi'
 import { spendWork } from './work'
 
+// claude-file-viewer edit: roles only feed coloured output. With colorMode 'none'
+// renderMermaidASCII turns tracking off, which skips about a third of the drawing time.
+let roleTracking = true
+export function setRoleTracking(on: boolean): void {
+  roleTracking = on
+}
+export function isRoleTracking(): boolean {
+  return roleTracking
+}
+
 /**
  * Create a blank canvas filled with spaces.
  * Dimensions are inclusive: mkCanvas(3, 2) creates a 4x3 grid (indices 0..3, 0..2).
@@ -88,6 +98,7 @@ export function increaseRoleCanvasSize(roleCanvas: RoleCanvas, newX: number, new
  * Expands the role canvas if necessary.
  */
 export function setRole(roleCanvas: RoleCanvas, x: number, y: number, role: CharRole): void {
+  if (!roleTracking) return // claude-file-viewer edit
   if (x >= roleCanvas.length || y >= (roleCanvas[0]?.length ?? 0)) {
     increaseRoleCanvasSize(roleCanvas, x, y)
   }

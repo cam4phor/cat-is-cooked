@@ -13,6 +13,7 @@
 import { parseClassDiagram } from '../class/parser'
 import type { ClassDiagram, ClassNode, ClassMember, ClassRelationship, RelationshipType } from '../class/types'
 import type { Canvas, AsciiConfig, RoleCanvas, CharRole, AsciiTheme, ColorMode } from './types'
+import { spendWork, MAP_STEP_COST } from './work'
 import { mkCanvas, mkRoleCanvas, canvasToString, increaseSize, increaseRoleCanvasSize, setRole } from './canvas'
 import { drawMultiBox } from './draw'
 import { splitLines } from './multiline-utils'
@@ -335,6 +336,7 @@ export function renderClassAscii(text: string, config: AsciiConfig, colorMode?: 
 
   /** Check if a point (x, y) is inside any class box */
   function isInsideBox(x: number, y: number, excludeIds?: Set<string>): boolean {
+    spendWork(placed.size * MAP_STEP_COST) // claude-file-viewer edit: routing calls this per cell, O(boxes) each
     for (const [id, p] of placed.entries()) {
       if (excludeIds?.has(id)) continue
       if (x >= p.x && x <= p.x + p.width - 1 && y >= p.y && y <= p.y + p.height - 1) {

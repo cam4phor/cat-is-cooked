@@ -12,6 +12,7 @@ import type {
 } from './types'
 import { EMPTY_STYLE } from './types'
 import { mkCanvas, mkRoleCanvas } from './canvas'
+import { spendWork, MAP_STEP_COST } from './work'
 
 /**
  * Convert a parsed MermaidGraph into an AsciiGraph ready for grid layout.
@@ -153,6 +154,7 @@ function convertSubgraph(
     // The Go parser adds nodes to ALL subgraphs in the stack, so a nested
     // node belongs to both the inner and outer subgraph.
     for (const childNode of child.nodes) {
+      spendWork(sg.nodes.length + 1) // claude-file-viewer edit: work budget
       if (!sg.nodes.includes(childNode)) {
         sg.nodes.push(childNode)
       }
@@ -224,6 +226,7 @@ function deduplicateSubgraphNodes(
       // Find this node's ID in the nodeMap
       let nodeId: string | undefined
       for (const [id, n] of nodeMap) {
+        spendWork(MAP_STEP_COST) // claude-file-viewer edit: this scan runs per node per subgraph
         if (n === node) { nodeId = id; break }
       }
       if (!nodeId) return false

@@ -72,3 +72,44 @@ test('one work budget spans every render inside withWorkBudget', () => {
   })).toThrow('mermaid: work limit')
   expect(renderMermaidASCII(src, { colorMode: 'none' })).toContain('n59') // a fresh budget again afterwards
 })
+
+test('a nested withWorkBudget gives the outer budget back', () => {
+  const src = chain('TD', 60) // about 1.8M units per render
+  expect(() => withWorkBudget(3_000_000, () => {
+    withWorkBudget(100_000_000, () => {
+      renderMermaidASCII(src, { colorMode: 'none' })
+      renderMermaidASCII(src, { colorMode: 'none' })
+    })
+    renderMermaidASCII(src, { colorMode: 'none' }) // the outer 3M budget still holds
+    renderMermaidASCII(src, { colorMode: 'none' })
+  })).toThrow('mermaid: work limit')
+})
+
+test('a long class chain hits the work limit instead of running on', () => {
+  const src = ['classDiagram', ...Array.from({ length: 1599 }, (_, i) => `  C${i} <|-- C${i + 1}`)].join('\n')
+  const t0 = Date.now()
+  expect(() => renderMermaidASCII(src, { colorMode: 'none' })).toThrow('mermaid: work limit')
+  expect(Date.now() - t0).toBeLessThan(1000)
+})
+
+test('LR flowcharts are drawn exactly as upstream draws them', () => {
+  // Bundling only runs for TD layouts, so the top-row bundle skip (VENDORED.md edit 4) never touches LR.
+  expect(renderMermaidASCII('flowchart LR\n  A --> B\n  B --> C\n  B --> A', { colorMode: 'none' }))
+    .toBe('┌───┐     ┌───┐     ┌───┐\n│   │     │   │     │   │\n│ A ├◄───►┤ B ├────►│ C │\n│   │     │   │     │   │\n└───┘     └───┘     └───┘')
+  expect(renderMermaidASCII('flowchart LR\n  A --> B & C\n  D --> A', { colorMode: 'none' }))
+    .toBe('┌───┐     ┌───┐\n│   │     │   │\n│ A ├────►│ B │\n│   │     │   │\n└─┬─┘     └───┘\n  ▲            \n  │            \n  ├────┐       \n  │    │       \n  │    │       \n┌─┴─┐  │  ┌───┐\n│   │  │  │   │\n│ D │  └─►│ C │\n│   │     │   │\n└───┘     └───┘')
+})
+
+test('plain output is the coloured output without its colours', () => {
+  // Role tracking is skipped for colorMode 'none' (VENDORED.md edit 7); the text must not change.
+  const strip = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, '')
+  for (const src of [
+    'flowchart TD\n  A[Start] --> B{Ok?}\n  B -->|yes| C\n  B -->|no| D\n  subgraph S\n    C --> E\n  end\n  D --> E',
+    'classDiagram\n  Animal <|-- Dog\n  Animal : +name\n  Dog : +bark()',
+    'erDiagram\n  CUSTOMER ||--o{ ORDER : places\n  ORDER ||--|{ LINE : has',
+    'sequenceDiagram\n  Alice->>Bob: Hi\n  Note over Alice,Bob: talk\n  Bob-->>Alice: Bye',
+    'stateDiagram-v2\n  [*] --> A\n  A --> B\n  B --> [*]',
+  ]) {
+    expect(renderMermaidASCII(src, { colorMode: 'none' })).toBe(strip(renderMermaidASCII(src, { colorMode: 'ansi16' })))
+  }
+})
