@@ -3,6 +3,7 @@ import type { EngineInterface, Register, RenderChildren, RenderSurface } from 'c
 
 import type { Viewed, Touched, Finder, Seen, ReplyAt, Goto, Instruction } from '../types'
 import { SESSIONS, isSessionId, metaFrom, sessionRows, sessionsBanner, DEFAULT_PERIOD, type SessionMeta } from './sessions'
+import { drawMermaid, kindOf, mermaidKey, type Drawn } from './mermaid'
 import { parseLines, walkBack, historyMarkdown, compactHeading, dayOf, hhmm, type Turn, type Lineage } from './transcript'
 
 const PANE = 'file-viewer'
@@ -88,6 +89,10 @@ type Segment = Span & (
 
 const FENCE = /^( *)(`{3,}|~{3,})/
 const HEADING = /^ {0,3}(#{1,6})\s+(.*?)(\s+#+)?\s*$/
+
+// A fenced block whose info string is "mermaid" (any case, trimmed) is a diagram.
+export const isMermaidFence = (seg: Segment) =>
+  seg.kind === 'code' && /^ *(?:`{3,}|~{3,})\s*mermaid\s*$/i.test(seg.text.split('\n', 1)[0] ?? '')
 
 // "[ ]" and "[x]" at the start of a list item, as boxes the eye can scan.
 const checkbox = (line: string) =>
@@ -756,6 +761,10 @@ const bookmarks = atom({ plugin: 'file-viewer', key: 'bookmarks' } as const, [] 
 // key list (?). Hovering the icon shows the bookmark list without pinning it.
 const overlays = atom({ plugin: 'file-viewer', key: 'overlays' } as const, { list: false, help: false, raw: false, outline: false }, {
   shape: 'overlays-3',
+})
+// The ```mermaid blocks switched from the diagram to their code, by mermaidKey (absent: the diagram).
+const mermaidCode = atom({ plugin: 'file-viewer', key: 'mermaidCode' } as const, {} as Record<string, true>, {
+  shape: 'mermaidCode-1',
 })
 const finder = atom({ plugin: 'file-viewer', key: 'finder' } as const, { isOpen: false, query: '', at: 0 } as Finder, {
   shape: 'finder-1',
@@ -2097,6 +2106,7 @@ export const register: Register = (on, options) => {
 
     // Changes since the person last looked, by block.
     const was = isFormatted ? (await read($, seen))[path] : undefined
+    const switched = await read($, mermaidCode)
     const changes = was ? changesSince(was, segs.map(s => fingerprint(s.raw))) : { changed: [], removed: 0 }
     const changed = new Set(changes.changed)
     const nextChange = async () => {
@@ -2233,14 +2243,57 @@ export const register: Register = (on, options) => {
 
     let blocks = 0
     // A code block gets its own copy button: the code alone, with none of the pane's indent.
-    const drawCode = (text: string, code: string, n: number) => {
+    // `copy` off leaves the button to the caller (a diagram's row has its own).
+    const drawCode = (text: string, code: string, n: number, copy = true) => {
       const key = `code:${blocks++}`
       return (
         <Box key={`c${n}`} flexDirection="column">
-          <Box flexDirection="row" justifyContent="flex-end">
-            <Button key={key} plain dimColor label="⧉ copy" onPress={press => copyText($, code, press.surface, `Copied: ${preview(code.split('\n')[0] ?? '')}`)} />
-          </Box>
+          {copy && (
+            <Box flexDirection="row" justifyContent="flex-end">
+              <Button key={key} plain dimColor label="⧉ copy" onPress={press => copyText($, code, press.surface, `Copied: ${preview(code.split('\n')[0] ?? '')}`)} />
+            </Box>
+          )}
           <Markdown text={text} />
+        </Box>
+      )
+    }
+    // What the budget pass settled for each ```mermaid block, by segment: the drawing, or why
+    // there is none. Two identical diagrams get a state key each (the occurrence counts).
+    const planned = new Map<number, Drawn>()
+    const stateKeys = new Map<number, string>()
+    // A diagram, or the reason it is not one and its code; switchable ones have the
+    // ◇ diagram / ‹› code switch, which a diagram file has no use for.
+    const drawDiagram = (source: string, n: number, opts: { stateKey: string; switchable: boolean }) => {
+      const drawn = planned.get(n) ?? drawMermaid(source, width)
+      const view = opts.switchable && switched[opts.stateKey] ? 'code' : 'diagram'
+      const kind = drawn.kind ?? kindOf(source) ?? 'diagram'
+      const note = drawn.ok && drawn.note ? ` · ${drawn.note}` : ''
+      const fence = '```mermaid\n' + source + '\n```'
+      const setView = (to: 'code' | 'diagram') => async () => {
+        await update($, mermaidCode, m => {
+          const { [opts.stateKey]: _gone, ...rest } = m
+          return to === 'code' ? { ...rest, [opts.stateKey]: true as const } : rest
+        })
+      }
+      const body = view === 'code'
+        ? drawCode(fence, source, n, false)
+        : drawn.ok
+          ? <Box key={`mmd:${n}`} flexDirection="column">{drawn.lines.map(line => <Text wrap="truncate-end">{clean(line)}</Text>)}</Box>
+          : (
+            <Box key={`mmd:${n}`} flexDirection="column">
+              <Text color="warning">{clean(`Couldn't draw this diagram: ${drawn.reason}`)}</Text>
+              {drawCode(fence, source, n, false)}
+            </Box>
+          )
+      return (
+        <Box key={`m${n}`} flexDirection="column">
+          <Box flexDirection="row" columnGap={2}>
+            <Text dimColor>{clean(kind + note)}</Text>
+            {opts.switchable && <Button key={`mmd-d:${n}`} plain onPress={setView('diagram')}><Text bold={view === 'diagram'} dimColor={view !== 'diagram'}>◇ diagram</Text></Button>}
+            {opts.switchable && <Button key={`mmd-c:${n}`} plain onPress={setView('code')}><Text bold={view === 'code'} dimColor={view !== 'code'}>‹› code</Text></Button>}
+            <Button key={`mmd-copy:${n}`} plain dimColor label="⧉ copy" onPress={press => copyText($, source, press.surface, 'Copied the diagram source')} />
+          </Box>
+          {body}
         </Box>
       )
     }
@@ -2285,9 +2338,38 @@ export const register: Register = (on, options) => {
     // characters, which Box and Markdown keys count towards, and 20,000 nodes): what the rest
     // of the document draws is charged first, and a block that would not fit is Markdown.
     // The elements inside a card carry no keys, so they add no characters.
+    const order = [...segs.keys()]
+    if (isHistory) order.reverse()
     const tally = { chars: 0, nodes: 0 }
-    let charsLeft = MAX_BYTES - segs.reduce((a, seg) => a + segmentChars(seg), 0)
-    let nodesLeft = CARD_NODES - segs.reduce((a, seg) => a + segmentNodes(seg), 0)
+    let charsLeft = MAX_BYTES - segs.reduce((a, seg) => a + (isMermaidFence(seg) ? 0 : segmentChars(seg)), 0)
+    let nodesLeft = CARD_NODES - segs.reduce((a, seg) => a + (isMermaidFence(seg) ? 0 : segmentNodes(seg)), 0)
+    // Diagrams spend the same budget as the cards, in document order (a history page's is
+    // newest first): what is left after the rest of the document, and after the ones before.
+    {
+      const seenSource = new Map<string, number>()
+      segs.forEach((seg, n) => {
+        if (!isMermaidFence(seg) || seg.kind !== 'code') return
+        const at = seenSource.get(seg.code) ?? 0
+        seenSource.set(seg.code, at + 1)
+        stateKeys.set(n, `${mermaidKey(path, seg.code)}:${at}`)
+      })
+      for (const n of order) {
+        const seg = segs[n]
+        if (!seg || !isMermaidFence(seg) || seg.kind !== 'code') continue
+        const drawn: Drawn = charsLeft < 8 || nodesLeft < 8 ? { ok: false, reason: 'the pane is full' } : drawMermaid(seg.code, width)
+        const chars = drawn.ok ? drawn.lines.join('\n').length : seg.raw.length + drawn.reason.length + 40
+        const nodes = drawn.ok ? drawn.lines.length + 4 : 12
+        if (chars <= charsLeft && nodes <= nodesLeft) {
+          planned.set(n, drawn)
+          charsLeft -= chars
+          nodesLeft -= nodes
+        } else {
+          planned.set(n, { ok: false, reason: 'the pane is full' })
+          charsLeft -= Math.min(charsLeft, seg.raw.length + 60)
+          nodesLeft -= Math.min(nodesLeft, 12)
+        }
+      }
+    }
     const runsOf = (text: string): RenderChildren[] => inlineRuns(clean(text)).map(r => {
       tally.chars += r.text.length
       if (!STYLES.some(s => r[s])) { tally.nodes += 1; return r.text }
@@ -2471,8 +2553,6 @@ export const register: Register = (on, options) => {
     // Prose first, the newest first on a history page, so what the drawing has room for
     // goes to the end a history opens at.
     const prose = new Map<number, RenderChildren>()
-    const order = [...segs.keys()]
-    if (isHistory) order.reverse()
     for (const n of order) {
       const seg = segs[n]
       if (seg?.kind === 'md') prose.set(n, drawProse(seg.text, n))
@@ -2483,6 +2563,7 @@ export const register: Register = (on, options) => {
       const drawn =
         seg.kind === 'meta' ? drawMeta(seg.pairs, n)
         : seg.kind === 'md' ? prose.get(n)
+        : seg.kind === 'code' && isMermaidFence(seg) ? drawDiagram(seg.code, n, { stateKey: stateKeys.get(n) ?? mermaidKey(path, seg.code), switchable: true })
         : seg.kind === 'code' ? drawCode(seg.text, seg.code, n)
         : seg.kind === 'heading' ? drawHeading(seg, n)
         : drawTable(seg.head, seg.rows, n, changed.has(n) ? width - 2 : width)

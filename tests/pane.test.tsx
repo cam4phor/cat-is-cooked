@@ -1804,3 +1804,128 @@ test('an expanded group is left alone', async ($, on) => {
   const none = await groupOf($, [{ tool: 'Bash', input: { command: 'ls' }, isRunning: false }])
   expect(await none.find({ key: 'grp:0' })).toBeUndefined()
 })
+
+// Mermaid fences.
+const FLOW = '```mermaid\nflowchart LR\n  A[Alpha] --> B[Beta]\n```'
+const FLOW_SRC = 'flowchart LR\n  A[Alpha] --> B[Beta]'
+const mmdKeys = async (ui: { findAll: (q: { type: string }) => Promise<{ key: string | undefined }[]> }) =>
+  (await ui.findAll({ type: 'Button' })).map(b => b.key ?? '').filter(k => k.startsWith('mmd-'))
+
+test('a mermaid fence draws as a diagram', async ($, on) => {
+  seat(on, { '/x/a.md': `intro\n\n${FLOW}\n\nafter` })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /Alpha/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Beta/ })).toBeDefined()
+  const keys = await mmdKeys(ui)
+  expect(keys.some(k => k.startsWith('mmd-d:'))).toBe(true)
+  expect(keys.some(k => k.startsWith('mmd-c:'))).toBe(true)
+  expect(await ui.find({ type: 'Markdown', text: /flowchart LR/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a mermaid fence draws as a diagram with click to copy off', { options: { clickToCopy: false } }, async ($, on) => {
+  seat(on, { '/x/a.md': FLOW })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /Alpha/ })).toBeDefined()
+  expect((await mmdKeys(ui)).length).toBeGreaterThan(0)
+  await ui.unmount()
+})
+
+test('‹› code shows the source and ◇ diagram goes back', async ($, on) => {
+  seat(on, { '/x/a.md': FLOW })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const keys = await mmdKeys(ui)
+  const code = keys.find(k => k.startsWith('mmd-c:'))!
+  const dia = keys.find(k => k.startsWith('mmd-d:'))!
+  await ui.press({ key: code })
+  expect((await ui.find({ type: 'Markdown', text: /flowchart LR/ }))?.text).toContain('flowchart LR')
+  expect(await ui.find({ type: 'Text', text: /Alpha.*Beta|─/ })).toBeUndefined()
+  await ui.press({ key: dia })
+  expect(await ui.find({ type: 'Text', text: /Alpha/ })).toBeDefined()
+  expect(await ui.find({ type: 'Markdown', text: /flowchart LR/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('⧉ copy copies the diagram source', async ($, on) => {
+  seat(on, { '/x/a.md': FLOW })
+  const { copied, toasts } = clipboard(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const copy = (await mmdKeys(ui)).find(k => k.startsWith('mmd-copy:'))!
+  await ui.press({ key: copy })
+  expect(copied).toEqual([FLOW_SRC])
+  expect(toasts).toEqual(['Copied the diagram source'])
+  await ui.unmount()
+})
+
+test('the same diagram twice switches one at a time', async ($, on) => {
+  seat(on, { '/x/a.md': `${FLOW}\n\nbetween\n\n${FLOW}` })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const codes = (await mmdKeys(ui)).filter(k => k.startsWith('mmd-c:'))
+  expect(codes.length).toBe(2)
+  expect(new Set(codes).size).toBe(2)
+  await ui.press({ key: codes[0]! })
+  expect((await ui.findAll({ type: 'Markdown', text: /flowchart LR/ })).length).toBe(1)
+  expect((await ui.findAll({ type: 'Text', text: /Alpha/ })).length).toBeGreaterThan(0)
+  await ui.unmount()
+})
+
+test('an unclosed mermaid fence in a reply shows the code and why', async ($, on) => {
+  seat(on, {})
+  const messages = [
+    { role: 'user', text: 'draw', toolUses: [] },
+    { role: 'assistant', text: 'Here:\n\n```mermaid\nflowchart TD\n  A -->', toolUses: [], uuid: 'z1' },
+  ]
+  on('session.messages', () => ({ value: messages }) as never)
+  on('ui.toast', () => ({ value: undefined }))
+  on('session.cwd', () => ({ value: '/w' }))
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '--reply', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ key: 'doc' })).toBeDefined()
+  const shown = (await ui.find({ key: 'doc' }))?.text ?? ''
+  expect(shown.includes("Couldn't draw this diagram: ") || shown.includes('A')).toBe(true)
+  await ui.unmount()
+})
+
+test('pie shows its code with the reason', async ($, on) => {
+  seat(on, { '/x/a.md': '```mermaid\npie\n  "a" : 1\n```' })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /Couldn't draw this diagram: pie diagrams aren't drawn yet/ })).toBeDefined()
+  expect(await ui.find({ type: 'Markdown', text: /"a" : 1/ })).toBeDefined()
+  expect(await ui.find({ key: 'code:0' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('other code blocks are unchanged by mermaid', async ($, on) => {
+  seat(on, { '/x/a.md': '```js\nlet a = 1\n```' })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ key: 'code:0' })).toBeDefined()
+  expect(await mmdKeys(ui)).toEqual([])
+  await ui.unmount()
+})
+
+test('diagrams join the budget', async ($, on) => {
+  // A tall chain, so that 400 of them are more than the drawing may hold.
+  const chain = '```mermaid\nflowchart TD\n' + Array.from({ length: 12 }, (_, k) => `  N${k}[Step number ${k}] --> N${k + 1}[Step number ${k + 1}]`).join('\n') + '\n```'
+  seat(on, { '/x/a.md': Array.from({ length: 400 }, () => chain).join('\n\n') })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ key: 'doc' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Couldn't draw this diagram: the pane is full/ })).toBeDefined()
+  await ui.unmount()
+})

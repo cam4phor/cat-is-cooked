@@ -23,6 +23,7 @@ declare module 'claude-code' {
       recent: Shaped<Touched[]>
       finder: Shaped<Finder>
       seen: Shaped<Seen>
+      mermaidCode: Shaped<Record<string, true>>
       replyAt: Shaped<ReplyAt>
       replyTick: Shaped<number>
       goto: Shaped<Goto>
