@@ -6,6 +6,10 @@ export type Trail = { back: string[]; forward: string[] }
 export type Finder = { isOpen: boolean; query: string; at: number }
 // Per file, the fingerprints of its blocks when the person last looked.
 export type Seen = Record<string, string[]>
+// Which of Claude's replies the pane shows: '' for the latest, else the first row's id.
+export type ReplyAt = { uuid: string }
+// Where to land in a file opened as path:line or path#heading; line -1 for none.
+export type Goto = { path: string; line: number }
 
 declare module 'claude-code' {
   interface PluginState {
@@ -17,6 +21,9 @@ declare module 'claude-code' {
       recent: Shaped<Touched[]>
       finder: Shaped<Finder>
       seen: Shaped<Seen>
+      replyAt: Shaped<ReplyAt>
+      replyTick: Shaped<number>
+      goto: Shaped<Goto>
     }
   }
 }

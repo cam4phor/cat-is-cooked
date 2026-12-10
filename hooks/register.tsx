@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren, RenderSurface } from 'claude-code'
 
-import type { Viewed, Touched, Finder, Seen } from '../types'
+import type { Viewed, Touched, Finder, Seen, ReplyAt, Goto } from '../types'
 
 const PANE = 'file-viewer'
 const viewed = atom({ plugin: 'file-viewer', key: 'viewed' } as const, { path: '', mtimeMs: 0 }, {
@@ -11,9 +11,25 @@ const viewed = atom({ plugin: 'file-viewer', key: 'viewed' } as const, { path: '
 
 const cells = (line: string) =>
   line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim())
-const isSep = (line: string) => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(line)
+const isSep = (line: string) => line.length < 4000 && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(line)
 const plain = (t: string) => t.replace(/\*\*|`/g, '')
 const lineAt = (lines: string[], i: number) => lines[i] ?? ''
+
+// Text safe to draw: terminal escape sequences (colours in a log, a title change) are
+// taken out, Windows line ends become plain ones, and any other control character shows
+// as U+FFFD. The engine refuses a drawing that holds one, which would blank the pane, and a
+// file's own escapes must never reach the terminal.
+export const clean = (text: string) => text
+  .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '')
+  .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)?/g, '')
+  .replace(/\u001b[@-Z\\-_]?/g, '')
+  .replace(/\r\n?/g, '\n')
+  .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '\ufffd')
+
+// "%20" and the like in a link, or the text as it is when it is not valid escaping.
+export const decoded = (text: string) => {
+  try { return decodeURIComponent(text) } catch { return text }
+}
 
 // A markdown table starting at line i: its header cells, its rows, and the index of
 // the first line after it. Undefined when line i does not start a table.
@@ -199,6 +215,96 @@ export const around = (line: string, query: string, width: number): [string, str
   return [before, text.slice(at, at + query.length), after]
 }
 
+// The pane's name for "Claude's reply" where a file's path would be.
+export const REPLY = 'claude:reply'
+
+type Message = { role: 'user' | 'assistant'; text: string; uuid?: string; toolResults?: unknown[] }
+
+// Claude's replies: everything it wrote between one prompt of the person's and the next,
+// its text joined, tool calls and their results left out. Oldest first.
+export const groupReplies = (messages: readonly Message[]): { uuid: string; text: string }[] => {
+  const out: { uuid: string; text: string }[] = []
+  let open: { uuid: string; parts: string[] } | undefined
+  const close = () => { if (open?.parts.length) out.push({ uuid: open.uuid, text: open.parts.join('\n\n') }); open = undefined }
+  for (const m of messages) {
+    if (m.role === 'user') {
+      if (m.text.trim() && !(m.toolResults?.length)) close()
+      continue
+    }
+    if (!m.text.trim()) continue
+    if (!open) open = { uuid: m.uuid ?? `reply-${out.length}`, parts: [] }
+    open.parts.push(clean(m.text.trim()))
+  }
+  close()
+  return out
+}
+
+// Markdown as plain text to paste anywhere: a paragraph's lines joined into one, list
+// items one to a line, code kept as it is, and the marks (**, `, #, >, links) taken off.
+export const asText = (md: string): string => {
+  const out: string[] = []
+  let inCode = ''
+  const inline = (t: string) => t
+    .replace(/!?\[([^\]]*)\]\(([^)\s]+)[^)]*\)/g, (_, label: string, url: string) => (/^[a-z]+:\/\//i.test(url) && label !== url ? `${label} (${url})` : label))
+    .replace(/\*\*|__|`/g, '')
+    .replace(/(^|\W)[*_](\S[^*_]*\S|\S)[*_](?=\W|$)/g, '$1$2')
+  for (const line of md.split('\n')) {
+    const fence = FENCE.exec(line)
+    if (inCode) {
+      if (fence && line.trim().startsWith(inCode)) { inCode = ''; continue }
+      out.push(line)
+      continue
+    }
+    if (fence) { inCode = fence[2] ?? '```'; continue }
+    const trimmed = line.trim()
+    if (!trimmed) { if (out.length && out[out.length - 1] !== '') out.push(''); continue }
+    const quote = trimmed.replace(/^(>\s?)+/, '')
+    const heading = HEADING.exec(quote)
+    if (heading) { out.push(inline(heading[2] ?? '')); continue }
+    const isItem = /^([-*+]|\d+[.)])\s/.test(quote) || quote.startsWith('|')
+    const last = out[out.length - 1]
+    // A line that is not a new item continues the line before, unless that one was blank.
+    if (!isItem && last !== undefined && last !== '' && !/^\s*```/.test(last)) out[out.length - 1] = `${last} ${inline(quote)}`
+    else out.push(inline(checkbox(quote)))
+  }
+  while (out[out.length - 1] === '') out.pop()
+  return out.join('\n')
+}
+
+// A heading's anchor as GitHub spells it: lower case, punctuation dropped, spaces as "-".
+export const slug = (text: string) =>
+  plain(text).trim().toLowerCase().replace(/[^\p{L}\p{N}\s_-]/gu, '').replace(/\s/g, '-')
+
+// "file.md:12", "file.md:12-20", "file.md#L12" and "file.md#some-heading": the file and
+// where in it. Only when what follows the name looks like one of those.
+export const splitTarget = (raw: string): { path: string; line?: number; anchor?: string } => {
+  const lined = /^(.*?)(?::(\d+)(?:[-:]\d+)?|#L(\d+)(?:-L?\d+)?)$/.exec(raw)
+  if (lined && lined[1]) return { path: lined[1], line: Number(lined[2] ?? lined[3]) }
+  const anchored = /^(.*?\.[A-Za-z0-9]{1,8})#([^#\s]+)$/.exec(raw)
+  if (anchored && anchored[1]) return { path: anchored[1], anchor: decoded(anchored[2] ?? '') }
+  return { path: raw }
+}
+
+// Links in a stretch of Markdown that lead somewhere the pane can go: another file
+// (relative or absolute, with any #anchor) or a heading here (#anchor). Web links are left.
+export const linksIn = (text: string): { label: string; target: string }[] => {
+  const found: { label: string; target: string }[] = []
+  // Lengths are capped so a long run of "[a](" cannot make the search slow.
+  for (const m of text.matchAll(/(?<!!)\[([^\]\n]{1,500})\]\(<?([^)>\s]{1,2048})>?(?:\s+"[^"\n]{0,500}")?\)/g)) {
+    const target = m[2] ?? ''
+    if (!target || /^[a-z][a-z0-9+.-]*:/i.test(target) || target.startsWith('//')) continue
+    if (!found.some(f => f.target === target)) found.push({ label: plain(m[1] ?? target), target })
+  }
+  return found
+}
+
+// The line a heading anchor points at, or undefined.
+export const anchorLine = (body: string, anchor: string): number | undefined => {
+  const want = anchor.replace(/^#/, '').toLowerCase()
+  const seg = segments(body).find(s => s.kind === 'heading' && slug(s.text) === want)
+  return seg?.start
+}
+
 // Text as one code block, fenced longer than any run of backticks inside it.
 const fenced = (text: string) => {
   const longest = Math.max(2, ...(text.match(/`+/g) ?? []).map(run => run.length))
@@ -208,18 +314,24 @@ const fenced = (text: string) => {
 
 // What in a reply looks like a file: `inline code`, [link](targets) and bare paths. Only
 // candidates; a button is drawn for those that turn out to be files.
-export const pathsIn = (text: string): string[] => {
-  const found: string[] = []
+export const pathsIn = (text: string): string[] => targetsIn(text).map(t => t.path)
+
+// The same, each with the line or heading it names (docs/plan.md:12, a.md#setup).
+export const targetsIn = (text: string): { path: string; line?: number; anchor?: string }[] => {
+  const found: { path: string; line?: number; anchor?: string }[] = []
   const add = (raw: string) => {
-    const path = raw.trim().replace(/^file:\/\//, '').replace(/[.,;:]+$/, '').replace(/(:\d+)+(-\d+)?$/, '').replace(/#.*$/, '')
+    const where = splitTarget(raw.trim().replace(/^file:\/\//, '').replace(/[.,;:]+$/, ''))
+    const path = where.path.replace(/(:\d+)+(-\d+)?$/, '').replace(/#.*$/, '')
     const looksLike = /^(~\/|\.{0,2}\/)?[^\n<>|*?"]*\.[A-Za-z0-9]{1,8}$/.test(path)
     // "//host/share" and URLs are never touched.
-    if (looksLike && !path.startsWith('//') && !/^[a-z]+:\/\//i.test(path) && !found.includes(path)) found.push(path)
+    if (looksLike && !path.startsWith('//') && !/^[a-z]+:\/\//i.test(path) && !found.some(f => f.path === path)) {
+      found.push({ path, ...(where.line !== undefined ? { line: where.line } : {}), ...(where.anchor ? { anchor: where.anchor } : {}) })
+    }
   }
   const prose = text.replace(/^ *(`{3,}|~{3,})[\s\S]*?^ *\1 *$/gm, ' ')
   const rest = prose
     .replace(/`([^`\n]+)`/g, (_, inside: string) => { add(inside); return ' ' })
-    .replace(/\[[^\]\n]*\]\(<?([^)>\n]+)>?\)/g, (_, target: string) => { add(target); return ' ' })
+    .replace(/\[[^\]\n]{0,500}\]\(<?([^)>\n]{1,2048})>?\)/g, (_, target: string) => { add(target); return ' ' })
     .replace(/\b[a-z]+:\/\/\S+/gi, ' ')
   for (const word of rest.split(/[\s()\[\]{}"']+/)) add(word.replace(/^\*+|\*+$/g, ''))
   return found.slice(0, 20)
@@ -255,7 +367,7 @@ export const columnWidths = (natural: number[], width: number, floor = 8): numbe
   return w
 }
 
-const baseName = (p: string) => p.split('/').pop() || p
+const baseName = (p: string) => clean(p.split('/').pop() || p)
 
 // Fold "." and ".." out of an absolute path.
 const normalise = (p: string): string => {
@@ -372,6 +484,13 @@ const seen = atom({ plugin: 'file-viewer', key: 'seen' } as const, {} as Seen, {
   shape: 'seen-1',
 })
 const SEEN_FILES = 30
+const replyAt = atom({ plugin: 'file-viewer', key: 'replyAt' } as const, { uuid: '' } as ReplyAt, { shape: 'replyAt-1' })
+// Bumped when a turn ends, so the reply view reads the transcript again.
+const replyTick = atom({ plugin: 'file-viewer', key: 'replyTick' } as const, 0, { shape: 'replyTick-1' })
+const goto = atom({ plugin: 'file-viewer', key: 'goto' } as const, { path: '', line: -1 } as Goto, { shape: 'goto-1' })
+// Whether a question from Claude opens its reply in the pane; kept across sessions.
+const FOLLOW_KEY = 'followQuestions'
+const REPLY_ROWS = 400
 // Lines per block in the raw view and in files that are not Markdown, so a jump lands close.
 const RAW_CHUNK = 20
 // The files Claude read or changed in this session, newest first.
@@ -393,9 +512,11 @@ export const cutLeft = (text: string, width: number) =>
   text.length <= width ? text : `…${text.slice(text.length - width + 1)}`
 
 const KEYS = [
+  '- **❝** shows Claude\'s latest reply here (‹ › for earlier ones, ⧉ text copies it as plain text); it also opens by itself when Claude asks you a question',
+  '- links in a file open here (↗ another file, ↓ a heading); `/view file.md:40` or `/view file.md#heading` opens at that spot',
   '- **o** outline: every heading with its size in tokens; click one to jump there',
   '- **/** find in this file, **Enter** or **n** next match, **p** the one before',
-  '- hover a heading for **⧉ copy** (the section as written) and **@ ask** (puts its file and lines in your prompt)',
+  '- hover a heading for **⧉ copy** (the section as written), **⧉ text** (plain text, paragraphs joined) and **@ ask** (puts its file and lines in your prompt)',
   '- a green bar marks paragraphs changed since you opened the file; **↓ next** visits them, **✓ seen** clears them',
   '- **c** copy the file path (or click it), **r** switch between the raw source and the formatted page',
   '- **[** back to the file before, **]** forward again (the arrows at the top left)',
@@ -411,7 +532,7 @@ const KEYS = [
 // Names for the list: the file name, or with its folders where two files share a name,
 // cut from the left to fit `width` so the end of the name stays readable.
 export const bookmarkLabels = (paths: string[], width: number): string[] =>
-  paths.map(p => {
+  paths.map(clean).map((p, _, paths) => {
     const parts = p.split('/').filter(Boolean)
     let depth = 1
     const tailOf = (q: string, d: number) => q.split('/').filter(Boolean).slice(-d).join('/')
@@ -436,9 +557,11 @@ const isMarkdownPath = (p: string) => /\.(md|markdown|txt)$/i.test(p)
 // The text the pane draws: the whole file, or its end when it is too long.
 async function readBody($: EngineInterface, path: string) {
   const { size, mtimeMs } = await $.fs.stat(path)
-  const body = size > MAX_BYTES
+  const read = size > MAX_BYTES
     ? tail(await $.fs.read(path, { as: 'text', offset: size - MAX_BYTES, length: MAX_BYTES }))
     : await $.fs.read(path)
+  // A NUL marks a binary file: keep it for that test; everything else is made safe to draw.
+  const body = looksBinary(read) ? read : clean(read)
   return { size, mtimeMs, body }
 }
 
@@ -461,7 +584,7 @@ async function markSeen($: EngineInterface, path: string, always: boolean): Prom
 // Point the pane at a file: undefined once shown, else why not.
 async function show($: EngineInterface, path: string): Promise<string | undefined> {
   let mtimeMs = 0
-  try {
+  if (path !== REPLY) try {
     const st = await $.fs.stat(path)
     if (st.kind !== 'file') return `Not a file: ${path}`
     mtimeMs = st.mtimeMs
@@ -473,6 +596,7 @@ async function show($: EngineInterface, path: string): Promise<string | undefine
     await update($, trail, t => ({ back: [...t.back, before].slice(-TRAIL_LENGTH), forward: [] }))
   }
   await update($, viewed, (): Viewed => ({ path, mtimeMs }))
+  await update($, goto, (): Goto => ({ path: '', line: -1 }))
   await markSeen($, path, false)
   return undefined
 }
@@ -487,7 +611,7 @@ async function step($: EngineInterface, way: 'back' | 'forward'): Promise<void> 
     const target = left.pop()!
     if (target === current) continue
     let mtimeMs = 0
-    try {
+    if (target !== REPLY) try {
       const st = await $.fs.stat(target)
       if (st.kind !== 'file') continue
       mtimeMs = st.mtimeMs
@@ -498,7 +622,7 @@ async function step($: EngineInterface, way: 'back' | 'forward'): Promise<void> 
     await update($, trail, t => ({ ...t, [way]: left, [other]: kept }))
     await update($, viewed, (): Viewed => ({ path: target, mtimeMs }))
     await markSeen($, target, false)
-    await $.ui.open({ id: PANE, title: baseName(target) })
+    await $.ui.open({ id: PANE, title: titleOf(target) })
     return
   }
   await update($, trail, t => ({ ...t, [way]: left }))
@@ -543,11 +667,63 @@ async function copyText($: EngineInterface, text: string, surface: RenderSurface
   $.ui.toast(done.isCopied ? said : `Could not copy (${done.reason})`)
 }
 
-async function openInPane($: EngineInterface, path: string): Promise<void> {
+const titleOf = (path: string) => (path === REPLY ? "Claude's reply" : baseName(path))
+
+// Bring an element of the pane into view. It may only appear with the redraw an update
+// just asked for, so a refusal is tried again a few times.
+async function scrollTo($: EngineInterface, key: string, block: 'start' | 'center'): Promise<void> {
+  for (let tries = 0; tries < 8; tries++) {
+    const moved = await $.ui.scroll({ to: { key }, in: PANE, block }).catch(() => ({ deny: 'failed' }))
+    if (!('deny' in moved) || moved.deny === undefined) return
+    await $.clock.sleep(80).catch(() => undefined)
+  }
+}
+
+// The replies, read once per finished turn.
+let replyCache: { tick: number; list: { uuid: string; text: string }[] } | undefined
+async function loadReplies($: EngineInterface): Promise<{ uuid: string; text: string }[]> {
+  const tick = await read($, replyTick)
+  if (replyCache?.tick === tick) return replyCache.list
+  const rows = await $.session.messages({ last: REPLY_ROWS }).catch(() => [])
+  const list = Array.isArray(rows) ? groupReplies(rows as Message[]) : []
+  replyCache = { tick, list }
+  return list
+}
+
+// Show one of Claude's replies: '' the latest.
+async function openReply($: EngineInterface, uuid: string, focus = false): Promise<void> {
+  await update($, replyAt, () => ({ uuid }))
+  await update($, replyTick, n => n + 1)
+  await update($, overlays, o => ({ ...o, list: false, raw: false }))
+  await show($, REPLY)
+  await $.ui.open({ id: PANE, title: titleOf(REPLY), ...(focus ? { focus: true as const } : {}) })
+}
+
+// Open a file at a line or heading: the line is marked and brought into view.
+// `isOpening` false where the caller opens the pane itself.
+async function openAt($: EngineInterface, path: string, where: { line?: number; anchor?: string }, isOpening = true): Promise<string | undefined> {
   await update($, overlays, o => ({ ...o, list: false }))
   const failed = await show($, path)
+  if (failed) return failed
+  if (isOpening) await $.ui.open({ id: PANE, title: baseName(path) })
+  let line = where.line !== undefined ? where.line - 1 : undefined
+  if (line === undefined && where.anchor) {
+    const body = await readBody($, path).then(r => r.body, () => '')
+    line = anchorLine(body, where.anchor)
+    if (line === undefined) return `No heading "${where.anchor}" in ${baseName(path)}`
+  }
+  await update($, goto, (): Goto => ({ path, line: line ?? -1 }))
+  if (line === undefined) return undefined
+  const { raw } = await read($, overlays)
+  const body = await readBody($, path).then(r => r.body, () => '')
+  const formatted = isMarkdownPath(path) && !raw
+  await scrollTo($, `${formatted ? 'b' : 'r'}${blockIndex(formatted ? segments(body) : undefined, line)}`, 'center')
+  return undefined
+}
+
+async function openInPane($: EngineInterface, path: string, where: { line?: number; anchor?: string } = {}): Promise<void> {
+  const failed = await openAt($, path, where)
   if (failed) $.ui.toast(failed)
-  else await $.ui.open({ id: PANE, title: baseName(path) })
 }
 
 export const register: Register = on => {
@@ -573,16 +749,16 @@ export const register: Register = on => {
   on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {
     const row = await next(e)
     if (e.viewport?.isFullscreen === false) return row
-    const candidates = pathsIn(e.props.text)
+    const candidates = targetsIn(e.props.text)
     if (candidates.length === 0) return row
     const cwd = await $.session.cwd()
-    const home = candidates.some(c => c.startsWith('~/')) ? await $.env.get('HOME') : undefined
-    const files: string[] = []
+    const home = candidates.some(c => c.path.startsWith('~/')) ? await $.env.get('HOME') : undefined
+    const files: { path: string; line?: number; anchor?: string }[] = []
     for (const candidate of candidates) {
-      const path = resolvePath(candidate, cwd, home)
-      if (!path || BINARY_EXT.test(path) || files.includes(path)) continue
+      const path = resolvePath(candidate.path, cwd, home)
+      if (!path || BINARY_EXT.test(path) || files.some(f => f.path === path)) continue
       const isFile = await $.fs.stat(path).then(st => st.kind === 'file', () => false)
-      if (isFile) files.push(path)
+      if (isFile) files.push({ ...candidate, path })
       if (files.length === OPEN_BUTTONS) break
     }
     if (files.length === 0) return row
@@ -591,19 +767,39 @@ export const register: Register = on => {
       <Box flexDirection="column">
         {row}
         <Box flexDirection="row" flexWrap="wrap" paddingLeft={2} columnGap={3}>
-          {files.map(path => (
-            <Button key={`open:${path}`} plain dimColor label={`↗ ${baseName(path)}`} onPress={() => openInPane($, path)} />
+          {files.map(({ path, line, anchor }) => (
+            <Button key={`open:${path}`} plain dimColor label={`↗ ${baseName(path)}${line ? `:${line}` : anchor ? `#${clean(anchor)}` : ''}`}
+              onPress={() => openInPane($, path, { line, anchor })} />
           ))}
         </Box>
       </Box>
     )
   })
 
+  // A finished turn may hold a new reply: the reply view reads the transcript again.
+  on('turn.complete', async ($, e, next) => {
+    const done = await next(e)
+    if (e.agentId === undefined) await update($, replyTick, n => n + 1).catch(() => {})
+    return done
+  })
+
+  // A question from Claude hides what it wrote before it; the pane shows that reply
+  // beside the question, unless the person turned this off (/view --questions).
+  on('tool.call', { tool: 'AskUserQuestion' }, async ($, e, next) => {
+    try {
+      const follow = await $.store.get(FOLLOW_KEY).catch(() => undefined)
+      if (follow !== false && e.agentId === undefined) await openReply($, '')
+    } catch {
+      // the question goes on whatever the pane does
+    }
+    return next(e)
+  })
+
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'view',
       description: 'Show a file in the side pane: /view path/to/file.md (relative, ~ or absolute)',
-      argumentHint: '<path> | --bookmark | --close',
+      argumentHint: '<path>[:line|#heading] | --reply | --questions | --bookmark | --close',
     })
     await loadBookmarks($)
     // Refresh the pane when the viewed file changes on disk.
@@ -629,6 +825,16 @@ export const register: Register = on => {
       const { path: last } = await read($, viewed)
       return { text: last ? `Closed the pane. /view reopens ${last}` : 'Closed the pane.' }
     }
+    if (typed === '--reply') {
+      await openReply($, '')
+      return { text: "Showing Claude's latest reply in the pane. ‹ and › step through the earlier ones." }
+    }
+    if (typed === '--questions') {
+      const now = (await $.store.get(FOLLOW_KEY).catch(() => undefined)) !== false
+      await $.store.set(FOLLOW_KEY, !now)
+      return { text: now ? 'Questions from Claude no longer open its reply in the pane. /view --questions turns it back on.'
+        : 'Questions from Claude open its reply in the pane again.' }
+    }
     if (typed === '--bookmark') {
       const { path: current } = await read($, viewed)
       return { text: current ? await toggleBookmark($, current) : 'Nothing to bookmark yet: /view a file first.' }
@@ -646,16 +852,26 @@ export const register: Register = on => {
       const exists = (p: string) => $.fs.stat(p).then(() => true, () => false)
       if (!(await exists(path)) && (await exists(trimmed))) path = trimmed
     }
+    // "file.md:40" or "file.md#setup": the file, opened at that line or heading.
+    const exists = (p: string) => $.fs.stat(p).then(() => true, () => false)
+    const where = splitTarget(path)
+    if (where.path !== path && !(await exists(path)) && (await exists(where.path))) path = where.path
+    else { where.line = undefined; where.anchor = undefined }
     await loadBookmarks($)
     const failed = await show($, path)
     if (failed) return { text: failed }
-    const opened = await $.ui.open({ id: PANE, title: baseName(path) })
+    const opened = await $.ui.open({ id: PANE, title: titleOf(path) })
+    if (where.line !== undefined || where.anchor) {
+      const missed = await openAt($, path, where, false)
+      if (missed) return { text: missed }
+    }
 
     const pres = e.presentation as { isFullscreen?: boolean; columns?: number } | undefined
-    const where = placementNote(pres?.isFullscreen ?? false, pres?.columns ?? 0)
+    const place = placementNote(pres?.isFullscreen ?? false, pres?.columns ?? 0)
     const why = opened.isPlaced ? '' : ` Not drawn yet: ${(opened as { reason?: string }).reason ?? 'no reason given'}.`
 
-    return { text: `Showing ${path} ${where}${why}` }
+    const at = where.line ? ` at line ${where.line}` : where.anchor ? ` at "${where.anchor}"` : ''
+    return { text: `Showing ${path}${at} ${place}${why}` }
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
@@ -670,26 +886,22 @@ export const register: Register = on => {
     const isMarked = marks.includes(path)
     const open = (target: string) => openInPane($, target)
     const touched = await read($, recent)
-    const isMarkdown = isMarkdownPath(path)
+    const isReply = path === REPLY
+    const isMarkdown = isReply || isMarkdownPath(path)
     const isFormatted = isMarkdown && !pinned.raw
     const copyPath = (surface: RenderSurface) => copyText($, path, surface, `Copied the path: ${baseName(path)}`)
     const toggleRaw = () => update($, overlays, o => ({ ...o, raw: !o.raw }))
     const toggleList = () => update($, overlays, o => ({ ...o, list: !o.list }))
     const toggleHelp = () => update($, overlays, o => ({ ...o, help: !o.help }))
     const toggleOutline = () => update($, overlays, o => ({ ...o, outline: !o.outline }))
-    const toggleMark = () => toggleBookmark($, path)
-    // The target may only appear with the redraw an update just asked for: try a few times.
-    const jump = async (key: string, block: 'start' | 'center') => {
-      for (let tries = 0; tries < 5; tries++) {
-        const moved = await $.ui.scroll({ to: { key }, in: PANE, block }).catch(() => ({ deny: 'failed' }))
-        if (!('deny' in moved) || moved.deny === undefined) return
-        await $.clock.sleep(80).catch(() => undefined)
-      }
-    }
+    const toggleMark = () => (isReply ? undefined : toggleBookmark($, path))
+    const jump = (key: string, block: 'start' | 'center') => scrollTo($, key, block)
+    // ❝ shows Claude's latest reply, and from there goes back to the file before.
+    const toggleReply = () => (isReply ? step($, 'back') : openReply($, ''))
     // A click on ⌕ leaves the keyboard with the prompt: ask for it, then put it in the field.
     const openFind = async () => {
       await update($, finder, f => ({ ...f, isOpen: true }))
-      await $.ui.open({ id: PANE, title: baseName(path), focus: true }).catch(() => undefined)
+      await $.ui.open({ id: PANE, title: titleOf(path), focus: true }).catch(() => undefined)
       const moved = await $.ui.focus({ requestId: PANE, key: 'find-input' }).catch(() => ({ deny: 'failed' }))
       if ('deny' in moved && moved.deny !== undefined) $.ui.toast('Click the find field to type in it')
     }
@@ -707,6 +919,13 @@ export const register: Register = on => {
         <Button key={key} plain dimColor={isOff} label={`  ${symbol}  `} onPress={onPress} />
       </Box>
     )
+    // In the reply view: every reply, which one shows, and its text.
+    const replies = isReply ? await loadReplies($) : []
+    const wanted = isReply ? (await read($, replyAt)).uuid : ''
+    const shown = !isReply ? -1 : wanted ? replies.findIndex(r => r.uuid === wanted) : replies.length - 1
+    const replyIndex = shown < 0 ? replies.length - 1 : shown
+    const replyText = replies[replyIndex]?.text ?? ''
+    const toReply = (k: number) => { const r = replies[k]; return r ? update($, replyAt, () => ({ uuid: k === replies.length - 1 ? '' : r.uuid })) : undefined }
     const steps = await read($, trail)
     const goBack = () => step($, 'back')
     const goForward = () => step($, 'forward')
@@ -724,22 +943,38 @@ export const register: Register = on => {
           {isFormatted && chip('outline', '≡', toggleOutline)}
           {isFormatted && <Text> </Text>}
           {chip('find', '⌕', toggleFind)}
+          <Text> </Text>
+          {chip('reply', '❝', toggleReply)}
         </Box>
         <Box flexDirection="row">
-          {chip('bookmark', isMarked ? '★' : '☆', toggleMark)}
-          <Text> </Text>
+          {!isReply && chip('bookmark', isMarked ? '★' : '☆', toggleMark)}
+          {!isReply && <Text> </Text>}
           {chip('help', '?', toggleHelp)}
           <Text> </Text>
           {chip('close-chip', '✕', () => $.ui.close({ id: PANE }))}
         </Box>
       </Box>
+      {isReply ? (
+        <Box key="path" flexDirection="row" justifyContent="space-between" paddingX={1}>
+          <Box flexDirection="row" columnGap={2}>
+            <Button key="reply-prev" plain dimColor={replyIndex <= 0} label="‹" onPress={() => toReply(replyIndex - 1)} />
+            <Text dimColor>{replies.length === 0 ? 'No reply yet' : `Claude's reply ${replyIndex + 1} of ${replies.length}${replyIndex === replies.length - 1 ? ' (latest)' : ''}`}</Text>
+            <Button key="reply-next" plain dimColor={replyIndex >= replies.length - 1} label="›" onPress={() => toReply(replyIndex + 1)} />
+          </Box>
+          <Box flexDirection="row" columnGap={2}>
+            <Button key="reply-text" plain dimColor label="⧉ text" onPress={press => copyText($, asText(replyText), press.surface, 'Copied the reply as plain text')} />
+            <Button key="reply-md" plain dimColor label="⧉ md" onPress={press => copyText($, replyText, press.surface, 'Copied the reply as Markdown')} />
+          </Box>
+        </Box>
+      ) : (
       <Box key="path" flexDirection="row" justifyContent="space-between" paddingX={1}>
-        <Button key="copy-path" plain dimColor label={cutLeft(path, columns - 26)} onPress={press => copyPath(press.surface)} />
+        <Button key="copy-path" plain dimColor label={cutLeft(clean(path), columns - 26)} onPress={press => copyPath(press.surface)} />
         <Box flexDirection="row" columnGap={2}>
           <Button key="ask-file" plain dimColor label="@ ask" onPress={() => ask(`${path} `)} />
           {isMarkdown && <Button key="raw" plain dimColor label={pinned.raw ? 'formatted' : 'raw'} onPress={toggleRaw} />}
         </Box>
       </Box>
+      )}
       </Box>
     )
     const labels = bookmarkLabels(marks, 40).map((l, k) => (k < 9 ? l : `   ${l}`))
@@ -785,7 +1020,7 @@ export const register: Register = on => {
       ? <Box borderStyle="round" borderDimColor paddingX={1} marginTop={1}><Markdown key="help-list" text={KEYS} /></Box>
       : null
 
-    const binary = <Text dimColor>{path}: a binary file (an image, archive or the like); the pane shows text only.</Text>
+    const binary = <Text dimColor>{clean(path)}: a binary file (an image, archive or the like); the pane shows text only.</Text>
     const bare = (content: RenderChildren) => (
       <Box flexDirection="column">
         {header}
@@ -794,17 +1029,27 @@ export const register: Register = on => {
         {list}
       </Box>
     )
-    if (BINARY_EXT.test(path)) return bare(binary)
+    if (!isReply && BINARY_EXT.test(path)) return bare(binary)
     let size = 0
     let mtimeMs = 0
     let body = ''
-    try {
+    if (isReply) {
+      if (!replyText) return bare(<Text dimColor>Claude has not replied yet in this session.</Text>)
+      body = replyText
+      size = Array.from(body).length
+    } else try {
       ;({ size, mtimeMs, body } = await readBody($, path))
     } catch {
-      return bare(<Text dimColor>File not found: {path}</Text>)
+      return bare(<Text dimColor>File not found: {clean(path)}</Text>)
     }
     if (looksBinary(body)) return bare(binary)
     const isCut = size > MAX_BYTES
+    // Opened as path:line or path#heading: that line is marked until another file opens.
+    const landed = await read($, goto)
+    const landing = !isReply && landed.path === path && landed.line >= 0 ? landed.line : undefined
+    const landMark = (line: number) => (
+      <Text key={`land:${line}`} color="suggestion">{`▶ line ${line + 1}`}</Text>
+    )
     const lines = body.split('\n')
     const segs = isFormatted ? segments(body) : []
     // The block a line is drawn in: its paragraph, table, heading or code block when
@@ -896,7 +1141,7 @@ export const register: Register = on => {
     // Changes as the file does, so it doubles as the cue that the pane just redrew.
     const chars = `${formatCount(body)} characters${isCut ? ' shown' : ''}`
     // Asked once for each modified time; year-month-day wherever the system cannot be asked.
-    let when = systemDates.get(mtimeMs)
+    let when = isReply ? '' : systemDates.get(mtimeMs)
     if (when === undefined) {
       try {
         const ran = await $.process.run([...SYSTEM_DATE, String(Math.floor(mtimeMs / 1000))], { timeoutMs: 3000 })
@@ -911,7 +1156,7 @@ export const register: Register = on => {
     const footer = (
       <Box key="footer" flexDirection="column">
         {changeBar}
-        <Text dimColor>{formatSize(size)} · {chars} · {tokens} · modified {when}</Text>
+        <Text dimColor>{isReply ? `${chars} · ${tokens}` : `${formatSize(size)} · ${chars} · ${tokens} · modified ${when}`}</Text>
       </Box>
     )
     // The frame: top row, the key list, outline and find bar when asked, any note, the
@@ -935,8 +1180,10 @@ export const register: Register = on => {
       const runs: string[] = []
       for (let k = 0; k < lines.length; k += RAW_CHUNK) runs.push(lines.slice(k, k + RAW_CHUNK).join('\n'))
       const hitRun = hitLine === undefined ? -1 : blockOf(hitLine)
+      const landRun = landing === undefined ? -1 : blockOf(landing)
       return frame(null, runs.map((run, k) => (
         <Box key={`r${k}`} flexDirection="column">
+          {k === landRun && landing !== undefined && landMark(landing)}
           {k === hitRun && hitLine !== undefined && hitMark(hitLine)}
           <Markdown text={fenced(run)} />
         </Box>
@@ -1007,8 +1254,10 @@ export const register: Register = on => {
           <Text bold color={headingColor(seg.level)} underline={seg.level === 1}>{title}</Text>
           <Box flexDirection="row" columnGap={2} flexShrink={0} display="none" hover={{ scope, display: 'flex' }}>
             <Button key={`sec-copy:${n}`} plain dimColor label="⧉ copy" onPress={press => copyText($, source, press.surface, `Copied the section: ${preview(title)}`)} />
+            <Button key={`sec-text:${n}`} plain dimColor label="⧉ text" onPress={press => copyText($, asText(source), press.surface, `Copied the section as plain text: ${preview(title)}`)} />
             <Button key={`sec-ask:${n}`} plain dimColor label="@ ask"
-              onPress={() => ask(isCut ? `${path} (section "${title}") ` : `${path}:${seg.start + 1}-${last} (section "${title}") `)} />
+              onPress={() => ask(isReply ? `About the "${title}" part of your reply: `
+                : isCut ? `${path} (section "${title}") ` : `${path}:${seg.start + 1}-${last} (section "${title}") `)} />
           </Box>
         </Box>
       )
@@ -1035,7 +1284,31 @@ export const register: Register = on => {
       </Box>
     ) : null
 
+    // Links under the paragraph that holds them: another file opens here, a #heading jumps.
+    type Hop = { label: string; key: string; go: () => unknown }
+    const hops = new Map<number, Hop[]>()
+    const base = isReply ? await $.session.cwd() : path.slice(0, path.lastIndexOf('/')) || '/'
+    const headLine = new Map(heads.map(({ seg, n }) => [slug(seg.text), n]))
+    for (const [n, seg] of segs.entries()) {
+      if (seg.kind !== 'md') continue
+      const row: Hop[] = []
+      for (const [k, link] of linksIn(seg.text).entries()) {
+        const [file = '', anchor] = link.target.split('#')
+        if (!file) {
+          const to = headLine.get(decoded(anchor ?? '').toLowerCase())
+          if (to !== undefined) row.push({ label: `↓ ${link.label}`, key: `link:${n}:${k}`, go: () => jump(`b${to}`, 'start') })
+          continue
+        }
+        const target = resolvePath(decoded(file), base, undefined)
+        if (BINARY_EXT.test(target)) continue
+        if (!(await $.fs.stat(target).then(st => st.kind === 'file', () => false))) continue
+        row.push({ label: `↗ ${link.label}`, key: `link:${n}:${k}`, go: () => openInPane($, target, anchor ? { anchor: decoded(anchor) } : {}) })
+      }
+      if (row.length) hops.set(n, row)
+    }
+
     const hitBlock = hitLine === undefined ? -1 : blockOf(hitLine)
+    const landBlock = landing === undefined ? -1 : blockOf(landing)
     const content = segs.map((seg, n) => {
       const drawn =
         seg.kind === 'md' ? <Markdown key={`m${n}`} text={seg.text} />
@@ -1048,8 +1321,14 @@ export const register: Register = on => {
         <Box key={`b${n}`} flexDirection="row" marginTop={top}>
           {changed.has(n) && <Box key="gutter" width={1} flexShrink={0} backgroundColor="diffAdded" marginRight={1} />}
           <Box flexDirection="column" flexGrow={1}>
+            {n === landBlock && landing !== undefined && landMark(landing)}
             {n === hitBlock && hitLine !== undefined && hitMark(hitLine)}
             {drawn}
+            {hops.has(n) && (
+              <Box key={`links:${n}`} flexDirection="row" flexWrap="wrap" columnGap={3}>
+                {(hops.get(n) ?? []).map(hop => <Button key={hop.key} plain dimColor label={hop.label} onPress={hop.go} />)}
+              </Box>
+            )}
           </Box>
         </Box>
       )
