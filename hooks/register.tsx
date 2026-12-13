@@ -1002,9 +1002,9 @@ const hitsOf = (table: Table, query: string): Hit[] => {
   return hits
 }
 // Which hit is the current one: the marked cell, or the hit nearest to it when the file has changed
-// since. -1 before the first jump, when no cell is marked.
-const hitAt = (hits: Hit[], mark: TableAt['mark']): number => {
-  if (!mark || mark.col < 0 || hits.length === 0) return -1
+// since. -1 before the first jump for this text, when no cell is marked for it.
+const hitAt = (hits: Hit[], query: string, mark: TableAt['mark']): number => {
+  if (!mark || mark.col < 0 || mark.query !== query || hits.length === 0) return -1
   let lo = 0, hi = hits.length
   while (lo < hi) {
     const mid = (lo + hi) >> 1
@@ -1048,18 +1048,20 @@ const TABLE_CHARS = 80_000
 const within = (n: number, least: number, most: number) => Math.max(least, Math.min(n, most))
 // The first row on screen that puts `row` in the middle of `rows`.
 const firstAround = (row: number, rows: number) => row - Math.floor((rows - 1) / 2)
-// A position that the table still has, with `rows` rows on screen.
-const clampTable = ({ isCentred, ...at }: TableAt, table: Table, room: number, rows: number): TableAt => ({
+// A position that the table still has, with `rows` rows on screen. Without `rows` (not known yet, or
+// another surface, which draws all from the first) a row to be centred stays so for the terminal.
+const clampTable = ({ isCentred, ...at }: TableAt, table: Table, room: number, rows?: number): TableAt => ({
   ...at,
-  row: within(isCentred ? firstAround(at.row, rows) : at.row, 0, Math.max(0, table.rows.length - rows)),
+  ...(isCentred && rows === undefined ? { isCentred } : {}),
+  row: within(isCentred && rows !== undefined ? firstAround(at.row, rows) : at.row, 0, Math.max(0, table.rows.length - (rows ?? 1))),
   col: within(at.col, 1, fitOf(table, room).last),
 })
 
 // Move the table on screen, from where it stands. `request`: the landing this is for; with another
-// page on its way or on screen, nothing happens. `change` gets the position within bounds, the
-// table, and whether a jump to a line had yet to be brought to the middle.
-type TableChange = (at: TableAt, table: Table, isCentred: boolean) => Partial<TableAt>
-async function editTable($: EngineInterface, path: string, box: { room: number; rows: number }, change: TableChange, request = landingFor): Promise<TableAt | undefined> {
+// page on its way or on screen, nothing happens. `change` gets the position within bounds, and the
+// table.
+type TableChange = (at: TableAt, table: Table) => Partial<TableAt>
+async function editTable($: EngineInterface, path: string, box: { room: number; rows?: number }, change: TableChange, request = landingFor): Promise<TableAt | undefined> {
   const parsed = tables.get(path)?.loaded?.parsed
   if (parsed?.kind !== 'table' || !(await isOnScreen($, path))) return undefined
   const { table } = parsed
@@ -1067,25 +1069,33 @@ async function editTable($: EngineInterface, path: string, box: { room: number; 
   return update($, tableAt, was => {
     if (landingFor !== request) return was
     const now = clamped(was.path === path ? was : tableStart(path))
-    const next: TableAt = { ...now, ...change(now, table, was.path === path && !!was.isCentred) }
-    // Which row comes first is for the drawing to say: it knows how many show.
-    return next.isCentred ? { ...next, row: within(next.row, 0, Math.max(0, table.rows.length - 1)) } : clamped(next)
+    const next: TableAt = { ...now, ...change(now, table) }
+    // Which row comes first is for the terminal's drawing to say: it knows how many show.
+    return next.isCentred ? clampTable(next, table, box.room) : clamped(next)
   })
 }
 
 // Put a row or a column of the table first, or mark a cell. Not drawn yet, any may be first: the
 // drawing puts it within bounds. `request`: the landing this is for.
-export async function moveTable($: EngineInterface, path: string, to: Partial<Pick<TableAt, 'row' | 'col' | 'mark' | 'isCentred'>>, request = landingFor): Promise<void> {
+export async function moveTable($: EngineInterface, path: string, to: Partial<Pick<TableAt, 'row' | 'col' | 'mark' | 'isCentred' | 'isAwaited'>>, request = landingFor): Promise<void> {
   if (!(await isOnScreen($, path)) || !(await loadTable($, path).catch(() => undefined))) return
-  await editTable($, path, tableBox?.path === path ? tableBox : { room: 1, rows: 1 }, () => to, request)
+  await editTable($, path, tableBox?.path === path ? tableBox : { room: 1 }, () => to, request)
 }
 
 // Mark the row that holds a line of the file, from 1, and put it in the middle of the rows.
 async function jumpToLine($: EngineInterface, path: string, table: Table, isWhole: boolean, line: number, request: number): Promise<void> {
   const row = rowAtLine(table, line)
-  await moveTable($, path, { row, mark: { row, col: -1 }, isCentred: true }, request)
+  await moveTable($, path, { row, mark: { row, col: -1 }, isCentred: true, isAwaited: true }, request)
   const isPast = !isWhole && line > (table.rows.at(-1) ?? table.head).to
   if (isPast && landingFor === request && (await isOnScreen($, path))) $.ui.toast(`Line ${line} is past the part of this file that was read`)
+}
+
+// The line a heading points at, from 0, in the part of a file its table was made from: the plain text
+// of a long file is its end. Each line is cleaned by itself, so that they count as the parser's do.
+async function headingLine($: EngineInterface, path: string, table: Table, anchor: string): Promise<number | undefined> {
+  const text = await $.fs.read(path, { as: 'text', offset: 0, length: TABLE_BYTES }).catch(() => '')
+  const lines = text.replace(/\r\n?/g, '\n').split('\n').slice(0, (table.rows.at(-1) ?? table.head).to)
+  return anchorLine(lines.map(clean).join('\n'), anchor)
 }
 
 const fingerprints = (body: string) => segments(body).map(s => fingerprint(s.raw))
@@ -1650,25 +1660,28 @@ export async function openAt($: EngineInterface, path: string, where: { line?: n
   }
   if (fromTop && where.line === undefined && !where.anchor) toTop($, request)
   const bodyOf = () => (isHistoryPage(path) ? Promise.resolve(pageBody(path)) : readBody($, path).then(r => r.body, () => ''))
+  const { raw } = await read($, overlays)
+  // A table has rows, not lines, and moves them itself. One that can't be read as a table shows
+  // its plain text.
+  const loaded = isTablePath(path) && !raw && (where.line !== undefined || where.anchor) ? await loadTable($, path).catch(() => undefined) : undefined
+  const table = loaded?.parsed.kind === 'table' ? loaded.parsed.table : undefined
   let line = where.line !== undefined ? where.line - 1 : undefined
   if (line === undefined && where.anchor) {
-    line = anchorLine(await bodyOf(), where.anchor)
+    line = table ? await headingLine($, path, table, where.anchor) : anchorLine(await bodyOf(), where.anchor)
     if (line === undefined) return `No heading "${where.anchor}" in ${titleOf(path)}`
+  }
+  if (loaded && table && line !== undefined) {
+    // Shown raw later, a long file is only its end, where this line has another number or none.
+    if (loaded.size <= MAX_BYTES) await update($, goto, (g): Goto => (landingFor === request ? { path, line: line ?? -1 } : g))
+    await jumpToLine($, path, table, loaded.isWhole, line + 1, request)
+    return undefined
   }
   await update($, goto, (): Goto => ({ path, line: line ?? -1 }))
   if (line === undefined) return undefined
   // A diagram has no lines to land on: the code opens, where the mark and the scroll work.
   if (isMermaidPath(path)) await update($, overlays, o => ({ ...o, rawFor: path }))
-  const { raw } = await read($, overlays)
-  // A table has rows, not lines, and moves them itself. One that can't be read as a table shows
-  // its plain text.
-  if (isTablePath(path) && !raw) {
-    const loaded = await loadTable($, path).catch(() => undefined)
-    if (loaded?.parsed.kind !== 'unclosed') {
-      if (loaded?.parsed.kind === 'table') await jumpToLine($, path, loaded.parsed.table, loaded.isWhole, line + 1, request)
-      return undefined
-    }
-  }
+  // Empty, binary or gone: no line is drawn.
+  if (isTablePath(path) && !raw && loaded?.parsed.kind !== 'unclosed') return undefined
   const body = await bodyOf()
   const formatted = (isPage(path) || isMarkdownPath(path)) && !raw
   await scrollTo($, { key: `${formatted ? 'b' : 'r'}${blockIndex(formatted ? segments(body) : undefined, line)}` }, 'center', request)
@@ -2826,7 +2839,7 @@ export const register: Register = (on, options) => {
       const { offset = 0, bodyRows = 0 } = (e.props as { scroll?: { offset?: number; bodyRows?: number } }).scroll ?? {}
       const guess = (bodyRows || 24) - outside
       const visible = Math.max(1, guess + (rowsOff.width === columns ? rowsOff.by : 0))
-      const box = { room, rows: isTerminal ? visible : 1 }
+      const box = isTerminal ? { room, rows: visible } : { room }
       // The engine's window can be further down when a table is drawn: where the page before, the
       // plain file or the key list left it. The rows would be out of sight, so it is asked back to
       // its top, and this one drawing has nothing under the spare rows for the window to be in.
@@ -2848,18 +2861,23 @@ export const register: Register = (on, options) => {
       const lineChars = Math.max(lineWidth, Math.floor(TABLE_CHARS / Math.max(1, drawnRows)))
       // What is marked: the cell find has jumped to, and the row of a line jump. Row -1 is the header.
       const hits = find.isOpen ? hitsOf(table, find.query) : []
-      const at = hitAt(hits, stands.mark)
+      const at = hitAt(hits, find.query, stands.mark)
       const hit = hits[at]
       const lineRow = stands.mark?.col === -1 ? stands.mark.row : undefined
       const markedRow = hit ? hit.row : lineRow
-      const flagOf = (row: number, slot: Slot) => (row === lineRow && slot.col === 0 ? '▶ '.slice(0, slot.width) : '')
       const cellAt = (row: number, c: number) => (row < 0 ? cols[c]?.name : table.rows[row]?.cells[c]) ?? ''
-      // The cells of a row as drawn. The flag of a line jump is not among them, but has its room.
       const textsOf = (row: number): string[] => {
-        const fill = (s: Slot, text: string, isRight: boolean) => padCell(text, s.width - flagOf(row, s).length, isRight)
-        const texts = slots.map(s => fill(s, cellAt(row, s.col), cols[s.col]?.isNumber ?? false))
+        const texts = slots.map(s => padCell(cellAt(row, s.col), s.width, cols[s.col]?.isNumber ?? false))
         return texts.reduce((n, t) => n + t.length + 3, 0) - 3 <= lineChars ? texts
-          : texts.map((t, k) => (t.trim() === '' ? t : fill(slots[k]!, '…', false)))
+          : texts.map((t, k) => (t.trim() === '' ? t : padCell('…', slots[k]?.width ?? 1, false)))
+      }
+      // Each line of the table leaves the pane's left margin itself: there goes the mark of a line
+      // jump, and the cells stay whole. Off the terminal the page scrolls to a marked row, by its key.
+      const inMargin = (line: RenderChildren, row?: number) => {
+        const key = !isTerminal && row !== undefined && row === markedRow ? { key: `row:${row}` } : {}
+        return row !== undefined && row === lineRow
+          ? <Box {...key} flexDirection="row"><Box width={1} flexShrink={0}><Text color="suggestion">▶</Text></Box>{line}</Box>
+          : <Box {...key} flexDirection="row" paddingLeft={1}>{line}</Box>
       }
       // One line: a Button for each cell that says something, Text for what is between them. Each
       // Button copies the cell it was drawn for, whatever has scrolled since.
@@ -2870,9 +2888,7 @@ export const register: Register = (on, options) => {
         textsOf(row).forEach((text, k) => {
           const slot = slots[k]!
           if (k > 0) gap += ' │ '
-          const flag = flagOf(row, slot)
-          const flagText = flag ? <Text color="suggestion">{flag}</Text> : null
-          if (text.trim() === '') { if (flagText) parts.push(flagText); gap += text; return }
+          if (text.trim() === '') { gap += text; return }
           endGap()
           const raw = cellAt(row, slot.col)
           const isHit = hit?.row === row && hit.col === slot.col
@@ -2881,53 +2897,59 @@ export const register: Register = (on, options) => {
           const button = isHit ? <Button key={key} plain label={text} onPress={copy}><Text inverse>{text}</Text></Button>
             : <Button key={key} plain label={text} onPress={copy} />
           // Off the terminal a Button has its own measure: a Box keeps the columns lined up.
-          if (isTerminal) parts.push(flagText, button)
-          else if (flagText) parts.push(<Box width={slot.width} flexShrink={0} flexDirection="row">{flagText}{button}</Box>)
-          else parts.push(<Box width={slot.width} flexShrink={0}>{button}</Box>)
+          parts.push(isTerminal ? button : <Box width={slot.width} flexShrink={0}>{button}</Box>)
         })
         endGap()
-        // Off the terminal the page scrolls to a marked row, by its key.
-        return <Box {...(!isTerminal && row === markedRow ? { key: `row:${row}` } : {})} flexDirection="row">{parts}</Box>
+        return inMargin(parts, row)
       }
 
-      // Mark a cell or a row and bring it on screen. The terminal's rows and columns move; elsewhere
-      // the rows down to it are drawn, as far as one drawing goes, and the page scrolls there.
-      const goTo = async (pick: (...now: Parameters<TableChange>) => TableAt['mark'] | undefined, request = landingFor) => {
-        let mark: TableAt['mark'] | undefined
-        const now = await editTable($, path, box, (t, table, isCentred) => {
-          mark = pick(t, table, isCentred)
-          if (!mark) return {}
-          const { row, col } = mark
-          return {
-            mark,
-            col: firstFor(fitOf(table, room), room, t.col, col),
-            ...(row < 0 ? {} : { row: firstAround(row, box.rows) }),
-            ...(isTerminal ? {} : { shown: Math.max(t.shown, Math.ceil((row + 1) / TABLE_ROWS) * TABLE_ROWS) }),
-          }
-        }, request)
-        if (isTerminal || !now || !mark) return
-        if (mark.row < mostRows(layout(cols, now.col, room))) await scrollTo($, { key: `row:${mark.row}` }, 'center', request)
-        else $.ui.toast(`Row ${grouped(mark.row + 1)} is past what this pane can draw; the terminal shows it`)
+      // Off the terminal the rows down to a marked one are drawn, as far as one drawing goes, and the
+      // page scrolls there.
+      const downTo = (t: TableAt, row: number) => Math.max(t.shown, Math.ceil((row + 1) / TABLE_ROWS) * TABLE_ROWS)
+      const reveal = async (row: number, col: number, request: number) => {
+        if (row < mostRows(layout(cols, col, room))) await scrollTo($, { key: `row:${row}` }, 'center', request)
+        else $.ui.toast(`Row ${grouped(row + 1)} is past what this pane can draw; the terminal shows it`)
       }
-      // From the hit that is current when it is pressed: quick presses come before the next drawing.
+      // Mark the next hit, or the one before, and bring it on screen. It goes from the one that is
+      // current when pressed: quick presses come before the next drawing.
       const moveHit = async (by: number) => {
         const { isOpen, query } = await read($, finder)
         if (!isOpen) return
-        await goTo((t, table) => {
+        const request = landingFor
+        let hit: Hit | undefined
+        const now = await editTable($, path, box, (t, table) => {
           const hits = hitsOf(table, query)
-          const k = hitAt(hits, t.mark)
-          return hits[k < 0 ? (by > 0 ? 0 : hits.length - 1) : (k + by + hits.length) % hits.length]
-        })
+          const k = hitAt(hits, query, t.mark)
+          hit = hits[k < 0 ? (by > 0 ? 0 : hits.length - 1) : (k + by + hits.length) % hits.length]
+          if (!hit) return {}
+          return {
+            mark: { ...hit, query },
+            col: firstFor(fitOf(table, room), room, t.col, hit.col),
+            ...(hit.row < 0 ? {} : isTerminal ? { row: firstAround(hit.row, visible) } : { row: hit.row, isCentred: true }),
+            ...(isTerminal ? {} : { shown: downTo(t, hit.row) }),
+            isAwaited: false,
+          }
+        }, request)
+        if (!isTerminal && now && hit) await reveal(hit.row, now.col, request)
       }
       const findBar = drawFind('text in this file', countText(hits.length, at, 'cell'), 'next', () => { void moveHit(1) }, findArrows(moveHit))
-      // A line jump only said which row: how many show, and what else it takes to see it, is known
-      // here. Once, so that the table stays put when the file or the pane changes.
-      if (stands.isCentred && (bodyRows > 0 || !isTerminal)) void goTo((t, _, isCentred) => (isCentred ? t.mark : undefined), request).catch(() => {})
+      // A jump only said which row. The terminal, once it knows how many show, puts it in the middle;
+      // another surface draws down to it and scrolls there. Once each, so that the table stays put
+      // when the file or the pane changes.
+      if (isTerminal && stands.isCentred && bodyRows > 0) void editTable($, path, box, () => ({}), request).catch(() => {})
+      if (!isTerminal && stands.isAwaited) void (async () => {
+        let row: number | undefined
+        const now = await editTable($, path, box, t => {
+          row = t.isAwaited ? t.mark?.row : undefined
+          return row === undefined ? {} : { shown: downTo(t, row), isAwaited: false }
+        }, request)
+        if (now && row !== undefined) await reveal(row, now.col, request)
+      })().catch(() => {})
 
       const head = drawLine(-1)
       const rule = <Text dimColor>{slots.map(s => '─'.repeat(s.width)).join('─┼─')}</Text>
       const noRows = total === 0 ? <Text dimColor>no rows</Text> : null
-      const plainLine = (r: number) => <Text>{r < total ? textsOf(r).join(' │ ') : ' '}</Text>
+      const plainLine = (r: number) => inMargin(<Text>{r < total ? textsOf(r).join(' │ ') : ' '}</Text>, r)
       const countRows = (from: number, to: number) =>
         `${total ? `rows ${grouped(from + 1)}–${grouped(to)} of ${grouped(total)}` : '0 rows'}${isWhole ? '' : ` loaded · first 2 MB of ${formatSize(size)}`}`
       // A whole file with no rows has none to count.
@@ -2950,17 +2972,17 @@ export const register: Register = (on, options) => {
             {header}
             {help}
             {findBar}
-            <Box key="doc" overflowY="scroll" flexDirection="column" flexGrow={1} paddingX={1} marginTop={1}>
-              {controls}
+            <Box key="doc" overflowY="scroll" flexDirection="column" flexGrow={1} paddingRight={1} marginTop={1}>
+              {controls && inMargin(controls)}
               <Box mono flexDirection="column">
                 {head}
-                {rule}
-                {noRows}
+                {inMargin(rule)}
+                {noRows && inMargin(noRows)}
                 {Array.from({ length: drawnRows }, (_, r) => drawLine(r))}
               </Box>
-              {left <= 0 ? null
-                : drawnRows < stands.shown ? <Text dimColor>{`${more}; the pane is full, the terminal shows them all`}</Text>
-                : <Button key="more-rows" plain dimColor label={more} onPress={() => editTable($, path, box, t => ({ shown: t.shown + TABLE_ROWS }))} />}
+              {left <= 0 ? null : inMargin(
+                drawnRows < stands.shown ? <Text dimColor>{`${more}; the pane is full, the terminal shows them all`}</Text>
+                : <Button key="more-rows" plain dimColor label={more} onPress={() => editTable($, path, box, t => ({ shown: t.shown + TABLE_ROWS }))} />)}
             </Box>
             <Box key="footer" flexDirection="column">
               {hasCount && <Text dimColor>{countRows(0, drawnRows)}</Text>}
@@ -2986,12 +3008,12 @@ export const register: Register = (on, options) => {
         <Box flexDirection="column">
           {header}
           {findBar}
-          <Box key="table-head" flexDirection="column" paddingX={1} marginTop={1}>
+          <Box key="table-head" flexDirection="column" paddingRight={1} marginTop={1}>
             {!isBeside && controls && <Box flexDirection="row" justifyContent="flex-end">{controls}</Box>}
             {isBeside && controls ? <Box flexDirection="row" justifyContent="space-between">{head}{controls}</Box> : head}
-            {rule}
+            {inMargin(rule)}
           </Box>
-          <Box key="doc" overflowY="scroll" flexDirection="column" flexGrow={1} paddingLeft={1} {...(help ? { paddingRight: 1 } : {})}>{inside}</Box>
+          <Box key="doc" overflowY="scroll" flexDirection="column" flexGrow={1} {...(isRows ? {} : { paddingLeft: 1 })} {...(help ? { paddingRight: 1 } : {})}>{inside}</Box>
           <Box key="footer" flexDirection="column" {...(isRows ? { marginTop: -1 } : {})}>
             {hasCount && !help && <Text dimColor wrap="truncate-end">{countRows(row, Math.min(row + visible, total)).padEnd(columns)}</Text>}
             <Text dimColor wrap="truncate-end">{facts}</Text>

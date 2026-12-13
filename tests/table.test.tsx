@@ -346,9 +346,10 @@ test('the rows fill their Box to its right edge, where the engine would draw a s
   seat(on, { '/w/a.csv': people(100) })
   const ui = await open($, '/w/a.csv')
   const { props } = await ui.find({ key: 'doc' })
-  expect([props.paddingX, props.paddingRight, props.paddingLeft]).toEqual([undefined, undefined, 1])
-  // The header starts at the same column, and no line reaches the pane's edge.
-  expect((await ui.find({ key: 'table-head' })).props.paddingX).toBe(1)
+  expect([props.paddingX, props.paddingRight, props.paddingLeft]).toEqual([undefined, undefined, undefined])
+  // Each line leaves its own margin, the header's too, and none reaches the pane's edge.
+  const above = (await ui.find({ key: 'table-head' })).props
+  expect([above.paddingX, above.paddingRight, above.paddingLeft, await margins(ui)]).toEqual([undefined, 1, undefined, [1]])
   expect(Math.max(...[...await top(ui), ...await body(ui)].map(l => l.length))).toBeLessThanOrEqual(56)
   await ui.unmount()
 })
@@ -1076,9 +1077,9 @@ test('the cells are searched once for a text, whatever is pressed or drawn after
   expect(textOf(await draw($))).toContain('501 cells')
   expect(searches()).toBe(1)
   for (let k = 0; k < 10; k++) await press(await draw($), 'key-find-next')
-  await move($, 5)
+  await move($, 5, { bodyRows: 20, contentRows: 1023 })
   expect(textOf(await draw($))).toContain('"c7" 10/501')
-  expect([searches(), value('tableAt').mark]).toEqual([1, { row: 8, col: 6 }])
+  expect([searches(), value('tableAt').mark]).toEqual([1, { row: 8, col: 6, query: 'c7' }])
   // New contents are searched anew, once.
   mtimeMs = 2
   for (let k = 0; k < 3; k++) await draw($)
@@ -1130,6 +1131,17 @@ test('a marked cell shows in a drawing with too many cells for Buttons', async (
 
 // ---- line jumps ----
 
+// The columns to the left of each line's first cell, in the header, its rule and the rows: blank, or
+// the mark's own. Each number once.
+const marginOf = (line: Any): number => {
+  const first = line.children?.[0]
+  return line.props?.paddingLeft ?? (first?.type === 'Box' && textOf(first) === '▶' ? first.props.width : 0)
+}
+const linesOfTable = (head: Any, doc: Any): Any[] => [...head.children.slice(-2), ...doc.children.filter((c: Any) => !isTall(c))]
+const margins = async (ui: Any) => {
+  const [head, doc] = [await ui.find({ key: 'table-head' }), await ui.find({ key: 'doc' })]
+  return [...new Set(linesOfTable(head, doc).map(marginOf))]
+}
 const flagged = async (ui: Any) => [...await top(ui), ...await body(ui)].filter(l => l.includes('▶'))
 
 test('a file opened at a line has that row in the middle, marked, and nothing shifts', async ($, on) => {
@@ -1138,16 +1150,22 @@ test('a file opened at a line has that row in the middle, marked, and nothing sh
   const plain = (await body(ui))[0]!
   await view($, '/w/a.csv:151')
   // Line 151 is row 150, the 12th of 23.
-  expect([await range(ui), await flagged(ui)]).toEqual(['rows 139–161 of 300', ['▶ P… │ City 150 │  1490']])
-  expect((await body(ui))[11]).toBe('▶ P… │ City 150 │  1490')
+  expect([await range(ui), await flagged(ui)]).toEqual(['rows 139–161 of 300', ['▶P150 │ City 150 │  1490']])
+  expect((await body(ui))[11]).toBe('▶P150 │ City 150 │  1490')
   expect((await body(ui))[10]!.length).toBe(plain.length)
+  // The mark has the margin the other lines leave blank.
+  expect(await margins(ui)).toEqual([1])
   expect(s.reads.length).toBe(1)
   // A click on it copies the cell alone.
   await ui.press({ key: 'cell:149:0' })
   expect(s.copied).toEqual(['P150'])
   // The next scroll starts from there, and the mark stays with its row.
   await scroll($, 1)
-  expect([await range(ui), (await body(ui))[10]]).toEqual(['rows 140–162 of 300', '▶ P… │ City 150 │  1490'])
+  expect([await range(ui), (await body(ui))[10]]).toEqual(['rows 140–162 of 300', '▶P150 │ City 150 │  1490'])
+  // Among the spare rows it looks the same.
+  await scroll($, -13)
+  expect([await range(ui), (await body(ui))[ROWS]]).toEqual(['rows 127–149 of 300', '▶P150 │ City 150 │  1490'])
+  expect(await margins(ui)).toEqual([1])
   // Rows added later don't move it, at the end either.
   await view($, '/w/a.csv:301')
   expect([await range(ui), (await flagged(ui)).length]).toEqual(['rows 278–300 of 300', 1])
@@ -1167,11 +1185,12 @@ test('a jump lands on the row that holds the line: inside a cell, the header, or
   const s = seat(on, { '/w/a.csv': 'long name,b\nfirst one,"one\ntwo\nthree"\nsecond one,x\n,blank', '/w/h.csv': 'a,b\n', '/w/e.csv': '' })
   const ui = await open($, '/w/a.csv')
   for (const [line, row] of [
-    [1, '▶ long na… │ b        '.trimEnd()], [2, '▶ first o… │'], [3, '▶ first o… │'], [4, '▶ first o… │'], [5, '▶ second … │'],
-    [6, '▶          │'], [99, '▶          │'],
+    [1, '▶long name  │'], [2, '▶first one  │'], [3, '▶first one  │'], [4, '▶first one  │'], [5, '▶second one │'],
+    [6, '▶           │'], [99, '▶           │'],
   ] as const) {
     await view($, `/w/a.csv:${line}`)
     expect([line, (await flagged(ui)).map(l => l.startsWith(row))]).toEqual([line, [true]])
+    expect(await margins(ui)).toEqual([1])
   }
   // A file with no rows, or nothing at all, has nowhere else to go.
   await view($, '/w/h.csv:9')
@@ -1270,7 +1289,7 @@ test('in the terminal no jump scrolls the engine to a key', async () => {
   const { $, asked } = desk(async () => people(300))
   const { draw } = hooks()
   await openAt($, '/j/a.csv', { line: 200 })
-  expect(textOf(await draw($))).toContain('▶ ')
+  expect(textOf(await draw($))).toContain('▶P199')
   await later(5)
   expect(asked.filter(a => /^scroll/.test(a) && !a.endsWith(' start'))).toEqual([])
 })
@@ -1304,4 +1323,135 @@ test('outside the terminal a jump past what one drawing holds says so', async ()
   await draw($, 0, 'mobile')
   await later(5)
   expect(asked).toEqual(['toast Row 3,999 is past what this pane can draw; the terminal shows it'])
+})
+
+test('an id of a thousand rows stays whole beside the mark, and so do the cells elsewhere', async ($, on) => {
+  seat(on, { '/w/a.csv': `id,what\n${Array.from({ length: 1200 }, (_, k) => `${k + 1},x\n`).join('')}` })
+  for (const surface of ['terminal', 'vscode', 'mobile'] as const) {
+    const ui = await open($, '/w/a.csv', {}, surface)
+    // Off the terminal the kit refuses the scroll to the row, behind the drawing's back.
+    await view($, `/w/a.csv:${surface === 'terminal' ? 1001 : 151}`)
+    const id = surface === 'terminal' ? 1000 : 150
+    expect([surface, textOf(await ui.drawn()).includes(`▶${String(id).padStart(4)} │ x`)]).toEqual([surface, true])
+    expect(await label(ui, `cell:${id - 1}:0`)).toBe(String(id).padStart(4))
+    await ui.unmount()
+  }
+})
+
+test('outside the terminal every line has the margin of the marked one', async () => {
+  const { $ } = desk(async () => people(300))
+  const { draw } = hooks()
+  await openAt($, '/v/m.csv', { line: 20 })
+  const doc = within(await draw($, 0, 'vscode'), 'doc')
+  const table = doc.children.find((c: Any) => c.props?.mono)
+  expect([doc.props.paddingLeft, doc.props.paddingX, [...new Set(table.children.filter(Boolean).map(marginOf))]]).toEqual([undefined, undefined, [1]])
+  expect(table.children.map(textOf).filter((l: string) => l.startsWith('▶'))).toEqual(['▶P19  │ City 19  │   180'])
+})
+
+// ---- headings ----
+
+test('a heading in a long file lands on its own row; one past the part read, or none, is not found', async ($, on) => {
+  const rows = (n: number, at: number) => Array.from({ length: n }, (_, k) => (k + 1 === at ? '# Totals,' : `row ${k + 1},${k}`))
+  const long = ['name,count', ...rows(12_000, 11_000)].join('\n')
+  const big = ['name,count', ...Array.from({ length: 30_000 }, (_, k) => (k === 29_990 ? '# Late,' : k === 20_000 ? '# Within,' : `${'x'.repeat(95)},${k}`))].join('\n')
+  expect(long.length).toBeGreaterThan(95_000)
+  expect(big.length).toBeGreaterThan(2_097_152)
+  const s = seat(on, { '/w/long.csv': long, '/w/crlf.csv': long.replaceAll('\n', '\r\n'), '/w/big.csv': big })
+  const ui = await open($, '/w/long.csv')
+  for (const path of ['/w/long.csv', '/w/crlf.csv']) {
+    const { text } = await view($, `${path}#totals`)
+    expect(text).toContain('at "totals"')
+    expect([path, await range(ui), (await flagged(ui)).map(l => l.split(' │')[0]!.trim())]).toEqual([path, 'rows 10,989–11,011 of 12,000', ['▶# Totals,'.slice(0, 9)]])
+  }
+  await view($, '/w/big.csv#within')
+  expect((await flagged(ui)).length).toBe(1)
+  expect((await flagged(ui))[0]).toContain('▶# Within')
+  for (const path of ['/w/big.csv#late', '/w/long.csv#nowhere']) {
+    const { text } = await view($, path)
+    expect(text).toBe(`No heading "${path.split('#')[1]}" in ${path.slice(3).split('#')[0]}`)
+    expect([path, (await range(ui))!.split('–')[0], await flagged(ui)]).toEqual([path, 'rows 1', []])
+  }
+  // On the last line read, which may lack its end and is no row.
+  s.disk['/w/cut.csv'] = 'a,b\n1,2\n# Cut,x'
+  s.sizes['/w/cut.csv'] = 3 * 1024 * 1024
+  expect((await view($, '/w/cut.csv#cutx')).text).toBe('No heading "cutx" in cut.csv')
+  expect(s.toasts).toEqual([])
+  // The plain text shown after is the end of the file: no line of it is marked in the wrong place.
+  await view($, '/w/long.csv:300')
+  await ui.press({ key: 'raw' })
+  expect(await ui.find({ type: 'Text', text: /^▶ line/ })).toBeUndefined()
+  // Opened raw, the end of the file is searched, which is what shows; so with a quote never closed.
+  s.disk['/w/open.csv'] = `${long}\n"never`
+  const marked = async (path: string) => {
+    const going = view($, path)
+    await later(50)
+    await s.clock.advance(1000)
+    await going
+    return (await ui.find({ key: 'doc' })).children.filter((run: Any) => textOf(run.children?.[0]).startsWith('▶ line')).map((run: Any) => run.children[1].props.source.includes('# Totals'))
+  }
+  expect(await marked('/w/long.csv#totals')).toEqual([true])
+  await ui.press({ key: 'raw' })
+  expect(await marked('/w/open.csv#totals')).toEqual([true])
+  await ui.unmount()
+})
+
+// ---- one table on two surfaces, and a mark for another text ----
+
+test('a line jump reaches the terminal and another surface, whichever draws first', async () => {
+  const { draw } = hooks()
+  for (const first of ['vscode', 'terminal']) {
+    const { $, asked, value } = desk(async () => people(300))
+    const path = `/two/${first}.csv`
+    await openAt($, path, { line: 151 })
+    const scrolls = () => asked.filter(a => a.includes('row:'))
+    for (const surface of [first, first === 'vscode' ? 'terminal' : 'vscode']) {
+      const tree = await draw($, 0, surface)
+      await later(5)
+      // Neither loses it to what is pressed on the other.
+      if (surface === 'vscode' && first === 'vscode') { await press(tree, 'key-cols-next'); await press(tree, 'more-rows') }
+    }
+    expect([first, value('tableAt').row, scrolls()]).toEqual([first, 138, ['scroll file-viewer row:149']])
+    expect(textOf(await draw($))).toContain('rows 139–161 of 300')
+    // Once each: after that the table stays where it is put.
+    await draw($, 0, 'vscode')
+    await later(5)
+    expect(scrolls().length).toBe(1)
+  }
+})
+
+test('a hit found outside the terminal is in the middle of its rows too; one found there ends a jump', async () => {
+  const { $, asked, value } = desk(async () => settled(300, { 100: 'needle' }))
+  const { draw } = hooks()
+  await openAt($, '/two/c.csv', { line: 200 })
+  await draw($)
+  await later(5)
+  await $.state.set({ key: 'finder' }, { shape: 'finder-1', value: { isOpen: true, query: 'needle', at: -1 } })
+  await press(await draw($), 'key-find-next')
+  const row = value('tableAt').row
+  // 21 rows with the find bar open.
+  expect(row).toBe(89)
+  await draw($, 0, 'vscode')
+  await later(5)
+  expect(asked.filter(a => a.includes('row:'))).toEqual([])
+  await $.state.set({ key: 'tableAt' }, { shape: 'tableAt-1', value: { ...value('tableAt'), row: 0, mark: null } })
+  await press(await draw($, 0, 'vscode'), 'key-find-next')
+  await draw($)
+  await later(5)
+  expect(value('tableAt').row).toBe(89)
+})
+
+test('a mark found for another text is no hit, whatever is drawn between the two', async () => {
+  const { $, value } = desk(async () => people(50))
+  const { draw } = hooks()
+  await openAt($, '/q/a.csv', {})
+  const look = (query: string) => $.state.set({ key: 'finder' }, { shape: 'finder-1', value: { isOpen: true, query, at: -1 } })
+  await look('P1')
+  await press(await draw($), 'key-find-next')
+  expect(inverseIn(await draw($))).toEqual(['P1  '])
+  // The text has changed, the mark not yet.
+  await look('P')
+  const between = await draw($)
+  expect([inverseIn(between), textOf(between).includes('50 cells')]).toEqual([[], true])
+  await press(between, 'key-find-next')
+  expect(value('tableAt').mark).toMatchObject({ row: 0, col: 0 })
 })
