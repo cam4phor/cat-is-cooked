@@ -2,6 +2,8 @@
 
 Status: approved by the user on 2026-12-13 (approach A, spreadsheet view). Everything marked *(my call)* was decided by Claude and is open to correction.
 
+> Two details changed while building: widths also measure the last 200 rows, and the `▶` mark sits in the left margin, not in the first cell. The README and the changelog describe what shipped.
+
 ## Why
 The request: "We already have tables. make it scrollable." Today a CSV opens as plain text, so columns don't line up and the header scrolls away. The use assumed is reading and looking things up, not editing.
 
