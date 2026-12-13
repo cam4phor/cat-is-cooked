@@ -253,6 +253,9 @@ test('a narrow pane still gets the first column and one more', () => {
 
 test('a table with one column has one slot', () => {
   expect(layout(cols(9), 1, 40)).toEqual([{ col: 0, width: 9, isCut: false }])
+  // Wider than the pane, it is cut like any last column.
+  expect(layout(cols(30), 1, 20)).toEqual([{ col: 0, width: 20, isCut: true }])
+  expect(layout(cols(20), 1, 20)).toEqual([{ col: 0, width: 20, isCut: false }])
   expect(lastFirst(cols(9), 40)).toBe(1)
 })
 

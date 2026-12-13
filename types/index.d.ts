@@ -18,6 +18,10 @@ export type Goto = { path: string; line: number }
 // An instruction file the session loaded: where, which tier, who imported it, its size as loaded.
 export type Instruction = { path: string; kind: string; parent?: string; loadedChars: number }
 
+// Where a table (.csv, .tsv) stands: its first visible body row, its first scrolling column (from
+// 1: column 0 is pinned), the rows drawn outside the terminal, and the cell that is marked.
+export type TableAt = { path: string; row: number; col: number; shown: number; mark: { row: number; col: number } | null }
+
 declare module 'claude-code' {
   interface PluginState {
     'file-viewer': {
@@ -37,6 +41,7 @@ declare module 'claude-code' {
       histTick: Shaped<number>
       trees: Shaped<Trees>
       treeTick: Shaped<number>
+      tableAt: Shaped<TableAt>
     }
   }
 }

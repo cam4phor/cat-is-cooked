@@ -254,8 +254,10 @@ export const columnsOf = (table: Table, room: number): Column[] => {
 export const layout = (columns: Column[], first: number, room: number): Slot[] => {
   const pinned = columns[0]
   if (!pinned) return []
-  const slots: Slot[] = [{ col: 0, width: pinned.width, isCut: false }]
-  let left = room - pinned.width
+  // columnsOf holds the first of several columns to a third of the room, but not an only one.
+  const width = columns.length === 1 ? Math.max(1, Math.min(pinned.width, room)) : pinned.width
+  const slots: Slot[] = [{ col: 0, width, isCut: width < pinned.width }]
+  let left = room - width
   const from = Math.max(1, Math.min(first, columns.length - 1))
   for (let col = from; col < columns.length; col++) {
     const { width } = columns[col]!
