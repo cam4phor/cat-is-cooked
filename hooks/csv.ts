@@ -21,6 +21,7 @@ const MAX_WIDTH = 32
 const MIN_CUT = 8
 // " │ " between two columns.
 const GAP = 3
+// Rows measured at each end of the table: ids and totals grow towards the last ones.
 const SAMPLE_ROWS = 200
 const SAMPLE_CHARS = 200
 // A quote still open where the read was cut is taken for one that never closes only when there
@@ -231,7 +232,9 @@ export const columnsOf = (table: Table, room: number): Column[] => {
     const name = isBlank(raw) ? `(col ${c + 1})` : raw
     columns.push({ name, width: Math.max(MIN_WIDTH, widthOf(cellText(headOf(name, SAMPLE_CHARS)))), isNumber: false })
   }
-  for (const { cells } of table.rows.slice(0, SAMPLE_ROWS)) {
+  const sample = table.rows.length <= 2 * SAMPLE_ROWS ? table.rows
+    : [...table.rows.slice(0, SAMPLE_ROWS), ...table.rows.slice(-SAMPLE_ROWS)]
+  for (const { cells } of sample) {
     for (let c = 0; c < cells.length; c++) {
       if (cells[c] === '') continue
       const column = columns[c]!

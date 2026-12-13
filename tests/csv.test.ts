@@ -208,10 +208,17 @@ test('a column of numbers', () => {
   expect(isNumber()).toBe(false)
 })
 
-test('only the first 200 rows and 200 characters are measured', () => {
-  const body = (n: number, last: string) => `id,v\n${'x,1\n'.repeat(n)}x,${last}`
-  expect(columnsOf(tableOf(body(199, 'twelve chars')), 120)[1]).toEqual({ name: 'v', width: 12, isNumber: false })
-  expect(columnsOf(tableOf(body(200, 'twelve chars')), 120)[1]).toEqual({ name: 'v', width: 3, isNumber: true })
+test('the first 200 rows and the last 200 are measured, and 200 characters of a cell', () => {
+  // 600 rows, one of them with a longer cell: the width and the numbers of its column.
+  const at = (row: number, rows = 600) => {
+    const lines = Array.from({ length: rows }, (_, k) => `x,${k + 1 === row ? 'twelve chars' : 1}`)
+    const [, v] = columnsOf(tableOf(`id,v\n${lines.join('\n')}`), 120)
+    return [v?.width, v?.isNumber]
+  }
+  for (const row of [1, 200, 401, 600]) expect([row, at(row)]).toEqual([row, [12, false]])
+  for (const row of [201, 300, 400]) expect([row, at(row)]).toEqual([row, [3, true]])
+  // With no row between them, all are.
+  for (const row of [150, 200, 201, 250]) expect([row, at(row, 250)]).toEqual([row, [12, false]])
   const escapes = '\u001b[0m'.repeat(50)
   expect(widthsOf(`id,v\nx,${escapes}twelve chars`)).toEqual([3, 3])
   expect(widthsOf(`id,v\nx,${escapes.slice(4)}twelve chars`)).toEqual([3, 4])
