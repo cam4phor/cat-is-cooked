@@ -71,12 +71,18 @@ claude plugin install file-viewer --marketplace cam4phor/cat-is-cooked
 /view docs/report.md
 ```
 
-- **Folders**: `/view <folder>` (or `/view .`) shows a tree. Click a row, or move to it and press Enter: a folder opens or closes, a file opens in the pane. Folders come first, then files, in natural order. Clicking a row gives the pane the keyboard, so the keys work straight away. With a file open, `.` opens the next file of its folder and `,` the one before (binary files are skipped; a toast says when you reach an end), and `-` goes up, from a file to its tree and from a folder to its parent. `.` `,` `[` `]` start a file at its top, and the full window stays full. `h` shows hidden files and `/` filters the tree by name. Claude's files are marked `✎`, linked entries `↪`, broken links `(broken link)`. A link in a document that leads to a folder opens its tree.
-  - It is for browsing only: you can't create, rename, move or delete from it.
-  - Hidden by default: names starting with `.`, and `node_modules`, `__pycache__` and `dist`. A footer counts what is hidden.
+- **Folders**: `/view <folder>` (or `/view .`) shows a folder as a tree.
+  - Click a row, or move between rows with Tab and press Enter: a folder opens or closes, a file opens in the pane. Clicking a row gives the pane the keyboard, so the keys work straight away.
+  - Folders come first, then files, in natural order. Claude's files are marked `✎`, linked entries `↪`, broken links `(broken link)`.
+  - With a file open, `.` opens the next file of its folder and `,` the one before. Binary files are skipped, and a toast says when you reach an end.
+  - `-` goes up, from a file to its tree and from a folder to its parent.
+  - `.` `,` `[` `]` start a file at its top. They, `-` and `/` keep a full window full.
+  - A link in a document that leads to a folder opens its tree.
+  - Hidden by default: names starting with `.`, and `node_modules`, `__pycache__` and `dist`. `h` shows them, and a footer counts them.
+  - `/` filters the tree by name. It covers only folders already listed, so open a folder to search inside it. With no match it says `no names match`.
   - A folder lists its first 300 entries, then `… N more`, which shows 300 more. The tree draws at most about 2,000 rows; past that it says `… folded to fit; collapse something`.
-  - The filter covers only folders already listed. Open a folder to search inside it. With no match it says `no names match`.
-  - It only reads: one folder at a time, no writes. A listing that takes more than 5 seconds says it took too long.
+  - It is for browsing only: you can't create, rename, move or delete from it.
+  - It lists only the folders you open, never everything below them. A listing that takes more than 5 seconds says it took too long.
 - Markdown (`.md`, `.markdown`, `.txt`) is rendered; code and other text files are shown with syntax colours and line numbers (Claude Code's own highlighter). Front matter (`---` … `---` at the top) shows as a small box of its keys, and GitHub callouts (`> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`) as coloured boxes.
 - Headings are coloured by level (H1, H2 and H3 each in their own theme colour, H4 and below bold), so they read on light and dark themes. A `#` line inside a code fence stays code.
 - Images and other binary files (known by their name, or by a NUL byte near the start) show a short message instead of their bytes.

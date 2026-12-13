@@ -1077,7 +1077,7 @@ async function move($: EngineInterface, work: (turn: MoveTurn) => Promise<void>)
 }
 
 // One step back or forward. A file that has gone since is dropped and the next one tried.
-// `fromTop` false (❝) asks for no scroll: the file is where the person was reading.
+// `fromTop` false (❝): no scroll is asked for, as in 0.11.0.
 export const step = ($: EngineInterface, way: 'back' | 'forward', seat: Seat = {}, fromTop = true): Promise<void> => move($, async ({ claim }) => {
   const other = way === 'back' ? 'forward' : 'back'
   const now = await read($, trail)
@@ -2283,7 +2283,7 @@ export const register: Register = (on, options) => {
     const isFull = (e.props as { placement?: string }).placement === 'full'
     // What the tree and the keys through it open stays in the seat the pane has.
     const seat: Seat = isFull ? { placement: 'full' } : {}
-    // ❝ shows Claude's latest reply, and from there goes back to the file before, where it was.
+    // ❝ shows Claude's latest reply, and from there goes back to the file before.
     const toggleReply = () => (isReply ? step($, 'back', seat, false) : openReply($, ''))
     // A click on ⌕ leaves the keyboard with the prompt: ask for it, then put it in the field.
     const openFind = async () => {

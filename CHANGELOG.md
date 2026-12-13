@@ -3,17 +3,17 @@
 What each version of `file-viewer` added. After an update, the first session shows a one-line note of what is new; `/view --help` lists everything.
 
 ## 0.12.0 (2026-12-13)
-- `/view <folder>` (or `/view .`) shows a folder as a tree you can browse. Click a row, or move to it and press Enter: a folder opens or closes, a file opens in the pane. Folders come first, then files, in natural order (`file2` before `file10`). Clicking a row gives the pane the keyboard, so the keys work straight away; Esc goes back to the prompt.
+- `/view <folder>` (or `/view .`) shows a folder as a tree you can browse. Click a row, or move between rows with Tab and press Enter: a folder opens or closes, a file opens in the pane. Folders come first, then files, in natural order (`file2` before `file10`). Clicking a row gives the pane the keyboard, so the keys work straight away; Esc goes back to the prompt.
 - It is for browsing only: you can't create, rename, move or delete anything from it.
-- `.` opens the next file of the folder the open file is in, and `,` the one before. They skip binary files and stop at the ends of the folder with a toast. A file reached this way, or with `[` or `]`, starts at its top, and the full window stays full while you step. `-` goes up: from a file to its tree, from a folder to its parent (`Already at the top` at `/`).
+- It lists only the folders you open, never everything below them.
+- `.` opens the next file of the folder the open file is in, and `,` the one before. They skip binary files and stop at the ends of the folder with a toast. A file reached this way starts at its top. `-` goes up: from a file to its tree, from a folder to its parent (`Already at the top` at `/`).
+- `[` and `]` now start a file at its top. They and `/` now keep a full window full, as `.` `,` `-` do.
 - Hidden by default: names starting with `.`, and `node_modules`, `__pycache__` and `dist`. `h` shows them, and a footer counts what is hidden. A file you are standing on always shows.
 - A folder shows its first 300 entries, then `… N more`; clicking that shows 300 more. The tree draws at most about 2,000 rows; past that it says `… folded to fit; collapse something`.
 - `/` filters the tree by name. It looks only through folders already listed (open one to search inside it), and says how many it searches. With no match the tree says `no names match`. Enter opens the first match.
 - Files Claude read or changed are marked `✎`. A linked entry shows `↪` after its name, and a broken link says `(broken link)`. A folder that can't be listed, or takes more than 5 seconds, says so.
 - A link in a document that leads to a folder opens its tree, where it used to say "Not a file".
 - Binary-file and "File not found" pages now have the navigation keys, so stepping never dead-ends there.
-- Fixed: `❝` on Claude's reply goes back to the file where you were reading, not to its top.
-- Reads only: the tree lists one folder at a time and never writes.
 
 ## 0.11.0 (2026-12-10)
 - Mermaid diagrams: a ```` ```mermaid ```` fence in Markdown, in the history or in a reply is drawn as a box-drawing diagram. A row under each one shows its kind and `◇ diagram` / `‹› code` / `⧉ copy`. Flowchart/graph, state, sequence, class, ER and xychart are drawn.
