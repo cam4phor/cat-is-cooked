@@ -138,6 +138,38 @@ const entryRow = (folder: string, depth: number, e: Entry, isOpen: boolean, coun
   return { type: 'dead', path, name: e.name, depth, why: e.kind === 'broken' ? '(broken link)' : '' }
 }
 
+/** The listed folders a query looks through, each with its listed subfolders that are looked
+ *  through in turn (path and place in its order). A link only while it is open. */
+export const reachable = (
+  root: string, opened: Iterable<string>, listings: ReadonlyMap<string, Listing>, showHidden: boolean,
+): Map<string, { path: string; i: number }[]> => {
+  const open = new Set(opened)
+  const listedIn = new Map<string, string[]>()
+  for (const [path, l] of listings) {
+    if (path === '/' || l.status !== 'ok') continue
+    const among = listedIn.get(parentOf(path))
+    if (among) among.push(path)
+    else listedIn.set(parentOf(path), [path])
+  }
+  const found = new Map<string, { path: string; i: number }[]>()
+  const visit = (folder: string) => {
+    const l = listings.get(folder)
+    if (l?.status !== 'ok') return
+    const { sorted } = prepared(l.entries)
+    const subs: { path: string; i: number }[] = []
+    found.set(folder, subs)
+    for (const path of listedIn.get(folder) ?? []) {
+      const i = placeOf(sorted, nameTowards(folder, path))
+      const e = sorted[i]
+      if (e?.kind !== 'dir' || (!showHidden && isHiddenName(e.name)) || (e.isLink && !open.has(path))) continue
+      subs.push({ path, i })
+      visit(path)
+    }
+  }
+  visit(root)
+  return found
+}
+
 export const buildTree = (root: string, state: TreeState, listings: ReadonlyMap<string, Listing>, opts: Opts): Tree => {
   const { showHidden, width } = opts
   const q = opts.query.trim().toLowerCase()
@@ -151,22 +183,16 @@ export const buildTree = (root: string, state: TreeState, listings: ReadonlyMap<
   // Entries a query keeps: matches plus folders with matches below, over ok listings only.
   // Never more of one folder than could be drawn.
   const kept = new Map<string, { e: Entry; sub: boolean }[]>()
-  const listedIn = new Map<string, string[]>()
+  const within = q ? reachable(root, state.open, listings, showHidden) : undefined
   const visit = (folder: string): boolean => {
-    const hit = kept.get(folder)
-    if (hit) return hit.length > 0
-    const l = listings.get(folder)
     const out: { e: Entry; sub: boolean }[] = []
-    kept.set(folder, out) // set first: a path can't recur, but never recurse into a folder twice
-    if (!l || l.status !== 'ok') return false
+    kept.set(folder, out)
+    const l = listings.get(folder)
+    const listed = within?.get(folder)
+    if (!l || !listed) return false
     const p = prepared(l.entries)
     const isOut = (e: Entry) => !showHidden && isHiddenName(e.name)
-    const subs: number[] = []
-    for (const path of listedIn.get(folder) ?? []) {
-      const i = placeOf(p.sorted, nameTowards(folder, path))
-      const e = p.sorted[i]
-      if (e?.kind === 'dir' && !isOut(e) && (!e.isLink || open.has(path)) && visit(path)) subs.push(i)
-    }
+    const subs = listed.filter(({ path }) => visit(path)).map(({ i }) => i)
     if (p.found?.q !== q) {
       const at: number[] = []
       p.sorted.forEach((e, i) => { if (e.name.toLowerCase().includes(q)) at.push(i) })
@@ -184,15 +210,7 @@ export const buildTree = (root: string, state: TreeState, listings: ReadonlyMap<
     }
     return out.length > 0
   }
-  if (q) {
-    for (const path of listings.keys()) {
-      if (path === '/') continue
-      const among = listedIn.get(parentOf(path))
-      if (among) among.push(path)
-      else listedIn.set(parentOf(path), [path])
-    }
-    visit(root)
-  }
+  if (q) visit(root)
 
   const slotsFor = (folder: string, depth: number): { slots: Slot[]; hidden: number } => {
     if (q) {

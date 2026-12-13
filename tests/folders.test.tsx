@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
-import { cutCells, goUp, listFolder, showFolder, stepInFolder } from '../hooks/register'
+import { cutCells, goUp, listFolder, showFolder, step, stepInFolder } from '../hooks/register'
 
 const PANE = {
   plugin: 'file-viewer', component: 'Pane', requestId: 'file-viewer',
@@ -655,8 +655,8 @@ const desk = (disk: Disk) => {
     },
     clock: { sleep: () => new Promise(() => {}) },
     ui: {
-      open: async (e: Any) => { asked.push(`open ${e.title}`); return { isPlaced: true } },
-      scroll: async (e: Any) => { asked.push(`scroll ${e.to.key} ${e.block}`); return {} },
+      open: async (e: Any) => { asked.push(`open ${e.title}`); await gates[`open ${e.title}`]; return { isPlaced: true } },
+      scroll: async (e: Any) => { asked.push(e.to === 'start' ? 'scroll to the top' : `scroll ${e.to.key} ${e.block}`); return {} },
       toast: (text: string) => { asked.push(`toast ${text}`) },
     },
     fs: {
@@ -1132,6 +1132,8 @@ test('a full-window pane stays full through the tree, the steps and the way up',
     [',', () => key(ui, ',')],
     ['-', () => up(ui, s)],
     ['- on a tree', () => up(ui, s)],
+    ['[', () => key(ui, '[')],
+    [']', () => key(ui, ']')],
   ]
   for (const [what, go] of ways) {
     s.opens.length = 0
@@ -1204,6 +1206,262 @@ test('a state call that never answers holds the next opening back for 5 s at mos
   await s.clock.advance(5100)
   await second
   expect(await pathOn(ui)).toBe('/w/c.md')
+  await ui.unmount()
+})
+
+test('a file reached by . , [ or ] starts at its top; a tree keeps its row in the middle', async () => {
+  const { $, asked, value } = desk({ '/y': null, '/y/a.md': 'a', '/y/b.md': 'b' })
+  const ways: [() => Promise<void>, string, string[]][] = [
+    [() => stepInFolder($, 1), '/y/b.md', ['open b.md', 'scroll to the top']],
+    [() => stepInFolder($, -1), '/y/a.md', ['open a.md', 'scroll to the top']],
+    [() => goUp($), '/y', ['open y', 'scroll t:/y/a.md center']],
+    [() => step($, 'back'), '/y/a.md', ['open a.md', 'scroll to the top']],
+    [() => step($, 'forward'), '/y', ['open y']],
+  ]
+  await $.state.set({ key: 'viewed' }, { shape: 'viewed-1', value: { path: '/y/a.md', mtimeMs: 1 } })
+  for (const [go, path, wanted] of ways) {
+    asked.length = 0
+    await go()
+    await later(5)
+    expect([value('viewed').path, asked]).toEqual([path, wanted])
+  }
+})
+
+test('a file opened from a tree row is scrolled too; a line in one keeps its own place', async ($, on) => {
+  // The kit refuses every scroll, and a refused one sleeps 80 ms before its next try.
+  let tries = 0
+  on('clock.sleep', { ms: 80 }, (_, e, next) => { tries++; return next(e) })
+  const s = seat(on, ABC())
+  const ui = await open($, s)
+  expect(tries).toBe(0)
+  await ui.press({ key: 't:/w/a.md' })
+  await later(20)
+  expect(tries).toBe(1)
+  await s.clock.advance(1000)
+  expect(tries).toBe(8)
+  // Once another page is on screen, no more tries for this one.
+  await key(ui, '.')
+  await later(20)
+  expect(tries).toBe(9)
+  await view($, '/w')
+  await s.clock.advance(1000)
+  expect(tries).toBe(9)
+  // path:line scrolls to its line, and to nothing else.
+  const line = view($, '/w/a.md:1')
+  await later(20)
+  await s.clock.advance(1000)
+  await line
+  expect(tries).toBe(17)
+  await ui.unmount()
+})
+
+test('- brings a file it came from into the middle of its tree', async () => {
+  const { $, asked, value } = desk({ '/z': null, '/z/src': null, '/z/src/x.ts': 'x' })
+  await showFolder($, '/z')
+  await $.state.set({ key: 'viewed' }, { shape: 'viewed-1', value: { path: '/z/src/x.ts', mtimeMs: 1 } })
+  await goUp($)
+  expect([value('viewed').path, asked]).toEqual(['/z', ['open z', 'scroll t:/z/src/x.ts center']])
+})
+
+test('a page that lands while the pane opens is not scrolled for the one before it', async () => {
+  const { $, asked, value, hold } = desk({ '/i': null, '/i/a.md': 'a', '/i/b.md': 'b', '/i/c': null, '/i/c/d': null })
+  for (const [from, go, title] of [
+    ['/i/c', () => goUp($), 'i'], ['/i/a.md', () => stepInFolder($, 1), 'b.md'],
+  ] as const) {
+    await $.state.set({ key: 'viewed' }, { shape: 'viewed-1', value: { path: from, mtimeMs: 1 } })
+    asked.length = 0
+    const release = hold(`open ${title}`)
+    const slow = go()
+    await later(10)
+    await showFolder($, '/i/c/d')
+    await release()
+    await slow
+    expect([value('viewed').path, asked]).toEqual(['/i/c/d', [`open ${title}`]])
+  }
+})
+
+// A write of one state key that waits until it is let go, as one whose surface stalled.
+const stall = (on: On) => {
+  const held: { key: string; go: () => void } = { key: '', go: () => {} }
+  on('state.set', async (_, e, next) => {
+    if (e.key !== held.key) return next(e)
+    held.key = ''
+    await new Promise<void>(done => { held.go = done })
+    return next(e)
+  })
+  return held
+}
+
+test('a turn given up on changes nothing when its stalled write goes through after all', async ($, on) => {
+  const held = stall(on)
+  const s = seat(on, { ...ABC(), '/w/long.md': 'one\n\ntwo\n\nthree' })
+  const ui = await open($, s)
+  const overtake = async (key_: string, press: string, args: string) => {
+    held.key = key_
+    const slow = key(ui, press)
+    await later(20)
+    const next = view($, args)
+    await later(20)
+    await s.clock.advance(5100)
+    await later(20)
+    await s.clock.advance(1000)
+    await next
+    held.go()
+    await slow
+    await s.clock.advance(1000)
+  }
+  // The trail: /w, a, c, and sub on screen.
+  for (const p of ['/w/a.md', '/w/c.md', '/w/sub']) await view($, p)
+  await overtake('trail', '[', '/w/a.md')
+  expect(await pathOn(ui)).toBe('/w/a.md')
+  await key(ui, '[')
+  expect(await pathOn(ui)).toBe('/w/sub/')
+  await key(ui, '[')
+  expect(await pathOn(ui)).toBe('/w/c.md')
+  // Where a line was opened.
+  await overtake('goto', ',', '/w/long.md:3')
+  expect([await pathOn(ui), await doc(ui)]).toEqual(['/w/long.md', expect.stringContaining('▶ line 3')])
+  // The row a tree marks. The tree shown last is /w again.
+  await view($, '/w')
+  await ui.press({ key: 't:/w/a.md' })
+  await overtake('trees', '.', '/w/sub')
+  await view($, '/w')
+  expect([await isBold(ui, /a\.md/), await isBold(ui, /c\.md/)]).toEqual([true, false])
+  await ui.unmount()
+})
+
+test('a dead end drops from the trail only what is gone', async ($, on) => {
+  const disk = ABC()
+  const s = seat(on, disk)
+  const ui = await open($, s, '/w/.env')
+  await view($, '/w/c.md')
+  await view($, '/w/a.md')
+  await key(ui, '.')
+  // Back holds .env, then c.md, which is on screen.
+  delete disk['/w/.env']
+  await key(ui, '[')
+  expect(await pathOn(ui)).toBe('/w/c.md')
+  await key(ui, ',')
+  expect(await pathOn(ui)).toBe('/w/a.md')
+  await key(ui, '[')
+  expect(await pathOn(ui)).toBe('/w/c.md')
+  await ui.unmount()
+})
+
+test('a file that lands while . is listing goes on the trail', async ($, on) => {
+  const gates: Record<string, () => void> = {}
+  const held = new Set<string>()
+  const wait = (what: string) => (held.has(what) ? new Promise<void>(done => { gates[what] = done }) : undefined)
+  const s = seat(on, { ...ABC(), '/w/sub/z.md': 'text of z' }, { stat: p => wait(`stat ${p}`), list: p => wait(`list ${p}`) })
+  const ui = await open($, s, '/w/a.md')
+  held.add('stat /w/sub/z.md').add('list /w')
+  const first = view($, '/w/sub/z.md')
+  await later(20)
+  const second = key(ui, '.')
+  await later(20)
+  held.clear()
+  gates['stat /w/sub/z.md']!()
+  await first
+  expect(await pathOn(ui)).toBe('/w/sub/z.md')
+  gates['list /w']!()
+  await second
+  expect(await pathOn(ui)).toBe('/w/c.md')
+  await key(ui, '[')
+  expect(await pathOn(ui)).toBe('/w/sub/z.md')
+  await key(ui, '[')
+  expect(await pathOn(ui)).toBe('/w/a.md')
+  await ui.unmount()
+})
+
+test('a filter nothing matches says so, and Enter there clears the field and the filter together', async ($, on) => {
+  const s = seat(on, W())
+  const ui = await open($, s)
+  await key(ui, '/')
+  await type($, 'zzz', 'change')
+  expect([await rows(ui), await doc(ui)]).toEqual([[], 'no names match'])
+  expect((await ui.find({ type: 'Text', text: /^no names match$/ }))?.props.dimColor).toBe(true)
+  await type($, 'zzz')
+  expect((await ui.find({ key: 'find-input' }))?.props.value).toBe('')
+  expect(await rows(ui)).toEqual(['▸ src/', '  README.md'])
+  // A folder's name is no file to open either.
+  await type($, 'src', 'change')
+  expect(await doc(ui)).not.toContain('no names match')
+  await type($, 'src')
+  expect([(await ui.find({ key: 'find-input' }))?.props.value, (await rows(ui)).length]).toEqual(['', 2])
+  await ui.unmount()
+})
+
+test('a folder not listed yet says so under a filter, not that nothing matches', async ($, on) => {
+  let go = () => {}
+  const s = seat(on, W(), { list: () => new Promise<void>(done => { go = done }) })
+  const ui = await open($, s)
+  await key(ui, '/')
+  await type($, 'read', 'change')
+  expect(await doc(ui)).toBe('listing…')
+  go()
+  await s.clock.settle()
+  expect(await rows(ui)).toEqual(['  README.md'])
+  await ui.unmount()
+})
+
+test('the filter counts the folders it looks through, and no others', async ($, on) => {
+  const s = seat(on, { ...W(), '/w/to-src': { to: '/w/src' }, '/w/.git': null, '/w/.git/x': 'x' })
+  const ui = await open($, s)
+  await key(ui, 'h')
+  for (const row of ['t:/w/to-src', 't:/w/.git', 't:/w/src']) {
+    await ui.press({ key: row })
+    await s.clock.settle()
+  }
+  await key(ui, '/')
+  const count = async () => /searching \d+/.exec((await ui.find({ key: 'findbar' }))?.text ?? '')?.[0]
+  expect(await count()).toBe('searching 4')
+  // A link is looked through only while it is open; what is hidden, only while it shows.
+  await ui.press({ key: 't:/w/to-src' })
+  expect(await count()).toBe('searching 3')
+  await key(ui, 'h')
+  expect(await count()).toBe('searching 2')
+  await type($, 'x', 'change')
+  expect([await count(), await rows(ui)]).toEqual(['searching 2', ['▾ src/', '    x.ts']])
+  await ui.unmount()
+})
+
+test('a click on a folder the filter drew open leaves the tree as it was', async ($, on) => {
+  const s = seat(on, { ...W(), '/w/src/lib': null, '/w/src/lib/lib.ts': 'l' })
+  const ui = await open($, s)
+  for (let k = 0; k < 2; k++) { await ui.press({ key: 't:/w/src' }); await s.clock.settle() }
+  await key(ui, '/')
+  await type($, 'x.ts', 'change')
+  await ui.press({ key: 't:/w/src' })
+  expect(await rows(ui)).toEqual(['▾ src/', '    x.ts'])
+  // One in it that is not listed yet still gets looked through.
+  await type($, 'lib', 'change')
+  expect(await rows(ui)).toEqual(['▾ src/', '  ▸ lib/'])
+  await ui.press({ key: 't:/w/src/lib' })
+  await s.clock.settle()
+  expect(await rows(ui)).toEqual(['▾ src/', '  ▾ lib/', '      lib.ts'])
+  await ui.press({ key: 'find-close' })
+  expect(await rows(ui)).toEqual(['▸ src/', '  README.md'])
+  await ui.unmount()
+})
+
+test('a look-up that never answers ends . , and - with a word', async ($, on) => {
+  let stuck = ''
+  const s = seat(on, { ...ABC(), '/w/b.md': 'b' }, { stat: p => (p === stuck ? new Promise<void>(() => {}) : undefined) })
+  const ui = await open($, s, '/w/b.md')
+  for (const [press, path, said] of [
+    ['.', '/w/c.md', "couldn't open c.md (took too long)"],
+    [',', '/w/a.md', "couldn't open a.md (took too long)"],
+    ['-', '/w', "couldn't list this folder (took too long)"],
+  ] as const) {
+    stuck = path
+    const slow = key(ui, press)
+    await later(20)
+    await s.clock.advance(5100)
+    await later(20)
+    expect([s.toasts.at(-1), await pathOn(ui)]).toEqual([said, '/w/b.md'])
+    stuck = ''
+    await slow
+  }
   await ui.unmount()
 })
 
