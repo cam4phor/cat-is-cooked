@@ -40,16 +40,16 @@ export const delimiterOf = (path: string, text: string): ',' | ';' | '\t' => {
   if (/\.tsv$/i.test(path)) return '\t'
   let semicolons = 0, tabs = 0
   // Any of the three may turn out to be the delimiter, so after each of them a cell starts.
-  // Quoted text doesn't count, line breaks in it included. A quote that never closes is text,
-  // and then so are all others: the rest of the text is looked through once at most.
-  let isCellStart = true, hasQuotes = true
+  // Quoted text doesn't count, line breaks in it included. At a quote that never closes, what
+  // came before it decides, so that the parser meets the same quote and reports it.
+  let isCellStart = true
   for (let i = text.charCodeAt(0) === BOM ? 1 : 0; i < text.length; i++) {
     const ch = text[i]
-    if (ch === '"' && isCellStart && hasQuotes) {
+    if (ch === '"' && isCellStart) {
       let close = text.indexOf('"', i + 1)
       while (close >= 0 && text[close + 1] === '"') close = text.indexOf('"', close + 2)
-      if (close < 0) hasQuotes = false
-      else i = close
+      if (close < 0) break
+      i = close
     } else if (ch === ',') return ','
     else if (ch === '\n' || ch === '\r') break
     else if (ch === ';') semicolons++
@@ -140,17 +140,17 @@ const headOf = (raw: string, most: number): string => {
 // the terminal was seen to: by whole sequences, such as a flag, a skin tone, pictures joined
 // together, a keycap, and a sign that a selector (U+FE0F) turns into a picture.
 const IS_PICTURE = /^\p{Extended_Pictographic}/u
-const IS_WIDE = /^[\p{Emoji_Presentation}ꥠ-ꥼ︐-︙\u{17000}-\u{18d08}\u{1b000}-\u{1b2fb}]/u
+const IS_WIDE = /^[\p{Emoji_Presentation}\ua960-\ua97c\ufe10-\ufe19\u{17000}-\u{18d08}\u{1b000}-\u{1b2fb}]/u
 // Cards, tools and other signs that are no wider than a letter until a selector or a skin tone
 // follows. The squared words in U+1F200–1F265 are wide.
 const IS_NARROW_SIGN = /^[\u{1f000}-\u{1f1ff}\u{1f266}-\u{1ffff}]/u
 // Nothing to see, or a Hangul vowel or final, which is drawn into the syllable before it.
-const IS_UNSEEN = /^[\p{Default_Ignorable_Code_Point}ᅠ-ᇿힰ-퟿]/u
+const IS_UNSEEN = /^[\p{Default_Ignorable_Code_Point}\u1160-\u11ff\ud7b0-\ud7ff]/u
 const IS_MARK = /^\p{M}/u
 const IS_SPACING_MARK = /^\p{Mc}/u
 const IS_FLAG_HALF = /^[\u{1f1e6}-\u{1f1ff}]/u
 const IS_SKIN_TONE = /^[\u{1f3fb}-\u{1f3ff}]/u
-const SELECTOR = '️', JOINER = '‍', KEYCAP = '⃣'
+const SELECTOR = '\ufe0f', JOINER = '\u200d', KEYCAP = '\u20e3'
 
 // Walks cleaned text up to `width` columns and `most` characters. When it goes past either
 // (`isOver`), `end` and `columns` say where to cut so that a "…" still fits, never inside a
@@ -212,7 +212,7 @@ export const padCell = (text: string, width: number, isRight: boolean): string =
 // ---- columns ----
 
 // A number as people write it: a sign, a currency, grouped thousands, an exponent, a percent sign.
-const NUMBER = /^[-+−]?[$€£¥₹]?[-+−]?(?:\d{1,3}(?:,\d{2,3})*,\d{3}(?:\.\d*)?|\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?\s?%?$/i
+const NUMBER = /^[-+\u2212]?[$€£¥₹]?[-+\u2212]?(?:\d{1,3}(?:,\d{2,3})*,\d{3}(?:\.\d*)?|\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?\s?%?$/i
 
 const isBlank = (raw: string) => raw === '' || (cellText(headOf(raw, SAMPLE_CHARS)).trim() === '' && cellText(raw).trim() === '')
 

@@ -52,8 +52,8 @@ test('every kind of line end counts as one line, in a quote too', () => {
 })
 
 test('a byte-order mark is dropped, also before a quote', () => {
-  expect(rowsOf('﻿a,b\n1,2')).toEqual([row(['a', 'b'], 1), row(['1', '2'], 2)])
-  expect(rowsOf('﻿"a,b"\n1')).toEqual([row(['a,b'], 1), row(['1'], 2)])
+  expect(rowsOf('\ufeffa,b\n1,2')).toEqual([row(['a', 'b'], 1), row(['1', '2'], 2)])
+  expect(rowsOf('\ufeff"a,b"\n1')).toEqual([row(['a,b'], 1), row(['1'], 2)])
 })
 
 test('a blank line between rows is a row with one empty cell', () => {
@@ -101,7 +101,7 @@ test('a long open quote at a cut is an unclosed one', () => {
 })
 
 test('nothing but line ends is empty', () => {
-  for (const text of ['', '﻿', '\n', '\n\n\n', '\r\n\r\n', '\r', '﻿\n']) {
+  for (const text of ['', '\ufeff', '\n', '\n\n\n', '\r\n\r\n', '\r', '\ufeff\n']) {
     expect(parseTable(text, ',', true)).toEqual({ kind: 'empty' })
   }
   expect(rowsOf('""')).toEqual([row([''], 1)])
@@ -134,7 +134,7 @@ test('a quoted name in the header does not pick the delimiter', () => {
   expect(rowsOf(amounts, delimiterOf('/x/a.csv', amounts))).toEqual([row(['Betrag, EUR', 'Datum'], 1), row(['1,50', '2026-01-01'], 2)])
   expect(delimiterOf('/x/a.csv', '"Betrag, EUR"\t"Datum"\n1,50\t2026-01-01')).toBe('\t')
   expect(delimiterOf('/x/a.csv', '"a;b",c\n1;2;3,4')).toBe(',')
-  expect(delimiterOf('/x/a.csv', '﻿"a,b";c')).toBe(';')
+  expect(delimiterOf('/x/a.csv', '\ufeff"a,b";c')).toBe(';')
   // After a delimiter a quote opens too, whichever one it turns out to be.
   expect(delimiterOf('/x/a.csv', 'Datum;"Betrag, EUR"')).toBe(';')
   expect(delimiterOf('/x/a.csv', 'Datum\t"Betrag, EUR; netto"')).toBe('\t')
@@ -149,10 +149,22 @@ test('a quoted name in the header does not pick the delimiter', () => {
 test('the first record picks the delimiter, over several lines if it has them', () => {
   expect(delimiterOf('/x/a.csv', '"Betrag\n(a, b)";Datum\n1,50;2')).toBe(';')
   expect(delimiterOf('/x/a.csv', '"only\none"\na;b')).toBe(',')
-  // A quote that never closes hides nothing: the first line counts as it stands.
-  expect(delimiterOf('/x/a.csv', '"open;b\n1,2')).toBe(';')
-  expect(delimiterOf('/x/a.csv', '"open,b;c;d\n1;2')).toBe(',')
-  expect(delimiterOf('/x/a.csv', 'a;"b,c\n1,2')).toBe(',')
+})
+
+test('an unclosed quote in the first record is reported, not read as text', () => {
+  const read = (text: string) => {
+    const delimiter = delimiterOf('/x/a.csv', text)
+    return [delimiter, parseTable(text, delimiter, true)]
+  }
+  const unclosed = { kind: 'unclosed', line: 1 }
+  // What came before the quote decides; what follows it doesn't count.
+  expect(read('a;"b,c')).toEqual([';', unclosed])
+  expect(read('a;"b,c\n1,2\n')).toEqual([';', unclosed])
+  expect(read('a\t"b,c;d;e')).toEqual(['\t', unclosed])
+  expect(read('a,"b;c')).toEqual([',', unclosed])
+  // Nothing before it: a comma.
+  expect(read('"name,x')).toEqual([',', unclosed])
+  expect(read('"name;x\n1;2')).toEqual([',', unclosed])
 })
 
 // ---- columns ----
@@ -161,7 +173,7 @@ test('a column is as wide as its longest cell, from 3 to 32', () => {
   expect(widthsOf(`id,b,c,d,e\nx,1,1234,${'y'.repeat(32)},${'z'.repeat(33)}`)).toEqual([3, 3, 4, 32, 32])
   expect(widthsOf('id,a long name\nx,1')).toEqual([3, 11])
   // Terminal columns, not characters.
-  expect(widthsOf('id,v,w\nx,漢字漢,éééé')).toEqual([3, 6, 4])
+  expect(widthsOf('id,v,w\nx,漢字漢,e\u0301e\u0301e\u0301e\u0301')).toEqual([3, 6, 4])
 })
 
 test('the first column takes at most a third of the room', () => {
@@ -262,7 +274,7 @@ test('lastFirst brings the last column fully on screen', () => {
 test('cellText is one clean line', () => {
   expect(cellText('plain')).toBe('plain')
   expect(cellText('a\r\nb\rc\nd')).toBe('a⏎b⏎c⏎d')
-  expect(cellText('a\tb c')).toBe('a b c')
+  expect(cellText('a\tb\u2028c')).toBe('a b c')
   expect(cellText('\u001b[31mred\u001b[0m \u0007')).toBe('red �')
 })
 
@@ -289,13 +301,13 @@ test('padCell counts terminal columns', () => {
   expect(padCell('✅', 3, false)).toBe('✅ ')
   expect(padCell('❌', 3, true)).toBe(' ❌')
   // A heart made a picture by its selector, a family, a skin tone, a flag: two columns each.
-  for (const one of ['❤️', '\u{1f468}‍\u{1f469}‍\u{1f467}', '\u{1f44d}\u{1f3fd}', '\u{1f1ee}\u{1f1f3}']) {
+  for (const one of ['\u2764\ufe0f', '\u{1f468}\u200d\u{1f469}\u200d\u{1f467}', '\u{1f44d}\u{1f3fd}', '\u{1f1ee}\u{1f1f3}']) {
     expect(padCell(one, 4, false)).toBe(`${one}  `)
   }
   expect(padCell('\u{1f1ee}\u{1f1f3}\u{1f1ee}\u{1f1f3}', 5, false)).toBe('\u{1f1ee}\u{1f1f3}\u{1f1ee}\u{1f1f3} ')
   // An accent of its own takes no column, and doesn't cut the cell short.
-  expect(padCell('José', 4, false)).toBe('José')
-  expect(padCell('José', 6, false)).toBe('José  ')
+  expect(padCell('Jose\u0301', 4, false)).toBe('Jose\u0301')
+  expect(padCell('Jose\u0301', 6, false)).toBe('Jose\u0301  ')
   expect(padCell('a\tb', 4, false)).toBe('a b ')
   expect(padCell('a\nb', 4, false)).toBe('a⏎b ')
   expect(padCell('\u001b[31mred\u001b[0m', 5, true)).toBe('  red')
@@ -307,34 +319,35 @@ test('padCell never draws a stub of an escape sequence, nor leaves a cut unmarke
   expect(padCell(`${far}abcdef`, 5, false)).toBe('abcd…')
   for (let n = 60; n < 110; n++) expect(padCell(`${'\u001b[0m'.repeat(5)}${'\u001b]0;title'.padEnd(n, '7')}\u0007ok`, 4, false)).toBe('ok  ')
   // Marks without end are cut too: a drawing is limited in characters.
-  const pile = padCell(`a${'́'.repeat(5000)}`, 5, false)
+  const pile = padCell(`a${'\u0301'.repeat(5000)}`, 5, false)
   expect(pile).toBe('…    ')
   expect(padCell(`ab${'\u0301'.repeat(5000)}`, 5, false)).toBe('a…   ')
 })
 
 const ENGLAND = '\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}'
-const FAMILY = '\u{1f468}‍\u{1f469}‍\u{1f467}'
+const FAMILY = '\u{1f468}\u200d\u{1f469}\u200d\u{1f467}'
 
 // The columns that texts took in a real session: the engine's numbers, not a rule's.
 const MEASURED: [number, string[]][] = [
   [4, ['한글'.normalize('NFD'), '漢字', 'カタ', '한국', 'ＡＢ', 'سلام']],
-  [2, ['✌\u{1f3fd}', '☝\u{1f3fd}', '✍\u{1f3fd}']],
+  [2, ['\u270c\u{1f3fd}', '\u261d\u{1f3fd}', '\u270d\u{1f3fd}']],
   [1, ['\u{1f6e0}', '\u{1f321}', '\u{1f5a5}', '\u{1f0a1}']],
-  [2, ['\u{1f6e0}️', '\u{1f004}', '1️⃣', '#️⃣']],
-  [1, ['1️', '©', '❤']],
-  [2, ['©️', '❤️']],
-  [2, ['ꥠ', '︐', '\u{17000}', '\u{1b000}']],
+  [2, ['\u{1f6e0}\ufe0f', '\u{1f004}', '1\ufe0f\u20e3', '#\ufe0f\u20e3']],
+  [1, ['1\ufe0f', '\u00a9', '\u2764']],
+  [2, ['\u00a9\ufe0f', '\u2764\ufe0f']],
+  [2, ['\ua960', '\ufe10', '\u{17000}', '\u{1b000}']],
   [5, ['हिन्दी', 'বাংলা', 'తెలుగు', 'ਪੰਜਾਬੀ']],
   [4, ['தமிழ்', 'ಕನ್ನಡ', 'กำลัง']],
   [6, ['മലയാളം', 'क्षत्रिय', 'ગુજરાતી']],
   [2, ['น้ำ', 'ນ້ຳ', '\u{1f1ee}', '\u{1f3fd}']],
   [2, [ENGLAND]],
+  [2, ['〰', '〽', '㊗', '㊙', '\u{1f202}', '\u{1f237}']],
   [4, [FAMILY + FAMILY]],
-  [3, ['a b']],
-  [4, ['a　b']],
-  [2, ['✅', '❌', '⭐', '\u{1f600}', '\u{1f1ee}\u{1f1f3}', FAMILY, '\u{1f44d}\u{1f3fd}', '⚠️']],
-  [1, ['✔', '™', '→', '—', '…', '₹', '①', '█', '', 'é', 'é']],
-  [2, ['a​b', 'a­b', 'a‏b', 'a﻿b']],
+  [3, ['a\u00a0b']],
+  [4, ['a\u3000b']],
+  [2, ['✅', '❌', '⭐', '\u{1f600}', '\u{1f1ee}\u{1f1f3}', FAMILY, '\u{1f44d}\u{1f3fd}', '\u26a0\ufe0f']],
+  [1, ['✔', '™', '→', '—', '…', '₹', '①', '█', '\ue0b0', 'é', 'e\u0301']],
+  [2, ['a\u200bb', 'a\u00adb', 'a\u200fb', 'a\ufeffb']],
 ]
 
 test('every width measured in a real session', () => {
@@ -345,25 +358,25 @@ test('every width measured in a real session', () => {
   }))
   expect(counted).toEqual(MEASURED.map(([columns, texts]) => texts.map(text => [text, columns])))
   // Columns are measured by the same count.
-  expect(widthsOf('id,v,w\nx,हिन्दी,1️⃣1️⃣')).toEqual([3, 5, 4])
+  expect(widthsOf('id,v,w\nx,हिन्दी,1\ufe0f\u20e31\ufe0f\u20e3')).toEqual([3, 5, 4])
 })
 
 test('a cut falls between whole characters as they are seen', () => {
   expect(padCell(ENGLAND, 3, false)).toBe(`${ENGLAND} `)
-  expect(padCell('a❤️b', 3, false)).toBe('a… ')
-  expect(padCell('a❤️b', 4, false)).toBe('a❤️b')
-  expect(padCell('a❤️bc', 4, false)).toBe('a❤️…')
+  expect(padCell('a\u2764\ufe0fb', 3, false)).toBe('a… ')
+  expect(padCell('a\u2764\ufe0fb', 4, false)).toBe('a\u2764\ufe0fb')
+  expect(padCell('a\u2764\ufe0fbc', 4, false)).toBe('a\u2764\ufe0f…')
   // Each of these is one column until its second part comes.
-  for (const two of ['1️⃣', '✌\u{1f3fd}', 'हि']) {
+  for (const two of ['1\ufe0f\u20e3', '\u270c\u{1f3fd}', 'हि']) {
     expect(padCell(`a${two}b`, 3, false)).toBe('a… ')
     expect(padCell(`a${two}bc`, 4, false)).toBe(`a${two}…`)
   }
   // Parts without a column of their own stay with what they belong to.
-  for (const two of ['\u{1f1ee}\u{1f1f3}', '\u{1f468}‍\u{1f469}', '\u{1f44d}\u{1f3fd}', '한'.normalize('NFD'), ENGLAND]) {
+  for (const two of ['\u{1f1ee}\u{1f1f3}', '\u{1f468}\u200d\u{1f469}', '\u{1f44d}\u{1f3fd}', '한'.normalize('NFD'), ENGLAND]) {
     expect(padCell(`${two}abc`, 3, false)).toBe(`${two}…`)
     expect(padCell(`${two}${two}`, 3, false)).toBe(`${two}…`)
   }
-  expect(padCell('José M', 5, false)).toBe('José…')
+  expect(padCell('Jose\u0301 M', 5, false)).toBe('Jose\u0301…')
 })
 
 // ---- find and lines ----
