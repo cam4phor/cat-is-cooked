@@ -1227,6 +1227,32 @@ test('a file reached by . , [ or ] starts at its top; a tree keeps its row in th
   }
 })
 
+test('❝ back to a file asks for no scroll; [ back to a file starts at its top', async ($, on) => {
+  // The kit refuses every scroll, and a refused one sleeps 80 ms before its next try.
+  let tries = 0
+  on('clock.sleep', { ms: 80 }, (_, e, next) => { tries++; return next(e) })
+  on('session.messages', () => ({ value: [{ role: 'user', text: 'q' }, { role: 'assistant', text: 'the reply', uuid: 'u1' }] }) as Any)
+  const s = seat(on, ABC())
+  const ui = await open($, s, '/w/a.md')
+  await later(20)
+  await s.clock.advance(1000)
+  const before = tries
+  await ui.press({ key: 'reply' })
+  await later(20)
+  await ui.press({ key: 'reply' })
+  await later(20)
+  await s.clock.advance(1000)
+  expect([await pathOn(ui), tries]).toEqual(['/w/a.md', before])
+  // [ from a reply goes back to the same file, and that one is scrolled to its top.
+  await ui.press({ key: 'reply' })
+  await later(20)
+  await key(ui, '[')
+  await later(20)
+  await s.clock.advance(1000)
+  expect([await pathOn(ui), tries > before]).toEqual(['/w/a.md', true])
+  await ui.unmount()
+})
+
 test('a file opened from a tree row is scrolled too; a line in one keeps its own place', async ($, on) => {
   // The kit refuses every scroll, and a refused one sleeps 80 ms before its next try.
   let tries = 0
