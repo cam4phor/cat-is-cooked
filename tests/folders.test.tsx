@@ -13,7 +13,7 @@ type Node = string | null | { to: string }
 type Disk = Record<string, Node>
 type Stubs = {
   stat?: (path: string) => Promise<void> | undefined; list?: (path: string) => Promise<void> | undefined
-  socket?: string; after?: () => Promise<never>
+  socket?: string
 }
 const under = (dir: string, p: string) => p !== '/' && p.slice(0, p.lastIndexOf('/')) === (dir === '/' ? '' : dir)
 
@@ -23,9 +23,11 @@ const seat = (on: On, disk: Disk, stubs: Stubs = {}) => {
   const toasts: string[] = []
   const titles: string[] = []
   const mtimes: Record<string, number> = {}
-  const real = (p: string): string => {
+  // Links followed; one that leads to itself ends nowhere.
+  const real = (p: string, hops = 0): string => {
+    if (hops > 8) return '/a/loop'
     for (const [k, n] of Object.entries(disk)) {
-      if (n && typeof n === 'object' && (p === k || p.startsWith(`${k}/`))) return real(n.to + p.slice(k.length))
+      if (n && typeof n === 'object' && (p === k || p.startsWith(`${k}/`))) return real(n.to + p.slice(k.length), hops + 1)
     }
     return p
   }
@@ -48,8 +50,12 @@ const seat = (on: On, disk: Disk, stubs: Stubs = {}) => {
   on('fs.stat', async (_, e) => {
     stats.push(e.path)
     await stubs.stat?.(e.path)
+    const own = disk[e.path]
+    const isLink = own !== null && typeof own === 'object'
+    // As the engine answers: a link that leads nowhere is `other`, with no realPath.
+    if (isLink && disk[real(e.path)] === undefined) return { value: { kind: 'other', size: 0, mtimeMs: 0, isLink } }
     const n = at(e.path)
-    return { value: { kind: e.path === stubs.socket ? 'other' : n === null ? 'dir' : 'file', size: typeof n === 'string' ? n.length : 0, mtimeMs: mtimes[e.path] ?? 1, isLink: false } }
+    return { value: { ...(e.resolve ? { realPath: real(e.path) } : {}), kind: real(e.path) === stubs.socket ? 'other' : n === null ? 'dir' : 'file', size: typeof n === 'string' ? n.length : 0, mtimeMs: mtimes[e.path] ?? 1, isLink } }
   })
   on('fs.list', async (_, e) => {
     lists.push(e.path)
@@ -88,6 +94,7 @@ const open = async ($: Any, s: ReturnType<typeof seat>, args = '/w', surface = '
   await s.clock.settle()
   return ui
 }
+const later = (ms: number) => new Promise(r => (globalThis as Any).setTimeout(() => r(undefined), ms))
 // What each clickable row says, in order.
 const rows = async (ui: Any): Promise<string[]> =>
   (await ui.findAll({ type: 'Button' })).filter((b: Any) => String(b.key).startsWith('t:')).map((b: Any) => b.props.label ?? b.text)
@@ -205,6 +212,18 @@ test('links show what they lead to; a broken one is not a button', async ($, on)
   await ui.press({ key: 't:/w/to-src' })
   await s.clock.settle()
   expect(await ui.find({ key: 't:/w/to-src/x.ts' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a link to itself is broken; one to a socket is a bare dim row; one that cannot be looked up is broken', async ($, on) => {
+  const disk: Disk = { ...W(), '/w/loop': { to: '/w/loop' }, '/w/sock': '', '/w/to-sock': { to: '/w/sock' }, '/w/denied': { to: '/w/src' } }
+  const s = seat(on, disk, { socket: '/w/sock', stat: p => { if (p === '/w/denied') throw new Error('EACCES'); return undefined } })
+  const ui = await open($, s)
+  const dead = async (text: RegExp) => { const t = await ui.find({ type: 'Text', text }); return [t?.text, t?.props.dimColor] }
+  expect(await dead(/loop/)).toEqual(['  loop (broken link)', true])
+  expect(await dead(/denied/)).toEqual(['  denied (broken link)', true])
+  expect(await dead(/to-sock/)).toEqual(['  to-sock', true])
+  for (const name of ['loop', 'denied', 'to-sock']) expect(await ui.find({ key: `t:/w/${name}` })).toBeUndefined()
   await ui.unmount()
 })
 
@@ -526,18 +545,73 @@ test('what is neither a file nor a folder is refused', async ($, on) => {
   expect(s.lists).toEqual([])
 })
 
-test('a listing whose request never came back is asked for again after a second', async ($, on) => {
-  const s = seat(on, W())
-  await start($, '/w')
-  // The clock stands still: the request waits, and the drawing itself never lists.
+test('a listing whose request is lost is asked for by the timer, with nothing pressed', async ($, on) => {
+  // Every request a drawing makes is lost: only the timer's own calls come back. Ahead of
+  // the clock `seat` sets up, so it answers first.
+  let lost = 0
+  on('clock.after', { ms: 0 }, () => { lost++; return new Promise<never>(() => {}) })
+  const s = seat(on, { ...W(), '/w/src/lib': null })
+  const left = { shape: 'trees-1', value: { showHidden: false, last: '/w', roots: { '/w': { open: ['/w/src'], more: {}, at: '' } } } }
+  on('state.get', async (_, e, next) => {
+    const got: Any = await next(e)
+    return got.value.version === 0 && e.key === 'trees' ? { value: { value: left, version: 0 } } as Any : got
+  })
+  const ui = await open($, s)
+  expect(lost).toBe(1)
+  // Still within the second a request may take: the root is not asked for twice. The folder
+  // in it was never asked for, its row not drawn yet.
+  await s.clock.advance(3000)
+  expect(s.lists).toEqual(['/w/src'])
+  await later(1100)
+  await s.clock.advance(3000)
+  expect([...s.lists].sort()).toEqual(['/w', '/w/src'])
+  expect(await rows(ui)).toEqual(['▾ src/', '  ▸ lib/', '    x.ts', '  README.md'])
+  await s.clock.advance(6000)
+  expect(s.lists.length).toBe(2)
+  await ui.unmount()
+})
+
+test('the file clicked last is the one that shows, whichever answers first', async ($, on) => {
+  const gates: Record<string, () => void> = {}
+  const held = new Set<string>()
+  const s = seat(on, { '/w': null, '/w/a.md': 'text of a', '/w/b.md': 'text of b' }, {
+    stat: p => (held.has(p) ? new Promise<void>(done => { gates[p] = done }) : undefined),
+  })
+  const ui = await open($, s)
+  for (const order of [['/w/a.md', '/w/b.md'], ['/w/b.md', '/w/a.md']]) {
+    held.add('/w/a.md').add('/w/b.md')
+    const first = ui.press({ key: 't:/w/a.md' })
+    await later(20)
+    const second = ui.press({ key: 't:/w/b.md' })
+    await later(20)
+    held.clear()
+    for (const p of order) { gates[p]!(); await later(20) }
+    await Promise.all([first, second])
+    expect(await doc(ui)).toContain('text of b')
+    expect(s.titles.at(-1)).toBe('b.md')
+    expect(s.toasts).toEqual([])
+    // The one overtaken is not on the trail.
+    await ui.press({ key: 'back' })
+    expect(await rows(ui)).toEqual(['  a.md', '  b.md'])
+  }
+  await ui.unmount()
+})
+
+test('a /view overtaken by a newer one says so, and leaves the pane and its title alone', async ($, on) => {
+  let go = () => {}
+  let isHeld = true
+  const s = seat(on, W(), { stat: p => (isHeld && p === '/w/README.md' ? new Promise<void>(done => { go = done }) : undefined) })
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  const slow = $.command.run({ command: 'view', args: '/w/README.md', ...typed })
+  await later(20)
+  isHeld = false
+  await $.command.run({ command: 'view', args: '/w/src', ...typed })
+  go()
+  expect(JSON.stringify(await slow)).toContain('Something else was opened')
+  expect(s.titles).toEqual(['src'])
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  await ui.press({ key: 'key-hidden' })
-  expect(s.lists).toEqual([])
-  await new Promise(r => (globalThis as Any).setTimeout(r, 1100))
-  await ui.press({ key: 'key-hidden' })
-  // Both requests come back now; the folder is listed once.
   await s.clock.settle()
-  expect(s.lists).toEqual(['/w'])
+  expect(await rows(ui)).toEqual(['  x.ts'])
   await ui.unmount()
 })
 
@@ -554,8 +628,10 @@ test('cutCells cuts by columns, never through a character', () => {
 const desk = (disk: Disk) => {
   const state = new Map<string, { value: unknown; version: number }>()
   const lists: string[] = []
-  let gate: Promise<void> | undefined
+  // What a path's stat or list waits for.
+  const gates: Record<string, Promise<void> | undefined> = {}
   const stat = async (p: string) => {
+    await gates[`stat ${p}`]
     if (!(p in disk)) throw new Error('ENOENT')
     return { kind: disk[p] === null ? 'dir' : 'file', size: 1, mtimeMs: 1, isLink: false }
   }
@@ -573,13 +649,19 @@ const desk = (disk: Disk) => {
       stat, read: async () => '',
       list: async (p: string) => {
         lists.push(p)
-        await gate
+        await gates[`list ${p}`]
         return Object.keys(disk).filter(q => under(p, q)).map(q => ({ name: q.slice(q.lastIndexOf('/') + 1), kind: disk[q] === null ? 'dir' : 'file', size: 1, mtimeMs: 0, isLink: false }))
       },
     },
   } as Any
   const value = (key: string): Any => (state.get(key)?.value as Any)?.value
-  return { $, lists, value, hold: (until: Promise<void> | undefined) => { gate = until } }
+  // Hold a path's answer until the function it returns is called.
+  const hold = (what: string) => {
+    let go = () => {}
+    gates[what] = new Promise(done => { go = done })
+    return async () => { go(); gates[what] = undefined; await later(5) }
+  }
+  return { $, lists, value, hold }
 }
 
 test('showFolder expands the way to an entry, lists what that needs, and shows the root', async () => {
@@ -598,18 +680,31 @@ test('showFolder expands the way to an entry, lists what that needs, and shows t
   expect(await showFolder($, '/gone')).toBe('File not found: /gone')
 })
 
-test('showFolder does not pull the pane back when something else opened meanwhile', async () => {
-  const { $, value, hold } = desk({ '/m': null, '/m/a': 'x', '/k': null })
-  await showFolder($, '/k')
-  let go = () => {}
-  hold(new Promise(done => { go = done }))
-  const slow = showFolder($, '/m', '/m/a')
-  await Promise.resolve()
-  hold(undefined)
-  await showFolder($, '/k')
-  go()
-  expect(await slow).toBeUndefined()
-  expect(value('viewed').path).toBe('/k')
+test('of two folders asked for, the later one shows, whichever is listed first', async () => {
+  for (const isFirstFirst of [true, false]) {
+    const [one, two] = isFirstFirst ? ['/m1', '/k1'] : ['/m2', '/k2']
+    const { $, value, hold } = desk({ [one]: null, [`${one}/a`]: 'x', [two]: null })
+    const goOne = hold(`list ${one}`), goTwo = hold(`list ${two}`)
+    const first = showFolder($, one, `${one}/a`)
+    const second = showFolder($, two)
+    for (const go of isFirstFirst ? [goOne, goTwo] : [goTwo, goOne]) await go()
+    expect([await first, await second]).toEqual([undefined, undefined])
+    expect(value('viewed').path).toBe(two)
+    expect(value('trees').last).toBe(two)
+    expect(value('trail')).toBeUndefined()
+  }
+})
+
+test('a folder still at its stat gives way to a later one too', async () => {
+  const { $, value, hold } = desk({ '/n1': null, '/n2': null })
+  await listFolder($, '/n1')
+  const go = hold('stat /n1')
+  const first = showFolder($, '/n1')
+  await later(5)
+  await showFolder($, '/n2')
+  await go()
+  expect(await first).toBeUndefined()
+  expect(value('viewed').path).toBe('/n2')
 })
 
 test('two askers for one folder share a listing, and it never throws', async () => {

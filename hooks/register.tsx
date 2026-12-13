@@ -4,7 +4,7 @@ import type { EngineInterface, Register, RenderChildren, RenderSurface } from 'c
 import type { Viewed, Touched, Finder, Seen, ReplyAt, Goto, Instruction, Trees } from '../types'
 import { SESSIONS, isSessionId, metaFrom, sessionRows, sessionsBanner, DEFAULT_PERIOD, type SessionMeta } from './sessions'
 import { CACHE_CHARS, drawMermaid, isCached, setCacheLimit, kindOf, mermaidKey, isMermaidPath, type Drawn } from './mermaid'
-import { buildTree, isUnder, joinPath, moreText, parentOf, sizeText, treeIndent, type Entry, type Listing, type Row, type TreeState } from './tree'
+import { buildTree, isUnder, joinPath, moreText, parentOf, prepare, sizeText, treeIndent, type Entry, type Listing, type Row, type TreeState } from './tree'
 import { parseLines, walkBack, historyMarkdown, compactHeading, dayOf, hhmm, type Turn, type Lineage } from './transcript'
 
 const PANE = 'file-viewer'
@@ -962,39 +962,60 @@ async function markSeen($: EngineInterface, path: string, always: boolean): Prom
   }
 }
 
-// Point the pane at a file or folder: undefined once shown, else why not. `isListed`: the
-// folder was listed just now, so a listing that failed is not tried again.
-async function show($: EngineInterface, path: string, isListed = false): Promise<string | undefined> {
+// Each thing asked to be shown takes the next number, and only the newest lands: an older one
+// whose disk was slower must not replace it. `landing` ends when the one now landing has landed,
+// so that two never mix their updates.
+let requests = 0
+let landing: Promise<unknown> = Promise.resolve()
+
+// Point the pane at a file or folder: undefined once shown (or once something newer was asked
+// for), else why not. `listedFor`: the request a folder was just listed for, so this is the
+// same one and a listing that failed is not tried again.
+async function show($: EngineInterface, path: string, listedFor?: number): Promise<string | undefined> {
+  const request = listedFor ?? ++requests
   let mtimeMs = 0
   let isDir = false
   if (!isPage(path)) try {
     const st = await $.fs.stat(path)
-    if (st.kind !== 'file' && st.kind !== 'dir') return `Not a file: ${showPath(path)}`
+    if (st.kind !== 'file' && st.kind !== 'dir') return request === requests ? `Not a file: ${showPath(path)}` : undefined
     mtimeMs = st.mtimeMs
     isDir = st.kind === 'dir'
   } catch {
-    return `File not found: ${showPath(path)}`
+    return request === requests ? `File not found: ${showPath(path)}` : undefined
   }
-  const { path: before } = await read($, viewed)
-  opened++
-  if (before && before !== path) {
-    await update($, trail, t => ({ back: [...t.back, before].slice(-TRAIL_LENGTH), forward: [] }))
-  }
-  await update($, goto, (): Goto => ({ path: '', line: -1 }))
-  if (isDir && !isListed) forgetFailed(path)
-  await land($, path, mtimeMs, isDir)
+  if (isDir && listedFor === undefined) forgetFailed(path)
+  await land($, request, path, mtimeMs, isDir, async before => {
+    if (before && before !== path) {
+      await update($, trail, t => ({ back: [...t.back, before].slice(-TRAIL_LENGTH), forward: [] }))
+    }
+    await update($, goto, (): Goto => ({ path: '', line: -1 }))
+  })
   return undefined
 }
 
-// Put a file or folder on screen: what `show` and `step` share once they know what it is.
-async function land($: EngineInterface, path: string, mtimeMs: number, isDir: boolean): Promise<void> {
-  // Find looks through a file's text, or filters a tree's names: crossing over ends it.
-  if (((await read($, viewed)).kind === 'dir') !== isDir) await update($, finder, (): Finder => ({ isOpen: false, query: '', at: 0 }))
-  if (isDir) await editTree($, path, t => t, true)
-  await update($, viewed, (): Viewed => ({ path, mtimeMs, ...(isDir ? { kind: 'dir' as const } : {}) }))
-  await scopeRaw($, path, isDir)
-  if (!isDir) await markSeen($, path, false)
+// Put a file or folder on screen, unless something newer was asked for: what `show` and `step`
+// share once they know what it is. `moveTrail` gets the path on screen until now. Whether it did.
+async function land($: EngineInterface, request: number, path: string, mtimeMs: number, isDir: boolean, moveTrail: (before: string) => Promise<void>): Promise<boolean> {
+  const turn = landing.then(async () => {
+    if (request !== requests) return false
+    const before = await read($, viewed)
+    opened++
+    await moveTrail(before.path)
+    // Find looks through a file's text, or filters a tree's names: crossing over ends it.
+    if ((before.kind === 'dir') !== isDir) await update($, finder, (): Finder => ({ isOpen: false, query: '', at: 0 }))
+    if (isDir) await editTree($, path, t => t, true)
+    await update($, viewed, (): Viewed => ({ path, mtimeMs, ...(isDir ? { kind: 'dir' as const } : {}) }))
+    await scopeRaw($, path, isDir)
+    return true
+  })
+  landing = turn.catch(() => {})
+  const isLanded = await turn
+  if (isLanded && !isDir) await markSeen($, path, false)
+  return isLanded
 }
+
+// Whether a path is what the pane shows: an opening may have been overtaken by a newer one.
+const isOnScreen = async ($: EngineInterface, path: string) => (await read($, viewed)).path === path
 
 // Code forced for another diagram file is not this one's. With find open, a diagram file
 // opens at its code, as if find had been opened there.
@@ -1005,6 +1026,7 @@ async function scopeRaw($: EngineInterface, path: string, isDir: boolean): Promi
 
 // One step back or forward. A file that has gone since is dropped and the next one tried.
 async function step($: EngineInterface, way: 'back' | 'forward'): Promise<void> {
+  const request = ++requests
   const other = way === 'back' ? 'forward' : 'back'
   const now = await read($, trail)
   const left = [...now[way]]
@@ -1023,14 +1045,13 @@ async function step($: EngineInterface, way: 'back' | 'forward'): Promise<void> 
       continue
     }
     const kept = current ? [...now[other], current] : now[other]
-    await update($, trail, t => ({ ...t, [way]: left, [other]: kept }))
-    opened++
     if (isDir) forgetFailed(target)
-    await land($, target, mtimeMs, isDir)
-    await $.ui.open({ id: PANE, title: titleOf(target) })
+    if (await land($, request, target, mtimeMs, isDir, () => update($, trail, t => ({ ...t, [way]: left, [other]: kept })).then(() => undefined))) {
+      await $.ui.open({ id: PANE, title: titleOf(target) })
+    }
     return
   }
-  await update($, trail, t => ({ ...t, [way]: left }))
+  if (request === requests) await update($, trail, t => ({ ...t, [way]: left }))
 }
 
 // What the folders hold, as last listed, oldest first. A drawing only reads it: listing
@@ -1045,7 +1066,8 @@ const AT_ONCE = 32
 const listingNow = new Map<string, Promise<Listing>>()
 let listCalls = 0
 // When a drawing asked the clock for a folder's listing. As with a diagram's tick, one older
-// than TICK_STALE_MS that has not started is taken as lost, and the next drawing asks again.
+// than TICK_STALE_MS that has not started is taken as lost: the next drawing asks again, or
+// the timer lists it, since nothing may draw an idle pane.
 const askedAt = new Map<string, number>()
 
 // `fn` over the items, `width` of them at a time.
@@ -1096,8 +1118,9 @@ async function listOnce($: EngineInterface, dir: string): Promise<Listing> {
       const entries = (await $.fs.list(dir)).map(({ name, kind, size, isLink }): Entry => ({ name, kind, size, isLink }))
       found = entries
       await inTurns(entries.filter(e => e.isLink), AT_ONCE, async e => {
-        const st = await $.fs.stat(joinPath(dir, e.name)).catch(() => undefined)
-        e.kind = st?.kind ?? 'broken'
+        const st = await $.fs.stat(joinPath(dir, e.name), { resolve: true }).catch(() => undefined)
+        // A link that leads nowhere answers `other`, as one to a device does, but has no real path.
+        e.kind = !st || (st.kind === 'other' && st.realPath === undefined) ? 'broken' : st.kind
         e.size = st?.kind === 'file' ? st.size : 0
       })
       return { status: 'ok', entries, mtimeMs }
@@ -1111,7 +1134,7 @@ async function listOnce($: EngineInterface, dir: string): Promise<Listing> {
   // without what some link leads to, or the rows from before, or that it took too long.
   void listed.then(late => keepListing($, dir, call, late))
   const before = listings.get(dir)
-  return keepListing($, dir, call, found ? { status: 'ok', entries: found, mtimeMs }
+  return keepListing($, dir, call, found ? { status: 'ok', entries: found.map(e => ({ ...e })), mtimeMs }
     : before?.status === 'ok' ? { ...before, mtimeMs: mtimeMs || before.mtimeMs }
     : { status: 'slow', entries: [], mtimeMs })
 }
@@ -1120,6 +1143,8 @@ async function listOnce($: EngineInterface, dir: string): Promise<Listing> {
 async function keepListing($: EngineInterface, dir: string, call: number, listing: Listing): Promise<Listing> {
   const held = listings.get(dir)
   if (held && held.call > call && held.status !== 'slow') return held
+  // Sorted here, once: a drawing then costs about the rows it draws, not the folder's size.
+  prepare(listing.entries)
   listings.delete(dir)
   listings.set(dir, { ...listing, call })
   try {
@@ -1136,12 +1161,14 @@ async function keepListing($: EngineInterface, dir: string, call: number, listin
   return listing
 }
 
+// Whether nobody is getting this folder's listing: none under way, none asked for lately.
+const isUnasked = (dir: string) => !listingNow.has(dir) && Date.now() - (askedAt.get(dir) ?? 0) > TICK_STALE_MS
+
 // From a drawing: have these folders listed right after it, each asked for once until it lands.
 function askListings($: EngineInterface, dirs: string[]): void {
-  const now = Date.now()
-  const wanted = dirs.filter(dir => !listingNow.has(dir) && now - (askedAt.get(dir) ?? 0) > TICK_STALE_MS)
+  const wanted = dirs.filter(isUnasked)
   if (wanted.length === 0) return
-  for (const dir of wanted) askedAt.set(dir, now)
+  for (const dir of wanted) askedAt.set(dir, Date.now())
   $.clock.after(0, () => {
     void inTurns(wanted, AT_ONCE, async dir => {
       askedAt.delete(dir)
@@ -1150,13 +1177,20 @@ function askListings($: EngineInterface, dirs: string[]): void {
   })
 }
 
-// List again the folders on screen whose modified time changed. One not listed yet is the
-// drawing's to ask for; one whose last look has not come back is not looked at again.
+// List again the folders on screen whose modified time changed, and any whose first listing was
+// asked for and lost. One whose last look has not come back is not looked at again.
 const lookingAt = new Set<string>()
 async function refreshTree($: EngineInterface, root: string): Promise<void> {
-  const dirs = expandedIn(root, (await read($, trees)).roots[root]).filter(dir => listings.has(dir) && !lookingAt.has(dir))
-  for (const dir of dirs) lookingAt.add(dir)
+  const dirs = expandedIn(root, (await read($, trees)).roots[root])
+    .filter(dir => (listings.has(dir) ? !lookingAt.has(dir) : isUnasked(dir)))
+  for (const dir of dirs) if (listings.has(dir)) lookingAt.add(dir)
   await inTurns(dirs, AT_ONCE, async dir => {
+    if (!listings.has(dir)) {
+      lookingAt.delete(dir)
+      askedAt.delete(dir)
+      await listFolder($, dir)
+      return
+    }
     const mtimeMs = await $.fs.stat(dir).then(st => st.mtimeMs, () => undefined)
     lookingAt.delete(dir)
     const held = listings.get(dir)
@@ -1169,19 +1203,20 @@ async function refreshTree($: EngineInterface, root: string): Promise<void> {
 // expanded. Those folders are listed first, so its row is there to scroll to. Undefined when
 // shown, or when the person opened something else meanwhile; else why not.
 export async function showFolder($: EngineInterface, root: string, at?: string): Promise<string | undefined> {
+  const request = ++requests
   const above: string[] = []
   if (at !== undefined && isUnder(at, root)) for (let p = parentOf(at); p !== root; p = parentOf(p)) above.unshift(p)
   if (at !== undefined) await editTree($, root, t => ({ ...t, at, open: [...new Set([...t.open, ...above])] }))
+  const baseOf = (path: string) => path.slice(path.lastIndexOf('/') + 1)
   const steps = [root, ...above, ...(at !== undefined && isUnder(at, root) ? [at] : [])]
   const needed = [root, ...above].filter((dir, k) => {
     const held = listings.get(dir)
     const next = steps[k + 1]
     // A cached listing without the next step down is from before that was made.
-    return held?.status !== 'ok' || (next !== undefined && !held.entries.some(e => joinPath(dir, e.name) === next))
+    return held?.status !== 'ok' || (next !== undefined && !held.entries.some(e => e.name === baseOf(next)))
   })
-  const view = opened
   await Promise.all(needed.map(dir => listFolder($, dir)))
-  return view === opened ? show($, root, true) : undefined
+  return request === requests ? show($, root, request) : undefined
 }
 
 // The store is one file that every session shares, so it is the truth; `$.state` is only
@@ -1309,6 +1344,8 @@ async function openAt($: EngineInterface, path: string, where: { line?: number; 
   await update($, overlays, o => ({ ...o, list: false }))
   const failed = await show($, path)
   if (failed) return failed
+  // Overtaken by a newer opening, which has the pane now.
+  if (!(await isOnScreen($, path))) return undefined
   if (isOpening) await $.ui.open({ id: PANE, title: titleOf(path) })
   // A folder has no lines or headings to land on.
   if ((await read($, viewed)).kind === 'dir') return undefined
@@ -2031,10 +2068,11 @@ export const register: Register = (on, options) => {
     await loadBookmarks($)
     const failed = await show($, path)
     if (failed) return { text: failed }
+    if (!(await isOnScreen($, path))) return { text: `Something else was opened before ${showPath(path)} could be shown.` }
     // A folder has no lines or headings.
     if ((await read($, viewed)).kind === 'dir') { where.line = undefined; where.anchor = undefined }
     const opened = await $.ui.open({ id: PANE, title: titleOf(path) })
-    if (where.line !== undefined || where.anchor) {
+    if ((where.line !== undefined || where.anchor) && (await isOnScreen($, path))) {
       const missed = await openAt($, path, where, false)
       if (missed) return { text: missed }
     }

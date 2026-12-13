@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import {
-  buildTree, firstMatch, isHiddenName, isUnder, joinPath, MAX_CHARS, MAX_ROWS, parentOf, rowCost, sortEntries, stepFile,
+  buildTree, firstMatch, isHiddenName, isUnder, joinPath, MAX_CHARS, MAX_ROWS, parentOf, prepare, rowCost, sortEntries, stepFile,
   type Entry, type Listing, type Row, type TreeState,
 } from '../hooks/tree'
 
@@ -199,6 +199,42 @@ test('stepFile', () => {
   expect(stepFile(es, 'b.md', -1, o)).toBe('a.md')
   expect(stepFile(es, '.env', 1, o)).toBe('a.md')
   expect(stepFile(es, 'b.png', 1, o)).toBe('c.md')
+})
+
+// Entries that count how often a name is read: what a drawing does, without a clock.
+const counted = (n: number) => {
+  const reads = { count: 0 }
+  const entries = Array.from({ length: n }, (_, i) => {
+    const name = `${i % 10 === 0 ? '.' : ''}f${(i * 7919) % n}`
+    return { get name() { reads.count++; return name }, kind: 'file', size: 1, isLink: false } as Entry
+  })
+  return { entries, reads }
+}
+
+test('a big folder is gone through once, not on each build or step', () => {
+  const { entries, reads } = counted(100_000)
+  const l = lst({ '/r': ok(entries) })
+  prepare(entries)
+  for (const [state, opts] of [
+    [st(), O], [st({ at: '/r/f99999' }), O], [st({ at: '/r/.f50000' }), O], [st(), { ...O, showHidden: true }], [st({ more: { '/r': 400 } }), O],
+  ] as const) {
+    reads.count = 0
+    expect(buildTree('/r', state, l, opts).rows.length).toBeGreaterThan(300)
+    expect(reads.count).toBeLessThan(30_000)
+  }
+  reads.count = 0
+  expect(stepFile(entries, 'f5', 1, { showHidden: false, skip: () => false })).toBe('f6')
+  expect(stepFile(entries, 'f5.gone', -1, { showHidden: false, skip: () => false })).toBe('f5')
+  expect(reads.count).toBeLessThan(1000)
+})
+
+test('at keeps its place among the rest, hidden or not', () => {
+  const es = [f('b'), f('.c'), f('a'), f('.a'), d('.z'), f('d')]
+  const seen = (at: string, showHidden = false) => names(buildTree('/r', st({ at }), lst({ '/r': ok(es) }), { ...O, showHidden }).rows)
+  expect(seen('/r/.c')).toEqual(['.c', 'a', 'b', 'd', '… 2 hidden (h shows them)'])
+  expect(seen('/r/.z/deep')).toEqual(['.z', 'a', 'b', 'd', '… 2 hidden (h shows them)'])
+  expect(seen('/r/a')).toEqual(['a', 'b', 'd', '… 3 hidden (h shows them)'])
+  expect(seen('/r/.c', true)).toEqual(['.z', '.a', '.c', 'a', 'b', 'd'])
 })
 
 test('20,000 entries build within the row cap', () => {

@@ -2,6 +2,8 @@
 // character budget. Reads nothing itself; callers pass in the listings they already have.
 
 export type Entry = { name: string; kind: 'dir' | 'file' | 'broken' | 'other'; size: number; isLink: boolean }
+// `entries` may be in any order, but must not change once a tree was built from them: what is
+// worked out about a folder (its order, what is hidden) is kept for as long as the array is.
 export type Listing = { status: 'ok' | 'loading' | 'slow' | 'refused'; entries: Entry[]; mtimeMs: number }
 // Raw absolute paths. `more` is the number of extra pages of PAGE entries per folder.
 export type TreeState = { open: string[]; more: Record<string, number>; at: string }
@@ -26,34 +28,59 @@ export const isHiddenName = (name: string): boolean => name.startsWith('.') || H
 
 // ---- ordering: folders first, then natural case-insensitive, ties by raw name ----
 
-type Key = { dir: boolean; parts: string[]; name: string }
-const keyOf = (e: Pick<Entry, 'name' | 'kind'>): Key => ({
-  dir: e.kind === 'dir',
-  parts: e.name.toLowerCase().match(/\d+|\D+/g) ?? [],
-  name: e.name,
-})
-const isDigits = (s: string) => s.charCodeAt(0) >= 48 && s.charCodeAt(0) <= 57
-const cmpStr = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0)
-const cmpKeys = (a: Key, b: Key): number => {
-  if (a.dir !== b.dir) return a.dir ? -1 : 1
-  const n = Math.min(a.parts.length, b.parts.length)
-  for (let i = 0; i < n; i++) {
-    const x = a.parts[i] ?? '', y = b.parts[i] ?? ''
-    let c: number
-    if (isDigits(x) && isDigits(y)) {
-      const p = x.replace(/^0+/, ''), q = y.replace(/^0+/, '')
-      c = p.length !== q.length ? p.length - q.length : cmpStr(p, q)
-    } else c = cmpStr(x, y)
-    if (c) return c < 0 ? -1 : 1
-  }
-  if (a.parts.length !== b.parts.length) return a.parts.length < b.parts.length ? -1 : 1
-  return cmpStr(a.name, b.name)
-}
+// The order as one string per entry, so that sorting compares plain strings. A run of digits
+// becomes "0", its length without leading zeros, and its digits; a NUL before it ends the text
+// ahead of it, so "a1" comes before "a-". Two NULs, less than any of that, then the raw name.
+const keyOf = (e: Pick<Entry, 'name' | 'kind'>): string =>
+  `${e.kind === 'dir' ? 0 : 1}${e.name.toLowerCase().replace(/\d+/g, (run, at: number) => {
+    const digits = run.replace(/^0+/, '')
+    return `${at > 0 ? '\0' : ''}0${String.fromCharCode(digits.length)}${digits}`
+  })}\0\0${e.name}`
 
 export const sortEntries = (entries: Entry[]): Entry[] => {
-  const keyed = entries.map(e => ({ e, k: keyOf(e) })) // keys once, not once per comparison
-  keyed.sort((a, b) => cmpKeys(a.k, b.k))
-  return keyed.map(x => x.e)
+  // Each key carries its entry's index at its end, two characters of 15 bits, for the way back.
+  const keys = entries.map((e, i) => `${keyOf(e)}\0${String.fromCharCode(i >> 15, i & 0x7fff)}`)
+  return keys.sort().map(k => entries[(k.charCodeAt(k.length - 2) << 15) | k.charCodeAt(k.length - 1)]!)
+}
+
+// What is worked out once for a folder's entries, however often its tree is drawn: their
+// order, the places in it of those not hidden, and the places the last query matched.
+type Prepared = { sorted: Entry[]; shown: number[]; found?: { q: string; at: number[] } }
+const preparedOf = new WeakMap<Entry[], Prepared>()
+const prepared = (entries: Entry[]): Prepared => {
+  const known = preparedOf.get(entries)
+  if (known) return known
+  const sorted = sortEntries(entries)
+  const shown: number[] = []
+  sorted.forEach((e, i) => { if (!isHiddenName(e.name)) shown.push(i) })
+  const made = { sorted, shown }
+  preparedOf.set(entries, made)
+  return made
+}
+/** Do a folder's sorting now (when its listing lands), so that no drawing has to. */
+export const prepare = (entries: Entry[]): void => { prepared(entries) }
+
+// The first of `n` places where `isBefore` no longer holds.
+const firstPlace = (n: number, isBefore: (i: number) => boolean): number => {
+  let lo = 0, hi = n
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (isBefore(mid)) lo = mid + 1
+    else hi = mid
+  }
+  return lo
+}
+const placeFor = (sorted: Entry[], e: Pick<Entry, 'name' | 'kind'>): number => {
+  const key = keyOf(e)
+  return firstPlace(sorted.length, i => keyOf(sorted[i]!) < key)
+}
+// Where a name is among sorted entries: -1 when it is not there.
+const placeOf = (sorted: Entry[], name: string): number => {
+  for (const kind of ['dir', 'file'] as const) {
+    const i = placeFor(sorted, { name, kind })
+    if (sorted[i]?.name === name) return i
+  }
+  return -1
 }
 
 // ---- paths ----
@@ -65,6 +92,9 @@ export const parentOf = (path: string): string => {
 }
 export const isUnder = (path: string, root: string): boolean =>
   root === '/' ? path !== '/' && path.startsWith('/') : path.startsWith(`${root}/`)
+
+// The name of the entry of `folder` that `path`, somewhere under it, is or is in.
+const nameTowards = (folder: string, path: string): string => path.slice(folder === '/' ? 1 : folder.length + 1).split('/')[0] ?? ''
 
 // ---- cost ----
 
@@ -117,7 +147,9 @@ export const buildTree = (root: string, state: TreeState, listings: ReadonlyMap<
   const note = (path: string, depth: number, text: string): Slot => ({ row: { type: 'note', path, depth, text } })
 
   // Entries a query keeps: matches plus folders with matches below, over ok listings only.
+  // Never more of one folder than could be drawn.
   const kept = new Map<string, { e: Entry; sub: boolean }[]>()
+  const listedIn = new Map<string, string[]>()
   const visit = (folder: string): boolean => {
     const hit = kept.get(folder)
     if (hit) return hit.length > 0
@@ -125,18 +157,40 @@ export const buildTree = (root: string, state: TreeState, listings: ReadonlyMap<
     const out: { e: Entry; sub: boolean }[] = []
     kept.set(folder, out) // set first: a path can't recur, but never recurse into a folder twice
     if (!l || l.status !== 'ok') return false
-    for (const e of sortEntries(l.entries)) {
-      if (!showHidden && isHiddenName(e.name)) continue
-      const path = joinPath(folder, e.name)
-      const sub = e.kind === 'dir' && (!e.isLink || open.has(path)) ? visit(path) : false
-      if (sub || e.name.toLowerCase().includes(q)) out.push({ e, sub })
+    const p = prepared(l.entries)
+    const isOut = (e: Entry) => !showHidden && isHiddenName(e.name)
+    const subs: number[] = []
+    for (const path of listedIn.get(folder) ?? []) {
+      const i = placeOf(p.sorted, nameTowards(folder, path))
+      const e = p.sorted[i]
+      if (e?.kind === 'dir' && !isOut(e) && (!e.isLink || open.has(path)) && visit(path)) subs.push(i)
+    }
+    if (p.found?.q !== q) {
+      const at: number[] = []
+      p.sorted.forEach((e, i) => { if (e.name.toLowerCase().includes(q)) at.push(i) })
+      p.found = { q, at }
+    }
+    subs.sort((a, b) => a - b)
+    const { at } = p.found
+    for (let s = 0, m = 0; (s < subs.length || m < at.length) && out.length <= MAX_ROWS;) {
+      const i = Math.min(subs[s] ?? Infinity, at[m] ?? Infinity)
+      const sub = subs[s] === i
+      if (sub) s++
+      if (at[m] === i) m++
+      const e = p.sorted[i]!
+      if (!isOut(e)) out.push({ e, sub })
     }
     return out.length > 0
   }
-  if (q) visit(root)
-
-  // The entry on the way to `at`, if this folder holds it.
-  const onPath = (path: string) => path === state.at || (!!state.at && isUnder(state.at, path))
+  if (q) {
+    for (const path of listings.keys()) {
+      if (path === '/') continue
+      const among = listedIn.get(parentOf(path))
+      if (among) among.push(path)
+      else listedIn.set(parentOf(path), [path])
+    }
+    visit(root)
+  }
 
   const slotsFor = (folder: string, depth: number): { slots: Slot[]; hidden: number } => {
     if (q) {
@@ -148,17 +202,28 @@ export const buildTree = (root: string, state: TreeState, listings: ReadonlyMap<
     if (l.status === 'slow') return { slots: [note(folder, depth, "couldn't list this folder (took too long)")], hidden: 0 }
     if (l.status === 'refused') return { slots: [note(folder, depth, "couldn't list this folder")], hidden: 0 }
     if (l.entries.length === 0) return { slots: [note(folder, depth, 'empty')], hidden: 0 }
-    const sorted = sortEntries(l.entries)
-    // `at` and the folders on the way to it escape the hidden rule and the page limit.
-    const visible = showHidden ? sorted : sorted.filter(e => !isHiddenName(e.name) || onPath(joinPath(folder, e.name)))
+    const { sorted, shown } = prepared(l.entries)
+    // `at` and the folders on the way to it escape the hidden rule and the page limit. `at`'s
+    // place among what is shown; `extra` when only that rule's exception shows it.
+    const own = state.at && isUnder(state.at, folder) ? placeOf(sorted, nameTowards(folder, state.at)) : -1
+    const pos = own < 0 ? -1 : showHidden ? own : firstPlace(shown.length, k => shown[k]! < own)
+    const extra = pos >= 0 && !showHidden && shown[pos] !== own ? 1 : 0
+    const total = showHidden ? sorted.length : shown.length + extra
+    const entryAt = (k: number) => sorted[showHidden ? k : k === pos ? own : shown[extra && k > pos ? k - 1 : k]!]!
     const limit = PAGE * (1 + (state.more[folder] ?? 0))
-    const rowOf = (e: Entry) => { const p = joinPath(folder, e.name); return entryRow(folder, depth, e, open.has(p), countOf(p)) }
-    const slots: Slot[] = visible.slice(0, limit).map(e => ({ row: rowOf(e), forced: onPath(joinPath(folder, e.name)) }))
-    const past = visible.slice(limit).find(e => onPath(joinPath(folder, e.name)))
-    if (past) slots.push({ row: rowOf(past), forced: true })
-    const left = visible.length - limit - (past ? 1 : 0)
+    const slotAt = (k: number): Slot => {
+      const e = entryAt(k)
+      const p = joinPath(folder, e.name)
+      return { row: entryRow(folder, depth, e, open.has(p), countOf(p)), forced: k === pos }
+    }
+    const slots: Slot[] = []
+    // One more than can be drawn is enough to know that they don't all fit.
+    const upTo = Math.min(limit, total, MAX_ROWS + 1)
+    for (let k = 0; k < upTo; k++) slots.push(slotAt(k))
+    if (pos >= upTo) slots.push(slotAt(pos))
+    const left = total - limit - (pos >= limit ? 1 : 0)
     if (left > 0) slots.push({ row: { type: 'more', path: folder, depth, left } })
-    const hidden = sorted.length - visible.length
+    const hidden = sorted.length - total
     if (hidden > 0) slots.push(note(folder, depth, `… ${hidden} hidden (h shows them)`))
     return { slots, hidden }
   }
@@ -171,8 +236,7 @@ export const buildTree = (root: string, state: TreeState, listings: ReadonlyMap<
     while (p !== state.at && isUnder(state.at, p) && (p === root || open.has(p))) {
       chainRows++
       chainChars += rowMax(depth, width)
-      const seg = state.at.slice(p === '/' ? 1 : p.length + 1).split('/')[0] ?? ''
-      p =joinPath(p, seg)
+      p = joinPath(p, nameTowards(p, state.at))
       depth++
     }
   }
@@ -227,13 +291,14 @@ export const buildTree = (root: string, state: TreeState, listings: ReadonlyMap<
 export const stepFile = (
   entries: Entry[], name: string, way: 1 | -1, opts: { showHidden: boolean; skip: (name: string) => boolean },
 ): string | undefined => {
-  const sorted = sortEntries(entries)
-  const here = sorted.find(e => e.name === name)
-  const target = keyOf(here ?? { name, kind: 'file' }) // a name that is gone sorts where it would
-  const ok = (e: Entry) => e.kind === 'file' && !opts.skip(e.name) && (opts.showHidden || !isHiddenName(e.name))
-  const cands = sorted.filter(ok)
-  if (way === 1) return cands.find(e => cmpKeys(keyOf(e), target) > 0)?.name
-  for (const e of cands.reverse()) if (cmpKeys(keyOf(e), target) < 0) return e.name
+  const { sorted } = prepared(entries)
+  const here = placeOf(sorted, name)
+  // A name that is gone steps from where it would sort.
+  const from = here >= 0 ? here : placeFor(sorted, { name, kind: 'file' })
+  for (let i = way === 1 ? from + (here >= 0 ? 1 : 0) : from - 1; i >= 0 && i < sorted.length; i += way) {
+    const e = sorted[i]!
+    if (e.kind === 'file' && !opts.skip(e.name) && (opts.showHidden || !isHiddenName(e.name))) return e.name
+  }
   return undefined
 }
 
