@@ -1188,11 +1188,12 @@ test('/view --help lists everything; an update shows its note once', async ($, o
   expect(help).toContain('⧉ text buttons come back')
   expect(help).toContain('Tab walks the table cells and the click-to-copy blocks, Enter copies the one it is on')
   expect(help).toContain('Mermaid: ◇ diagram / ‹› code under each diagram; .mmd files draw, r shows the code')
-  expect(help).toContain('Version 0.12.0')
+  expect(help).toContain('Version 0.13.0')
   expect(help).toContain('/view <folder>')
   expect(help).toContain('previous')
-  expect(VERSION).toBe('0.12.0')
-  expect(toasts[0]).toContain('/view a folder for its tree; . and , step through its files, - goes back up')
+  expect(help).toContain('CSV and TSV files open as a table: scroll the rows, < and > move the columns, click a cell to copy all of it; r shows the plain file')
+  expect(VERSION).toBe('0.13.0')
+  expect(toasts[0]).toContain('CSV and TSV files open as a table: the header stays put, < and > move the columns, click a cell to copy it')
 })
 
 test('paths under the home folder show from ~', () => {

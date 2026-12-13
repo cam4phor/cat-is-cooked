@@ -1,7 +1,7 @@
 {
   "name": "file-viewer",
-  "version": "0.12.0",
-  "description": "/view <path> shows a file in a side pane beside the chat, and /view <folder> shows a folder as a tree to browse. Files refresh as they change: rendered Markdown, highlighted code, outline, find, links, bookmarks, Claude's replies and the files it writes, with Mermaid diagrams drawn in the pane. /view --history and /view --sessions show the session as it was, compaction included. /view --help lists everything.",
+  "version": "0.13.0",
+  "description": "/view <path> shows a file in a side pane beside the chat, and /view <folder> shows a folder as a tree to browse. Files refresh as they change: rendered Markdown, highlighted code, CSV and TSV tables, outline, find, links, bookmarks, Claude's replies and the files it writes, with Mermaid diagrams drawn in the pane. /view --history and /view --sessions show the session as it was, compaction included. /view --help lists everything.",
   "license": "MIT",
   "keywords": [
     "claude-code",
