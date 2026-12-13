@@ -21,6 +21,8 @@ export const MAX_CHARS = 80_000
 
 const HIDDEN_NAMES: ReadonlySet<string> = new Set(['node_modules', '__pycache__', 'dist'])
 const FOLD = '… folded to fit; collapse something'
+export const SLOW = "couldn't list this folder (took too long)"
+export const REFUSED = "couldn't list this folder"
 // Fold notes draw from their own pool so a budget that runs out can still say so.
 const FOLD_POOL = 50
 
@@ -199,8 +201,8 @@ export const buildTree = (root: string, state: TreeState, listings: ReadonlyMap<
     }
     const l = listings.get(folder)
     if (!l || l.status === 'loading') return { slots: [note(folder, depth, 'listing…')], hidden: 0 }
-    if (l.status === 'slow') return { slots: [note(folder, depth, "couldn't list this folder (took too long)")], hidden: 0 }
-    if (l.status === 'refused') return { slots: [note(folder, depth, "couldn't list this folder")], hidden: 0 }
+    if (l.status === 'slow') return { slots: [note(folder, depth, SLOW)], hidden: 0 }
+    if (l.status === 'refused') return { slots: [note(folder, depth, REFUSED)], hidden: 0 }
     if (l.entries.length === 0) return { slots: [note(folder, depth, 'empty')], hidden: 0 }
     const { sorted, shown } = prepared(l.entries)
     // `at` and the folders on the way to it escape the hidden rule and the page limit. `at`'s
