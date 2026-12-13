@@ -23,27 +23,38 @@ const MIN_CUT = 8
 const GAP = 3
 const SAMPLE_ROWS = 200
 const SAMPLE_CHARS = 200
-// A row cut off by the end of the read is taken for an unclosed quote only past this length.
-const LONG_ROW = 65_536
+// A quote still open where the read was cut is taken for one that never closes only when there
+// are more characters than this from it on.
+const LONG_QUOTE = 65_536
 // Characters a cell may hold per column it is drawn in: accents and joined pictures take
-// several, but a drawing is limited in characters.
+// several, but a drawing is limited in characters. A single picture can take 14, so a narrow
+// cell may always hold MIN_CHARS.
 const CHARS_PER_COLUMN = 4
+const MIN_CHARS = 32
 
 // ---- parsing ----
 
-const QUOTE = 34, LF = 10, CR = 13
+const QUOTE = 34, LF = 10, CR = 13, BOM = 0xfeff
 
 export const delimiterOf = (path: string, text: string): ',' | ';' | '\t' => {
   if (/\.tsv$/i.test(path)) return '\t'
   let semicolons = 0, tabs = 0
-  for (let i = 0; i < text.length; i++) {
+  // Any of the three may turn out to be the delimiter, so after each of them a cell starts.
+  // Quoted text doesn't count, line breaks in it included. A quote that never closes is text,
+  // and then so are all others: the rest of the text is looked through once at most.
+  let isCellStart = true, hasQuotes = true
+  for (let i = text.charCodeAt(0) === BOM ? 1 : 0; i < text.length; i++) {
     const ch = text[i]
-    if (ch === ',' || ch === '\n' || ch === '\r') {
-      if (ch === ',') return ','
-      break
-    }
-    if (ch === ';') semicolons++
+    if (ch === '"' && isCellStart && hasQuotes) {
+      let close = text.indexOf('"', i + 1)
+      while (close >= 0 && text[close + 1] === '"') close = text.indexOf('"', close + 2)
+      if (close < 0) hasQuotes = false
+      else i = close
+    } else if (ch === ',') return ','
+    else if (ch === '\n' || ch === '\r') break
+    else if (ch === ';') semicolons++
     else if (ch === '\t') tabs++
+    isCellStart = ch === ';' || ch === '\t'
   }
   return semicolons + tabs === 0 ? ',' : tabs > semicolons ? '\t' : ';'
 }
@@ -51,7 +62,7 @@ export const delimiterOf = (path: string, text: string): ',' | ';' | '\t' => {
 export const parseTable = (text: string, delimiter: string, isWhole: boolean): Parsed => {
   const n = text.length
   const cut = delimiter.charCodeAt(0)
-  let at = text.charCodeAt(0) === 0xfeff ? 1 : 0
+  let at = text.charCodeAt(0) === BOM ? 1 : 0
   let seen = at
   while (seen < n && (text.charCodeAt(seen) === LF || text.charCodeAt(seen) === CR)) seen++
   if (seen === n) return { kind: 'empty' }
@@ -59,7 +70,7 @@ export const parseTable = (text: string, delimiter: string, isWhole: boolean): P
   const rows: Row[] = []
   let line = 1
   while (at < n) {
-    const rowAt = at, from = line
+    const from = line
     const cells: string[] = []
     for (;;) {
       let quoted = ''
@@ -76,7 +87,7 @@ export const parseTable = (text: string, delimiter: string, isWhole: boolean): P
           } else if (code === CR || (code === LF && text.charCodeAt(at - 1) !== CR)) line++
           at++
         }
-        if (at >= n && (isWhole || n - rowAt > LONG_ROW)) return { kind: 'unclosed', line: openLine }
+        if (at >= n && (isWhole || n - start + 1 > LONG_QUOTE)) return { kind: 'unclosed', line: openLine }
         quoted = text.slice(start, at)
         if (hasPairs) quoted = quoted.replaceAll('""', '"')
         at++
@@ -125,45 +136,67 @@ const headOf = (raw: string, most: number): string => {
   return esc >= 0 && OPEN_ESCAPE.test(part.slice(esc)) ? part.slice(0, esc) : part
 }
 
-// `cellsOf` goes by single characters. A table's columns must line up, so what is drawn as one
-// picture counts as one here: a flag, a skin tone, pictures joined together, and a sign that a
-// selector (U+FE0F) turns into a picture.
+// `cellsOf` goes by single characters, about. A table's columns must line up, so this counts as
+// the terminal was seen to: by whole sequences, such as a flag, a skin tone, pictures joined
+// together, a keycap, and a sign that a selector (U+FE0F) turns into a picture.
 const IS_PICTURE = /^\p{Extended_Pictographic}/u
-const IS_WIDE = /^\p{Emoji_Presentation}/u
-const IS_UNSEEN = /^\p{Default_Ignorable_Code_Point}/u
+const IS_WIDE = /^[\p{Emoji_Presentation}ꥠ-ꥼ︐-︙\u{17000}-\u{18d08}\u{1b000}-\u{1b2fb}]/u
+// Cards, tools and other signs that are no wider than a letter until a selector or a skin tone
+// follows. The squared words in U+1F200–1F265 are wide.
+const IS_NARROW_SIGN = /^[\u{1f000}-\u{1f1ff}\u{1f266}-\u{1ffff}]/u
+// Nothing to see, or a Hangul vowel or final, which is drawn into the syllable before it.
+const IS_UNSEEN = /^[\p{Default_Ignorable_Code_Point}ᅠ-ᇿힰ-퟿]/u
+const IS_MARK = /^\p{M}/u
+const IS_SPACING_MARK = /^\p{Mc}/u
 const IS_FLAG_HALF = /^[\u{1f1e6}-\u{1f1ff}]/u
 const IS_SKIN_TONE = /^[\u{1f3fb}-\u{1f3ff}]/u
+const SELECTOR = '️', JOINER = '‍', KEYCAP = '⃣'
 
 // Walks cleaned text up to `width` columns and `most` characters. When it goes past either
-// (`isOver`), `end` and `columns` say where to cut so that a "…" still fits.
+// (`isOver`), `end` and `columns` say where to cut so that a "…" still fits, never inside a
+// sequence.
 const walk = (text: string, width: number, most: number): { end: number; columns: number; isOver: boolean } => {
   let columns = 0, end = 0, cutEnd = 0, cutColumns = 0
-  let last = '', lastWidth = 0, isJoined = false, isHalfFlag = false
+  // The sequence at hand: its first character and its columns. `before` is the character just
+  // before this one.
+  let base = '', baseWidth = 0, before = '', isHalfFlag = false
   for (const ch of text) {
-    let w = 1
+    let w = 1, isPart = false
     if (ch > '~') {
-      const isFlagHalf = IS_FLAG_HALF.test(ch)
-      if (ch === '️') w = lastWidth === 1 && IS_PICTURE.test(last) ? 1 : 0
-      else if (isFlagHalf && isHalfFlag) w = 0
-      else if (isJoined && IS_PICTURE.test(ch)) w = 0
-      else if (IS_SKIN_TONE.test(ch) && IS_PICTURE.test(last)) w = 0
-      else w = IS_UNSEEN.test(ch) ? 0 : IS_WIDE.test(ch) || isFlagHalf ? 2 : cellsOf(ch)
-      isHalfFlag = isFlagHalf && !isHalfFlag
-      isJoined = ch === '‍' && IS_PICTURE.test(last)
-    } else isHalfFlag = isJoined = false
-    if (w > 0 && ch !== '️') { last = ch; lastWidth = w }
-    else if (ch === '️') lastWidth += w
+      const isTone = IS_SKIN_TONE.test(ch), isFlagHalf = IS_FLAG_HALF.test(ch)
+      if (ch === SELECTOR || (isTone && IS_PICTURE.test(base))) {
+        isPart = true
+        w = baseWidth === 1 && IS_PICTURE.test(base) ? 1 : 0
+      } else if (ch === KEYCAP) {
+        isPart = true
+        w = before === SELECTOR && /^[0-9#*]$/.test(base) ? 1 : 0
+      } else if (IS_UNSEEN.test(ch) || IS_MARK.test(ch)) {
+        isPart = true
+        w = IS_SPACING_MARK.test(ch) ? 1 : 0
+      } else if ((isFlagHalf && isHalfFlag) || (before === JOINER && IS_PICTURE.test(base) && IS_PICTURE.test(ch))) {
+        isPart = true
+        w = 0
+      } else w = IS_WIDE.test(ch) || isFlagHalf ? 2 : IS_NARROW_SIGN.test(ch) ? 1 : cellsOf(ch)
+      isHalfFlag = isFlagHalf && !isPart
+    } else isHalfFlag = false
+    if (!isPart) {
+      // The sequence before this one is whole: the cut may go here, if the "…" has room.
+      if (columns < width && end < most) { cutEnd = end; cutColumns = columns }
+      base = ch
+      baseWidth = 0
+    }
+    baseWidth += w
+    before = ch
     columns += w
     end += ch.length
     if (columns > width || end > most) return { end: cutEnd, columns: cutColumns, isOver: true }
-    if (columns < width && end < most) { cutEnd = end; cutColumns = columns }
   }
   return { end, columns, isOver: false }
 }
 
 export const padCell = (text: string, width: number, isRight: boolean): string => {
   if (width < 1) return ''
-  const most = width * CHARS_PER_COLUMN
+  const most = Math.max(MIN_CHARS, width * CHARS_PER_COLUMN)
   // A long cell is read only until it fills its width: more each time, for one that starts with
   // text that isn't drawn.
   for (let take = most + 64; ; take *= 4) {
@@ -212,8 +245,9 @@ export const columnsOf = (table: Table, room: number): Column[] => {
     }
   }
   columns.forEach((column, c) => { column.isNumber = !!hasNumber[c] && !hasOther[c] })
+  // The pinned column leaves room for the others, when there are any.
   const pinned = columns[0]
-  if (pinned) pinned.width = Math.max(MIN_WIDTH, Math.min(pinned.width, Math.floor(room / 3)))
+  if (pinned && columns.length > 1) pinned.width = Math.max(MIN_WIDTH, Math.min(pinned.width, Math.floor(room / 3)))
   return columns
 }
 
