@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
-import { moveTable, openAt, register } from '../hooks/register'
+import { moveTable, openAt, register, searched } from '../hooks/register'
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any
@@ -90,6 +90,7 @@ const ROWS = 23
 const CONTENT = ROWS + 3 + 1000
 const scroll = ($: Any, by: number, more: Any = {}) =>
   $.ui.scroll({ component: 'Pane', requestId: 'file-viewer', by, offset: Math.max(0, Math.min(3, by)), bodyRows: ROWS, contentRows: CONTENT, origin: { kind: 'person' }, ...more })
+const grouped = (n: number) => n.toLocaleString('en-US')
 const later = (ms: number) => new Promise(r => (globalThis as Any).setTimeout(() => r(undefined), ms))
 
 // Every string a drawing shows, and every element and string in it, as the engine counts them.
@@ -223,18 +224,18 @@ test('the wheel, the arrows, the page keys, Home and End move the rows, and the 
 
 // What a real terminal sent for presses that came quicker than they were answered.
 test('quick presses the engine summed add up, and Home and End among them still reach the ends', async ($, on) => {
-  seat(on, { '/w/a.csv': people(1001) })
+  seat(on, { '/w/a.csv': people(3000) })
   const ui = await open($, '/w/a.csv', { scroll: { offset: 0, bodyRows: 45 } })
   // The engine counts the rows of the Box as drawn.
   const press = async (by: number) => scroll($, by, { bodyRows: 38, contentRows: (await body(ui)).length + (await hasTall(ui) ? 1000 : 0) })
   for (const [what, sums, first] of [
-    ['five Page Downs', [38, 152], 191], ['forty Downs', [1, 39], 41], ['Down three times, then End', [1, 1046], 964],
-    ['End, then Up twice', [1044, -2], 962], ['End', [1044], 964], ['Up twice and End in one', [1039], 964],
+    ['five Page Downs', [38, 152], 191], ['forty Downs', [1, 39], 41], ['Down three times, then End', [1, 1046], 2963],
+    ['End, then Up twice', [1044, -2], 2961], ['End', [1044], 2963], ['Up twice and End in one', [1039], 2963],
   ] as const) {
     await press(-1044)
-    expect([what, await range(ui)]).toEqual([what, 'rows 1–38 of 1,001'])
+    expect([what, await range(ui)]).toEqual([what, 'rows 1–38 of 3,000'])
     for (const by of sums) await press(by)
-    expect([what, (await range(ui))!.split('–')[0]]).toEqual([what, `rows ${first}`])
+    expect([what, (await range(ui))!.split('–')[0]]).toEqual([what, `rows ${grouped(first)}`])
   }
   await ui.unmount()
 })
@@ -656,8 +657,8 @@ const desk = (read: (path: string) => Promise<string> = async () => 'a,b', refus
     ui: {
       resolve: () => Object.fromEntries(['Box', 'Text', 'Markdown', 'Button', 'Input', 'Code'].map(n => [n, n])),
       open: async (e: Any) => { asked.push(`open ${e.title}`); return { isPlaced: true } },
-      scroll: async (e: Any) => { asked.push(`scroll ${e.in} ${e.to}`); return refusal ? { deny: refusal } : {} },
-      toast: () => {},
+      scroll: async (e: Any) => { asked.push(`scroll ${e.in} ${e.to.key ?? e.to}`); return refusal ? { deny: refusal } : {} },
+      toast: (text: string) => { asked.push(`toast ${text}`) },
     },
     fs: { stat: async () => ({ kind: 'file', size: 3, mtimeMs: 1, isLink: false }), read },
     store: { get: async () => undefined },
@@ -673,8 +674,8 @@ const hooks = () => {
   register(((name: string, ...rest: Any[]) => { got.set(`${name} ${rest.length > 1 ? rest[0].component ?? '' : ''}`.trim(), rest.at(-1)) }) as Any, {} as Any)
   return {
     run: ($: Any, args: string) => got.get('command.run')($, { command: 'view', args, ...typed }),
-    draw: ($: Any, offset = 0): Promise<Any> =>
-      got.get('ui.render Pane')($, { surface: 'terminal', component: 'Pane', requestId: 'file-viewer', props: { ...PROPS, scroll: { offset, bodyRows: 30 } } }),
+    draw: ($: Any, offset = 0, surface = 'terminal'): Promise<Any> =>
+      got.get('ui.render Pane')($, { surface, component: 'Pane', requestId: 'file-viewer', props: { ...PROPS, scroll: { offset, bodyRows: 30 } } }),
     scroll: async ($: Any, by: number, more: Any = {}): Promise<number | undefined> => {
       let passed: number | undefined
       const e = { component: 'Pane', requestId: 'file-viewer', by, offset: by, bodyRows: ROWS, contentRows: CONTENT, origin: { kind: 'person' }, ...more }
@@ -884,4 +885,423 @@ test('outside the terminal a table too big for one drawing stops, and says so', 
   expect(last).toBeGreaterThan(200)
   expect(textOf(await ui.find({ key: 'doc' }))).toContain(`… ${(5000 - last).toLocaleString('en-US')} more rows`)
   await ui.unmount()
+})
+
+// ---- find ----
+
+const type = ($: Any, text: string) => $.ui.input({ plugin: 'file-viewer', key: 'find-input', text, kind: 'change' })
+const enter = ($: Any, text: string) => $.ui.input({ plugin: 'file-viewer', key: 'find-input', text })
+const inverseIn = (node: Any): string[] => !node || typeof node === 'string' ? []
+  : node.type === 'Text' && node.props?.inverse ? [textOf(node)] : (node.children ?? []).flatMap(inverseIn)
+const inverse = async (ui: Any) => inverseIn(await ui.drawn())
+const count = async (ui: Any) => ((await ui.find({ key: 'findbar' })).children ?? []).filter((c: Any) => c.type === 'Text').map(textOf).join('').trim()
+const colsOn = async (ui: Any) => textOf(await ui.find({ key: 'cols' }))
+// People, some of whom live elsewhere: by row, from 1.
+const settled = (rows: number, cities: Record<number, string>) =>
+  `name,city,count\n${Array.from({ length: rows }, (_, k) => `P${k + 1},${cities[k + 1] ?? `City ${k + 1}`},${k * 10}\n`).join('')}`
+
+test('find counts the cells, and Enter walks them, each in the middle of the rows and inverse', async ($, on) => {
+  seat(on, { '/w/a.csv': settled(300, { 5: 'Needle A', 150: 'a needle B', 299: 'NEEDLE C' }) })
+  const ui = await open($, '/w/a.csv')
+  await key(ui, '/')
+  expect(await count(ui)).toBe('')
+  await type($, 'needle')
+  expect([await count(ui), await range(ui), await inverse(ui)]).toEqual(['3 cells', 'rows 1–21 of 300', []])
+  // The 150th of 300 is the 11th of 21. Near an end, the rows stop at it.
+  const stops = [['1/3', 'rows 1–21', 'Needle A'], ['2/3', 'rows 140–160', 'a needle B'], ['3/3', 'rows 280–300', 'NEEDLE C']] as const
+  const at = async (k: number) => {
+    const [n, rows, cell] = stops[k]!
+    expect([await count(ui), await range(ui), (await inverse(ui)).map(t => t.trimEnd())]).toEqual([`"needle" ${n}`, `${rows} of 300`, [cell]])
+  }
+  for (const k of [0, 1, 2, 0]) { await enter($, 'needle'); await at(k) }
+  await key(ui, 'p'); await at(2)
+  await key(ui, 'p'); await at(1)
+  await key(ui, 'n'); await at(2)
+  await ui.press({ key: 'find-next' }); await at(0)
+  await ui.press({ key: 'find-prev' }); await at(2)
+  // Scrolled away from, the next jump goes on from the same hit.
+  await scroll($, -250, { pointer: { column: 1, row: 1 }, bodyRows: 21, contentRows: 1024 })
+  await key(ui, 'p'); await at(1)
+  // Another text starts over, and the rows stay.
+  await type($, 'P150')
+  expect([await count(ui), await range(ui), await inverse(ui)]).toEqual(['1 cell', 'rows 140–160 of 300', []])
+  await type($, 'nowhere')
+  expect(await count(ui)).toBe('none')
+  for (const k of ['n', 'p']) await key(ui, k)
+  expect([await count(ui), await range(ui)]).toEqual(['none', 'rows 140–160 of 300'])
+  // From before the first, back is the last.
+  await type($, 'needle')
+  await key(ui, 'p'); await at(2)
+  // Closed, nothing is marked and n moves nothing.
+  await ui.press({ key: 'find-close' })
+  expect(await inverse(ui)).toEqual([])
+  const before = await range(ui)
+  await key(ui, 'n')
+  expect(await range(ui)).toBe(before)
+  await ui.unmount()
+})
+
+test('presses of n that come before the drawing each go one hit on', async ($, on) => {
+  seat(on, { '/w/a.csv': people(300) })
+  const ui = await open($, '/w/a.csv')
+  await key(ui, '/')
+  await type($, 'City ')
+  const twin = (await ui.findAll({ type: 'Button' })).find((b: Any) => b.props.hotkey === 'n')
+  await Promise.all(Array.from({ length: 4 }, () => ui.press({ key: twin.key })))
+  expect(await count(ui)).toBe('"City " 4/300')
+  await ui.unmount()
+})
+
+test('a hit in a column off screen moves the columns just enough to show it whole', async ($, on) => {
+  seat(on, { '/w/a.csv': grid(50, 11, (r, c) => (r === 30 && c === 9 ? 'target009' : `row${String(r).padStart(2, '0')}co${String(c).padStart(2, '0')}`)) })
+  const ui = await open($, '/w/a.csv')
+  await key(ui, '/')
+  await type($, 'target')
+  await key(ui, 'n')
+  expect([await colsOn(ui), await inverse(ui)]).toEqual(['‹ cols 7–10 of 11 ›', ['target009']])
+  await key(ui, '<')
+  expect(await colsOn(ui)).toBe('‹ cols 6–9 of 11 ›')
+  // Cut at the right edge is not on screen whole; left of the first one is not either.
+  await key(ui, 'n')
+  expect(await colsOn(ui)).toBe('‹ cols 7–10 of 11 ›')
+  for (let k = 0; k < 9; k++) await key(ui, '>')
+  await type($, 'row20co03')
+  await key(ui, 'n')
+  expect([await colsOn(ui), await inverse(ui)]).toEqual(['‹ cols 3–6 of 11 ›', ['row20co03']])
+  // On screen already, or in the first column, which always is: they stay.
+  for (const text of ['row40co04', 'row45co01']) {
+    await type($, text)
+    await key(ui, 'n')
+    expect([await colsOn(ui), await inverse(ui)]).toEqual(['‹ cols 3–6 of 11 ›', [text]])
+  }
+  await type($, 'row02co11')
+  await key(ui, 'n')
+  expect([await colsOn(ui), await inverse(ui)]).toEqual(['‹ cols 9–11 of 11 ›', ['row02co11']])
+  await ui.unmount()
+})
+
+test('a match in the part of a cell that is cut off is found, and the cell marked as drawn', async ($, on) => {
+  seat(on, { '/w/a.csv': `name,note\nA,short\nB,"${'word '.repeat(20)}hidden"` })
+  const ui = await open($, '/w/a.csv')
+  await key(ui, '/')
+  await type($, 'HIDDEN')
+  await enter($, 'HIDDEN')
+  expect([await count(ui), await inverse(ui)]).toEqual(['"HIDDEN" 1/1', [`${'word '.repeat(6)}w…`]])
+  await ui.unmount()
+})
+
+test('a match in the header moves the columns and not the rows', async ($, on) => {
+  const s = seat(on, { '/w/a.csv': grid(300, 11, (r, c) => `row${r}col${c}`).replace('c10,', 'Wanted,') })
+  const ui = await open($, '/w/a.csv')
+  await key(ui, '/')
+  await scroll($, 100, { pointer: { column: 1, row: 1 } })
+  const before = await range(ui)
+  expect(before).toContain('rows 101–')
+  await type($, 'wanted')
+  await key(ui, 'n')
+  expect([await count(ui), await range(ui), (await inverse(ui)).map(t => t.trim())]).toEqual(['"wanted" 1/1', before, ['Wanted']])
+  expect((await top(ui)).join()).toContain('Wanted')
+  // Marked or not, a click copies it.
+  await ui.press({ key: 'head:9' })
+  expect(s.copied).toEqual(['Wanted'])
+  await ui.unmount()
+})
+
+test('the keys of a table, typed into the find field, move nothing', async ($, on) => {
+  seat(on, { '/w': null, '/w/a.csv': grid(300, 11), '/w/b.csv': people(3) })
+  const ui = await open($, '/w/a.csv')
+  await key(ui, '>')
+  await scroll($, 5)
+  await key(ui, '/')
+  const now = async () => [await range(ui), await colsOn(ui), await label(ui, 'copy-path')]
+  const before = await now()
+  for (const text of ['<', '<>', '<>.', '<>.,', ',', '.', '>']) {
+    await type($, text)
+    expect(await now()).toEqual(before)
+  }
+  await ui.unmount()
+})
+
+test('raw view, and a file with an unclosed quote, find lines as before', async ($, on) => {
+  const s = seat(on, { '/w/a.csv': 'a,b\nx x,x\ny,x', '/w/open.csv': 'a,b\nx,x\n"x,x' })
+  const ui = await open($, '/w/a.csv')
+  await key(ui, '/')
+  await type($, 'x')
+  expect(await count(ui)).toBe('3 cells')
+  await key(ui, 'n')
+  await key(ui, 'n')
+  expect(await count(ui)).toBe('"x" 2/3')
+  await key(ui, 'r')
+  // A cell jumped to is no line jumped to, nor the other way round.
+  expect(await count(ui)).toBe('2 lines')
+  // The kit refuses the scroll to a line, which is tried a few times.
+  const next = async () => { const going = key(ui, 'n'); await later(20); await s.clock.advance(1000); await going }
+  await next()
+  expect([await count(ui), !!(await ui.find({ key: 'hit:1' }))]).toEqual(['"x" 1/2', true])
+  await key(ui, 'r')
+  expect(await count(ui)).toBe('"x" 2/3')
+  await view($, '/w/open.csv')
+  await type($, 'x')
+  expect(await count(ui)).toBe('2 lines')
+  await next()
+  expect(await ui.find({ key: 'hit:1' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('find in an empty table file finds none', async ($, on) => {
+  seat(on, { '/w/a.csv': '' })
+  const ui = await open($, '/w/a.csv')
+  await key(ui, '/')
+  await type($, 'x')
+  expect(await count(ui)).toBe('none')
+  for (const k of ['find-next', 'find-prev']) await ui.press({ key: k })
+  expect(await count(ui)).toBe('none')
+  await ui.unmount()
+})
+
+// An element of a drawing got from the hooks themselves, by key; and a press on it.
+const within = (node: Any, key: string): Any => !node || typeof node !== 'object' ? undefined
+  : node.props?.key === key ? node : (node.children ?? []).map((c: Any) => within(c, key)).find(Boolean)
+const press = (tree: Any, key: string) => within(tree, key).onPress({})
+
+test('the cells are searched once for a text, whatever is pressed or drawn after', async () => {
+  let mtimeMs = 1
+  const { $, value } = desk(async () => grid(500, 11))
+  $.fs.stat = async () => ({ kind: 'file', size: 3, mtimeMs, isLink: false })
+  const { draw, scroll: move } = hooks()
+  await openAt($, '/s/a.csv', {})
+  const before = searched.times
+  const searches = () => searched.times - before
+  await $.state.set({ key: 'finder' }, { shape: 'finder-1', value: { isOpen: true, query: 'c7', at: -1 } })
+  expect(textOf(await draw($))).toContain('501 cells')
+  expect(searches()).toBe(1)
+  for (let k = 0; k < 10; k++) await press(await draw($), 'key-find-next')
+  await move($, 5)
+  expect(textOf(await draw($))).toContain('"c7" 10/501')
+  expect([searches(), value('tableAt').mark]).toEqual([1, { row: 8, col: 6 }])
+  // New contents are searched anew, once.
+  mtimeMs = 2
+  for (let k = 0; k < 3; k++) await draw($)
+  expect(searches()).toBe(2)
+})
+
+test('a file that changes is searched again; the hit nearest the one before is current, and nothing moves', async ($, on) => {
+  const s = seat(on, { '/w/a.csv': settled(300, { 20: 'needle', 150: 'needle', 280: 'needle' }) })
+  const ui = await open($, '/w/a.csv')
+  let time = 1
+  const becomes = async (text: string) => { s.disk['/w/a.csv'] = text; s.times['/w/a.csv'] = ++time; await s.clock.advance(1500) }
+  await key(ui, '/')
+  await type($, 'needle')
+  await key(ui, 'n')
+  await key(ui, 'n')
+  expect([await count(ui), await range(ui)]).toEqual(['"needle" 2/3', 'rows 140–160 of 300'])
+  for (const [cities, says] of [
+    [{ 20: 'needle', 30: 'needle', 150: 'needle', 280: 'needle' }, '3/4'],
+    [{ 20: 'needle', 30: 'needle', 153: 'needle', 280: 'needle' }, '3/4'],
+    [{ 20: 'needle', 148: 'needle', 280: 'needle' }, '2/3'],
+    [{ 20: 'needle' }, '1/1'],
+  ] as const) {
+    await becomes(settled(300, cities))
+    expect([await count(ui), await range(ui)]).toEqual([`"needle" ${says}`, 'rows 140–160 of 300'])
+  }
+  await becomes(settled(300, {}))
+  expect([await count(ui), await range(ui), await inverse(ui)]).toEqual(['none', 'rows 140–160 of 300', []])
+  // The next jump goes on from the nearest.
+  await becomes(settled(300, { 10: 'needle', 152: 'needle', 290: 'needle' }))
+  expect([await count(ui), await inverse(ui)]).toEqual(['"needle" 2/3', ['needle  ']])
+  await key(ui, 'n')
+  expect([await count(ui), await range(ui)]).toEqual(['"needle" 3/3', 'rows 280–300 of 300'])
+  // Rows added at the end don't pull the table along.
+  await becomes(settled(500, { 10: 'needle', 152: 'needle', 290: 'needle' }))
+  expect(await range(ui)).toBe('rows 280–300 of 500')
+  await ui.unmount()
+})
+
+test('a marked cell shows in a drawing with too many cells for Buttons', async ($, on) => {
+  seat(on, { '/w/a.csv': grid(500, 100, (r, c) => (r === 200 && c === 50 ? 'q' : 'x')) })
+  const ui = await open($, '/w/a.csv', { bodyColumns: 620, scroll: { offset: 0, bodyRows: 107 } })
+  await key(ui, '/')
+  await type($, 'q')
+  await key(ui, 'n')
+  expect((await inverse(ui)).map(t => t.trim())).toEqual(['q'])
+  expect(weigh(await ui.drawn()).nodes).toBeLessThan(20_000)
+  await ui.unmount()
+})
+
+// ---- line jumps ----
+
+const flagged = async (ui: Any) => [...await top(ui), ...await body(ui)].filter(l => l.includes('▶'))
+
+test('a file opened at a line has that row in the middle, marked, and nothing shifts', async ($, on) => {
+  const s = seat(on, { '/w/a.csv': people(300), '/w/c.md': 'x' })
+  const ui = await open($, '/w/a.csv')
+  const plain = (await body(ui))[0]!
+  await view($, '/w/a.csv:151')
+  // Line 151 is row 150, the 12th of 23.
+  expect([await range(ui), await flagged(ui)]).toEqual(['rows 139–161 of 300', ['▶ P… │ City 150 │  1490']])
+  expect((await body(ui))[11]).toBe('▶ P… │ City 150 │  1490')
+  expect((await body(ui))[10]!.length).toBe(plain.length)
+  expect(s.reads.length).toBe(1)
+  // A click on it copies the cell alone.
+  await ui.press({ key: 'cell:149:0' })
+  expect(s.copied).toEqual(['P150'])
+  // The next scroll starts from there, and the mark stays with its row.
+  await scroll($, 1)
+  expect([await range(ui), (await body(ui))[10]]).toEqual(['rows 140–162 of 300', '▶ P… │ City 150 │  1490'])
+  // Rows added later don't move it, at the end either.
+  await view($, '/w/a.csv:301')
+  expect([await range(ui), (await flagged(ui)).length]).toEqual(['rows 278–300 of 300', 1])
+  s.disk['/w/a.csv'] = people(400)
+  s.times['/w/a.csv'] = 2
+  await s.clock.advance(1500)
+  expect(await range(ui)).toBe('rows 278–300 of 400')
+  // It goes when another page lands.
+  await view($, '/w/c.md')
+  await ui.press({ key: 'back' })
+  expect([await range(ui), await flagged(ui)]).toEqual(['rows 1–23 of 400', []])
+  expect(s.toasts).toEqual(['Copied: P150'])
+  await ui.unmount()
+})
+
+test('a jump lands on the row that holds the line: inside a cell, the header, or past the end', async ($, on) => {
+  const s = seat(on, { '/w/a.csv': 'long name,b\nfirst one,"one\ntwo\nthree"\nsecond one,x\n,blank', '/w/h.csv': 'a,b\n', '/w/e.csv': '' })
+  const ui = await open($, '/w/a.csv')
+  for (const [line, row] of [
+    [1, '▶ long na… │ b        '.trimEnd()], [2, '▶ first o… │'], [3, '▶ first o… │'], [4, '▶ first o… │'], [5, '▶ second … │'],
+    [6, '▶          │'], [99, '▶          │'],
+  ] as const) {
+    await view($, `/w/a.csv:${line}`)
+    expect([line, (await flagged(ui)).map(l => l.startsWith(row))]).toEqual([line, [true]])
+  }
+  // A file with no rows, or nothing at all, has nowhere else to go.
+  await view($, '/w/h.csv:9')
+  expect((await flagged(ui)).length).toBe(1)
+  await view($, '/w/e.csv:9')
+  expect((await body(ui)).join('')).toBe('This file is empty')
+  expect(s.toasts).toEqual([])
+  await ui.unmount()
+})
+
+test('a line past the part that was read shows the last row, and says so', async ($, on) => {
+  const s = seat(on, { '/w/a.csv': people(300) })
+  // The last row read may lack its end, so 299 are loaded: up to line 300.
+  s.sizes['/w/a.csv'] = 3 * 1024 * 1024
+  const ui = await open($, '/w/a.csv', { bodyColumns: 100 })
+  await view($, '/w/a.csv:250')
+  expect(s.toasts).toEqual([])
+  await view($, '/w/a.csv:5000')
+  expect(s.toasts).toEqual(['Line 5000 is past the part of this file that was read'])
+  expect(await range(ui)).toContain(`–${grouped((await body(ui)).filter(l => l.trim()).length + Number(/^rows (\d+)/.exec((await range(ui))!)![1]) - 1)} of `)
+  expect((await flagged(ui)).length).toBe(1)
+  await ui.unmount()
+})
+
+test('a jump waits for a table that loads slowly, and does not follow to a later page', async ($, on) => {
+  const s = seat(on, { '/w/b.csv': people(50), '/w/slow.csv': people(300), '/w/c.md': 'later' })
+  const ui = await open($, '/w/b.csv')
+  await ui.drawn()
+  const slowly = async (meanwhile?: string) => {
+    let go = () => {}
+    s.gates['/w/slow.csv'] = new Promise(done => { go = done })
+    s.times['/w/slow.csv'] = (s.times['/w/slow.csv'] ?? 1) + 1
+    const jump = view($, '/w/slow.csv:9999')
+    await later(20)
+    const next = meanwhile ? view($, meanwhile) : undefined
+    await later(20)
+    go()
+    await Promise.all([jump, next])
+  }
+  await slowly()
+  expect([await range(ui), (await flagged(ui)).length]).toEqual(['rows 278–300 of 300', 1])
+  // Another table, and the same file again.
+  for (const path of ['/w/b.csv', '/w/slow.csv']) {
+    await slowly(path)
+    expect([path, (await range(ui))!.split('–')[0], await flagged(ui)]).toEqual([path, 'rows 1', []])
+  }
+  await ui.unmount()
+})
+
+test('a jump overtaken by another page says nothing about its line', async () => {
+  for (const [k, next] of ['/t/b.md', undefined].entries()) {
+    let go = () => {}
+    const { $, asked } = desk(async path => {
+      if (path.endsWith('.csv')) await new Promise<void>(done => { go = done })
+      return people(50)
+    })
+    $.fs.stat = async () => ({ kind: 'file', size: 3 * 1024 * 1024, mtimeMs: 1, isLink: false })
+    const jump = openAt($, `/t/${k}.csv`, { line: 9999 })
+    await later(5)
+    if (next) await openAt($, next, {})
+    go()
+    await jump
+    expect(asked.filter(a => a.startsWith('toast'))).toEqual(next ? [] : ['toast Line 9999 is past the part of this file that was read'])
+  }
+})
+
+test('a jump to a line keeps to the columns, and find takes the mark over', async ($, on) => {
+  seat(on, { '/w/a.csv': grid(300, 11, (r, c) => `row${r}col${c}`) })
+  const ui = await open($, '/w/a.csv')
+  await key(ui, '>')
+  await view($, '/w/a.csv:100')
+  expect([(await colsOn(ui)).slice(0, 8), (await flagged(ui)).length]).toEqual(['‹ cols 2', 1])
+  await key(ui, '/')
+  await type($, 'row9col2')
+  // Looking for something is not a jump yet: the line stays marked, as in other files.
+  expect([await count(ui), (await flagged(ui)).length]).toEqual(['1 cell', 1])
+  await key(ui, 'n')
+  expect([await count(ui), (await flagged(ui)).length, (await inverse(ui)).map(t => t.trim())]).toEqual(['"row9col2" 1/1', 0, ['row9col2']])
+  await ui.unmount()
+})
+
+test('raw view opens at a line as before', async ($, on) => {
+  const s = seat(on, { '/w/a.csv': people(300) })
+  const ui = await open($, '/w/a.csv')
+  await ui.press({ key: 'raw' })
+  // The kit refuses the scroll, which is tried a few times.
+  const going = view($, '/w/a.csv:40')
+  await later(20)
+  await s.clock.advance(1000)
+  await going
+  expect(textOf((await ui.find({ key: 'r1' })).children[0])).toBe('▶ line 40')
+  await ui.unmount()
+})
+
+test('in the terminal no jump scrolls the engine to a key', async () => {
+  const { $, asked } = desk(async () => people(300))
+  const { draw } = hooks()
+  await openAt($, '/j/a.csv', { line: 200 })
+  expect(textOf(await draw($))).toContain('▶ ')
+  await later(5)
+  expect(asked.filter(a => /^scroll/.test(a) && !a.endsWith(' start'))).toEqual([])
+})
+
+// ---- find and line jumps outside the terminal ----
+
+test('outside the terminal a jump draws rows up to its own, then scrolls there', async () => {
+  const { $, asked, value } = desk(async () => settled(450, { 350: 'needle' }))
+  const { draw } = hooks()
+  await openAt($, '/v/a.csv', { line: 300 })
+  asked.length = 0
+  await draw($, 0, 'vscode')
+  await later(5)
+  // Row 299 takes 400 rows; asked for once, however often it is drawn.
+  expect([value('tableAt').shown, asked]).toEqual([400, ['scroll file-viewer row:298']])
+  const drawn = await draw($, 0, 'vscode')
+  await later(5)
+  expect([!!within(drawn, 'row:298'), asked.length]).toEqual([true, 1])
+  await $.state.set({ key: 'finder' }, { shape: 'finder-1', value: { isOpen: true, query: 'needle', at: -1 } })
+  const found = await draw($, 0, 'vscode')
+  await press(found, 'key-find-next')
+  expect(asked.at(-1)).toBe('scroll file-viewer row:349')
+  expect(inverseIn(await draw($, 0, 'vscode')).map(t => t.trim())).toEqual(['needle'])
+})
+
+test('outside the terminal a jump past what one drawing holds says so', async () => {
+  const { $, asked } = desk(async () => grid(5000, 12))
+  const { draw } = hooks()
+  await openAt($, '/v/b.csv', { line: 4000 })
+  asked.length = 0
+  await draw($, 0, 'mobile')
+  await later(5)
+  expect(asked).toEqual(['toast Row 3,999 is past what this pane can draw; the terminal shows it'])
 })

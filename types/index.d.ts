@@ -19,8 +19,10 @@ export type Goto = { path: string; line: number }
 export type Instruction = { path: string; kind: string; parent?: string; loadedChars: number }
 
 // Where a table (.csv, .tsv) stands: its first visible body row, its first scrolling column (from
-// 1: column 0 is pinned), the rows drawn outside the terminal, and the cell that is marked.
-export type TableAt = { path: string; row: number; col: number; shown: number; mark: { row: number; col: number } | null }
+// 1: column 0 is pinned), the rows drawn outside the terminal, and what is marked: a cell that find
+// jumped to, or with col -1 the whole row of a line jump; row -1 is the header. `isCentred`: `row`
+// belongs in the middle instead, until a drawing knows how many rows show.
+export type TableAt = { path: string; row: number; col: number; shown: number; mark: { row: number; col: number } | null; isCentred?: true }
 
 declare module 'claude-code' {
   interface PluginState {
