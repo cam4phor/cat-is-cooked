@@ -68,30 +68,31 @@ export const isUnder = (path: string, root: string): boolean =>
 
 // ---- cost ----
 
-const cp = (s: string) => Array.from(s).length
-const indentOf = (depth: number, width: number) => Math.min(depth * 2, Math.floor(width / 2))
-const sizeText = (n: number) => {
+// UTF-16 units: what the engine's limit on a drawing counts (an emoji is two).
+const units = (s: string) => s.length
+export const treeIndent = (depth: number, width: number) => Math.min(depth * 2, Math.floor(width / 2))
+export const sizeText = (n: number) => {
   if (n < 1024) return ` ${n} B`
   if (n < 1024 * 1024) return ` ${(n / 1024).toFixed(1)} KB`
   if (n < 1024 ** 3) return ` ${(n / 1024 ** 2).toFixed(1)} MB`
   return ` ${(n / 1024 ** 3).toFixed(1)} GB`
 }
-const moreText = (left: number) => `… ${left} more`
+export const moreText = (left: number) => `… ${left} more`
 
 /** The characters a row costs: indent + marker + name cut to width + size or count text + 8. */
 export const rowCost = (row: Row, width: number): number => {
-  const ind = indentOf(row.depth, width)
+  const ind = treeIndent(row.depth, width)
   switch (row.type) {
-    case 'note': return ind + cp(row.text) + 8
-    case 'more': return ind + cp(moreText(row.left)) + 8
-    case 'dir': return ind + 2 + Math.min(cp(row.name), width) + (row.isLink ? 2 : 0) + (row.count === undefined ? 0 : ` ${row.count}`.length) + 8
-    case 'file': return ind + 2 + Math.min(cp(row.name), width) + (row.isLink ? 2 : 0) + sizeText(row.size).length + 8
-    case 'dead': return ind + 2 + Math.min(cp(row.name), width) + (row.why ? row.why.length + 1 : 0) + 8
+    case 'note': return ind + units(row.text) + 8
+    case 'more': return ind + units(moreText(row.left)) + 8
+    case 'dir': return ind + 2 + Math.min(units(row.name), width) + (row.isLink ? 2 : 0) + (row.count === undefined ? 0 : ` ${row.count}`.length) + 8
+    case 'file': return ind + 2 + Math.min(units(row.name), width) + (row.isLink ? 2 : 0) + sizeText(row.size).length + 8
+    case 'dead': return ind + 2 + Math.min(units(row.name), width) + (row.why ? row.why.length + 1 : 0) + 8
   }
 }
 // Upper bounds for rows we must reserve room for before seeing them.
-const rowMax = (depth: number, width: number) => indentOf(depth, width) + 2 + width + 2 + 14 + 8
-const noteMax = (depth: number, width: number) => indentOf(depth, width) + cp(FOLD) + 8
+const rowMax = (depth: number, width: number) => treeIndent(depth, width) + 2 + width + 2 + 14 + 8
+const noteMax = (depth: number, width: number) => treeIndent(depth, width) + units(FOLD) + 8
 
 // ---- building ----
 
