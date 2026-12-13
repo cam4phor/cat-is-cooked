@@ -859,8 +859,8 @@ export const cutLeft = (text: string, width: number) =>
 
 // This build's version (bump it with .claude-plugin/plugin.json's; checked at release), and
 // the one-line note the first session after an update shows.
-export const VERSION = '0.11.0'
-export const WHATS_NEW = 'Mermaid diagrams draw in the pane (◇ diagram / ‹› code), in Markdown and .mmd files'
+export const VERSION = '0.12.0'
+export const WHATS_NEW = '/view a folder for its tree; . and , step through its files, - goes back up'
 const SEEN_VERSION_KEY = 'seenVersion'
 
 // Everything the viewer does, for /view --help: the pane's own list, without its emphasis.
@@ -868,6 +868,7 @@ const helpText = () => [
   `Version ${VERSION}. /view <path> shows a file beside the chat.`,
   '',
   '/view <path>[:line|#heading]  open a file (at a line or heading)',
+  '/view <folder>                browse a folder as a tree',
   '/view                         reopen the last file',
   '/view --reply                 Claude\'s latest reply in the pane',
   '/view --memory                the instruction files this session loaded',
@@ -884,6 +885,7 @@ const helpText = () => [
 ].join('\n')
 
 const KEYS = [
+  '- folders: `/view <folder>` shows a tree (click or Enter opens); **.** next file, **,** previous, **-** up to the tree, **h** hidden files, **/** filter by name',
   '- **❝** shows Claude\'s latest reply here (‹ › for earlier ones, ⧉ md copies it as Markdown); it also opens by itself when Claude asks you a question',
   '- a click on a paragraph, list item or quote copies it as plain text (code blocks, tables and headings keep their own buttons); turn **Click to copy** off in the plugin\'s settings and the **⧉ text** buttons come back (a section or a reply as plain text)',
   '- Mermaid: ◇ diagram / ‹› code under each diagram; .mmd files draw, r shows the code',
