@@ -98,6 +98,16 @@ export const isUnder = (path: string, root: string): boolean =>
 // The name of the entry of `folder` that `path`, somewhere under it, is or is in.
 const nameTowards = (folder: string, path: string): string => path.slice(folder === '/' ? 1 : folder.length + 1).split('/')[0] ?? ''
 
+const folded = (name: string): string => name.normalize('NFC').toLowerCase()
+/** How a folder spells `name`: a disk may ignore case, and compose accents another way. The
+ *  exact name wins; else the one entry that differs only so; else `name` as it came. */
+export const nameOnDisk = (entries: Entry[], name: string): string => {
+  if (entries.some(e => e.name === name)) return name
+  const wanted = folded(name)
+  const alike = entries.filter(e => folded(e.name) === wanted)
+  return alike.length === 1 ? alike[0]!.name : name
+}
+
 // ---- cost ----
 
 // UTF-16 units: what the engine's limit on a drawing counts (an emoji is two).

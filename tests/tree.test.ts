@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import {
-  buildTree, firstMatch, isHiddenName, isUnder, joinPath, MAX_CHARS, MAX_ROWS, parentOf, prepare, rowCost, sortEntries, stepFile,
+  buildTree, firstMatch, isHiddenName, isUnder, joinPath, MAX_CHARS, MAX_ROWS, nameOnDisk, parentOf, prepare, rowCost, sortEntries, stepFile,
   type Entry, type Listing, type Row, type TreeState,
 } from '../hooks/tree'
 
@@ -199,6 +199,21 @@ test('stepFile', () => {
   expect(stepFile(es, 'b.md', -1, o)).toBe('a.md')
   expect(stepFile(es, '.env', 1, o)).toBe('a.md')
   expect(stepFile(es, 'b.png', 1, o)).toBe('c.md')
+})
+
+test('nameOnDisk', () => {
+  const es = [f('README.md'), f('e\u0301te.md'), d('Src'), f('a.md'), f('A.md')]
+  expect(nameOnDisk(es, 'README.md')).toBe('README.md')
+  expect(nameOnDisk(es, 'readme.MD')).toBe('README.md')
+  expect(nameOnDisk(es, '\u00c9te.md')).toBe('e\u0301te.md')
+  expect(nameOnDisk(es, 'src')).toBe('Src')
+  // The exact name wins; of two that would do, neither.
+  expect(nameOnDisk(es, 'a.md')).toBe('a.md')
+  expect(nameOnDisk(es, 'A.md')).toBe('A.md')
+  expect(nameOnDisk(es, 'a.MD')).toBe('a.MD')
+  // Gone, or an empty folder: the name as it was.
+  expect(nameOnDisk(es, 'gone.md')).toBe('gone.md')
+  expect(nameOnDisk([], 'a.md')).toBe('a.md')
 })
 
 // Entries that count how often a name is read: what a drawing does, without a clock.

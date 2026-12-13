@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
-import { cutCells, goUp, listFolder, showFolder, step, stepInFolder } from '../hooks/register'
+import { cutCells, goUp, listFolder, openAt, register, showFolder, step, stepInFolder } from '../hooks/register'
 
 const PANE = {
   plugin: 'file-viewer', component: 'Pane', requestId: 'file-viewer',
@@ -1216,7 +1216,7 @@ test('a file reached by . , [ or ] starts at its top; a tree keeps its row in th
     [() => stepInFolder($, -1), '/y/a.md', ['open a.md', 'scroll to the top']],
     [() => goUp($), '/y', ['open y', 'scroll t:/y/a.md center']],
     [() => step($, 'back'), '/y/a.md', ['open a.md', 'scroll to the top']],
-    [() => step($, 'forward'), '/y', ['open y']],
+    [() => step($, 'forward'), '/y', ['open y', 'scroll t:/y/a.md center']],
   ]
   await $.state.set({ key: 'viewed' }, { shape: 'viewed-1', value: { path: '/y/a.md', mtimeMs: 1 } })
   for (const [go, path, wanted] of ways) {
@@ -1518,3 +1518,174 @@ for (const [what, name] of [['long', 'a-rather-long-file-name-that-takes-its-who
     await ui.unmount()
   })
 }
+
+// ---- where a tree opens ----
+
+// The `/view` command on a desk, whose scrolls are heard (the kit refuses them).
+const viewOn = ($: Any, args: string): Promise<{ text: string }> => {
+  let run: Any
+  register(((name: string, ...rest: Any[]) => { if (name === 'command.run') run = rest.at(-1) }) as Any, {} as Any)
+  return run($, { command: 'view', args, ...typed })
+}
+
+test('/view <folder> starts the tree at its top; /view <file> asks for no scroll', async () => {
+  const { $, asked, value } = desk({ '/ta': null, '/ta/a.md': 'a', '/ta/src': null })
+  for (const [args, path, wanted] of [
+    ['/ta/a.md', '/ta/a.md', ['open a.md']],
+    ['/ta', '/ta', ['open ta', 'scroll to the top']],
+    ['/ta/src/', '/ta/src', ['open src', 'scroll to the top']],
+  ] as const) {
+    asked.length = 0
+    await viewOn($, args)
+    await later(5)
+    expect([value('viewed').path, asked]).toEqual([path, wanted])
+  }
+  // Reopening the folder on screen leaves it where it is.
+  asked.length = 0
+  await viewOn($, '')
+  await later(5)
+  expect(asked).toEqual(['open src'])
+})
+
+// Bookmarks, the touched files and links in a document all open through openAt.
+test('a folder opened by a bookmark or a link starts at its top; a file there asks for no scroll', async () => {
+  const { $, asked } = desk({ '/tb': null, '/tb/a.md': 'a' })
+  for (const [path, where, wanted] of [
+    ['/tb/a.md', {}, ['open a.md']],
+    ['/tb', {}, ['open tb', 'scroll to the top']],
+    ['/tb', { anchor: 'x' }, ['open tb', 'scroll to the top']],
+  ] as const) {
+    asked.length = 0
+    expect(await openAt($, path, where)).toBeUndefined()
+    await later(5)
+    expect(asked).toEqual(wanted)
+  }
+})
+
+test('[ and ] to a tree bring its highlighted row into view, or its top when no row is', async () => {
+  const { $, asked, value } = desk({ '/tc': null, '/tc/src': null, '/tc/src/x.ts': 'x', '/tc/a.md': 'a' })
+  const X = '/tc/src/x.ts'
+  for (const [state, wanted] of [
+    [{ open: ['/tc/src'], at: X }, 'scroll t:/tc/src/x.ts center'],
+    [{ open: [], at: '/tc/a.md' }, 'scroll t:/tc/a.md center'],
+    [{ open: [], at: '' }, 'scroll to the top'],
+    [{ open: [], at: '/tc' }, 'scroll to the top'],
+    // Its folder was closed since: there is no such row.
+    [{ open: [], at: X }, 'scroll to the top'],
+  ] as const) {
+    for (const way of ['back', 'forward'] as const) {
+      await $.state.set({ key: 'viewed' }, { shape: 'viewed-1', value: { path: '/tc/a.md', mtimeMs: 1 } })
+      await $.state.set({ key: 'trail' }, { shape: 'trail-1', value: { back: [], forward: [], [way]: ['/tc'] } })
+      await $.state.set({ key: 'trees' }, { shape: 'trees-1', value: { showHidden: false, last: '/tc', roots: { '/tc': { more: {}, ...state } } } })
+      asked.length = 0
+      await step($, way)
+      await later(5)
+      expect([value('viewed').path, asked]).toEqual(['/tc', ['open tc', wanted]])
+    }
+  }
+  // ❝ asks for none, from a tree as from a file.
+  await $.state.set({ key: 'viewed' }, { shape: 'viewed-1', value: { path: 'claude:reply', mtimeMs: 0 } })
+  await $.state.set({ key: 'trail' }, { shape: 'trail-1', value: { back: ['/tc'], forward: [] } })
+  asked.length = 0
+  await step($, 'back', {}, false)
+  await later(5)
+  expect(asked).toEqual(['open tc'])
+})
+
+test('a page that lands while a tree opens is not scrolled for it', async () => {
+  const { $, asked, value, hold } = desk({ '/td': null, '/td/a.md': 'a', '/te': null })
+  const ways: [string, () => Promise<unknown>][] = [
+    ['/view', () => viewOn($, '/td')], ['a bookmark', () => openAt($, '/td', {})], ['[', () => step($, 'back')],
+  ]
+  for (const at of ['', '/td/a.md']) {
+    for (const [name, go] of ways) {
+      await $.state.set({ key: 'viewed' }, { shape: 'viewed-1', value: { path: '/td/a.md', mtimeMs: 1 } })
+      await $.state.set({ key: 'trail' }, { shape: 'trail-1', value: { back: ['/td'], forward: [] } })
+      await $.state.set({ key: 'trees' }, { shape: 'trees-1', value: { showHidden: false, last: '/td', roots: { '/td': { open: [], more: {}, at } } } })
+      asked.length = 0
+      const release = hold('open td')
+      const slow = go()
+      await later(10)
+      await showFolder($, '/te')
+      await release()
+      await slow
+      await later(5)
+      expect([name, value('viewed').path, asked]).toEqual([name, '/te', ['open td']])
+    }
+  }
+})
+
+// ---- names spelled otherwise than on the disk ----
+
+// A disk that ignores case and how accents are composed, as macOS's does. It lists its own spelling.
+const mac = (disk: Disk): Disk => {
+  const fold = (name: string) => name.normalize('NFC').toLowerCase()
+  const own = (k: string | symbol) => Object.keys(disk).find(name => fold(name) === fold(String(k))) ?? String(k)
+  return new Proxy(disk, { get: (d, k) => d[own(k)], has: (d, k) => own(k) in d })
+}
+
+test('a file typed in another case steps from its own place, and - makes its row bold', async ($, on) => {
+  const s = seat(on, mac({ '/w': null, '/w/a.md': 'text of a', '/w/README.md': 'the readme', '/w/z.md': 'text of z' }))
+  const ui = await open($, s, '/w/readme.md')
+  expect(await doc(ui)).toContain('the readme')
+  await key(ui, '.')
+  expect(await pathOn(ui)).toBe('/w/z.md')
+  await view($, '/w/readme.md')
+  await key(ui, ',')
+  expect(await pathOn(ui)).toBe('/w/a.md')
+  await view($, '/w/readme.md')
+  await up(ui, s)
+  expect([await pathOn(ui), await rows(ui), await isBold(ui, /README/)]).toEqual(['/w/', ['  a.md', '  README.md', '  z.md'], true])
+  // At an end of the folder, it says so.
+  await view($, '/w/Z.MD')
+  await key(ui, '.')
+  expect([await pathOn(ui), s.toasts]).toEqual(['/w/Z.MD', ['Last file in this folder']])
+  await ui.unmount()
+})
+
+test('an accent composed the other way is the same name', async ($, on) => {
+  const s = seat(on, mac({ '/w': null, '/w/e\u0301te.md': 'summer', '/w/z.md': 'text of z' }))
+  const ui = await open($, s, '/w/\u00e9te.md')
+  await key(ui, '.')
+  expect([await pathOn(ui), s.toasts]).toEqual(['/w/z.md', []])
+  await view($, '/w/\u00e9te.md')
+  await up(ui, s)
+  expect(await isBold(ui, /te\.md/)).toBe(true)
+  await ui.unmount()
+})
+
+test('- scrolls to the row as the disk spells it', async () => {
+  const { $, asked, value } = desk(mac({ '/tf': null, '/tf/src': null, '/tf/src/Notes.md': 'n' }))
+  await showFolder($, '/tf')
+  await $.state.set({ key: 'viewed' }, { shape: 'viewed-1', value: { path: '/tf/src/NOTES.md', mtimeMs: 1 } })
+  await goUp($)
+  expect([value('viewed').path, value('trees').roots['/tf'].at, asked])
+    .toEqual(['/tf', '/tf/src/Notes.md', ['open tf', 'scroll t:/tf/src/Notes.md center']])
+})
+
+test('where a.md and A.md are two files, each is itself', async ($, on) => {
+  const s = seat(on, { '/w': null, '/w/A.md': 'big', '/w/a.md': 'small' })
+  const ui = await open($, s, '/w/A.md')
+  await key(ui, '.')
+  expect(await pathOn(ui)).toBe('/w/a.md')
+  await up(ui, s)
+  expect([await isBold(ui, /a\.md/), await isBold(ui, /A\.md/)]).toEqual([true, false])
+  await view($, '/w/a.md')
+  await key(ui, ',')
+  expect(await pathOn(ui)).toBe('/w/A.md')
+  await ui.unmount()
+})
+
+test('the footer says nothing of hidden entries while a filter is on', async ($, on) => {
+  const s = seat(on, W())
+  const ui = await open($, s)
+  const footer = async () => (await ui.find({ key: 'footer' }))?.text
+  await key(ui, '/')
+  // An empty filter hides nothing more than no filter.
+  expect(await footer()).toBe('1 folders · 1 files shown · 1 hidden')
+  await type($, 'e', 'change')
+  expect(await footer()).toBe('0 folders · 1 files shown')
+  await ui.press({ key: 'find-close' })
+  expect(await footer()).toBe('1 folders · 1 files shown · 1 hidden')
+  await ui.unmount()
+})

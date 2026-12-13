@@ -4,7 +4,7 @@ import type { EngineInterface, Register, RenderChildren, RenderSurface } from 'c
 import type { Viewed, Touched, Finder, Seen, ReplyAt, Goto, Instruction, Trees } from '../types'
 import { SESSIONS, isSessionId, metaFrom, sessionRows, sessionsBanner, DEFAULT_PERIOD, type SessionMeta } from './sessions'
 import { CACHE_CHARS, drawMermaid, isCached, setCacheLimit, kindOf, mermaidKey, isMermaidPath, type Drawn } from './mermaid'
-import { buildTree, firstMatch, isUnder, joinPath, moreText, parentOf, prepare, reachable, REFUSED, sizeText, SLOW, stepFile, treeIndent, type Entry, type Listing, type Row, type TreeState } from './tree'
+import { buildTree, firstMatch, isUnder, joinPath, moreText, nameOnDisk, parentOf, prepare, reachable, REFUSED, sizeText, SLOW, stepFile, treeIndent, type Entry, type Listing, type Row, type TreeState } from './tree'
 import { parseLines, walkBack, historyMarkdown, compactHeading, dayOf, hhmm, type Turn, type Lineage } from './transcript'
 
 const PANE = 'file-viewer'
@@ -1109,7 +1109,11 @@ export const step = ($: EngineInterface, way: 'back' | 'forward', seat: Seat = {
     })
     if (!isLanded || landingFor !== request) return
     await openPane($, target, seat)
-    if (fromTop && !isDir && !isPage(target)) toTop($, request)
+    if (!fromTop || isPage(target)) return
+    if (!isDir) return toTop($, request)
+    const row = rowAt(target, (await read($, trees)).roots[target])
+    if (row) scrollTo($, { key: `t:${row}` }, 'center', request).catch(() => {})
+    else treeToTop($, request)
     return
   }
   // Nowhere to go: what is gone leaves the trail.
@@ -1126,7 +1130,7 @@ export const stepInFolder = ($: EngineInterface, way: 1 | -1, seat: Seat = {}): 
   const { status, entries } = await listFolder($, dir)
   if (status !== 'ok') return say(status === 'slow' ? SLOW : REFUSED)
   const { showHidden } = await read($, trees)
-  let name: string | undefined = nameOf(path)
+  let name: string | undefined = nameOnDisk(entries, nameOf(path))
   while ((name = stepFile(entries, name, way, { showHidden, skip: n => BINARY_EXT.test(n) })) !== undefined) {
     const target = joinPath(dir, name)
     const st = await inTime($, $.fs.stat(target).catch(() => null))
@@ -1174,7 +1178,8 @@ export async function goUp($: EngineInterface, seat: Seat = {}): Promise<void> {
     // Not shown, or something else was opened while its folders were listed.
     if (landingFor !== request) return
     await openPane($, root, seat)
-    from = { path, request }
+    // The row as the tree has it: the folder may spell the name otherwise.
+    from = { path: (await read($, trees)).roots[root]?.at ?? path, request }
   })
   // After its turn, so that a scroll that has to wait holds up no press.
   if (from) await scrollTo($, { key: `t:${from.path}` }, 'center', from.request)
@@ -1215,6 +1220,10 @@ const expandedIn = (root: string, state: TreeState | undefined): string[] => {
   const isDrawn = (dir: string): boolean => dir === root || (isUnder(dir, root) && open.has(dir) && isDrawn(parentOf(dir)))
   return [root, ...[...open].filter(dir => dir !== root && isDrawn(dir))]
 }
+
+// The highlighted entry of a tree, where its row is drawn: not in a folder closed since.
+const rowAt = (root: string, state: TreeState | undefined): string | undefined =>
+  state && isUnder(state.at, root) && expandedIn(root, state).includes(parentOf(state.at)) ? state.at : undefined
 
 // Change one tree's state. It becomes the newest; the oldest past TREES_KEPT go.
 async function editTree($: EngineInterface, root: string, change: (state: TreeState) => TreeState, isShown = false, isMine: IsMine = () => true): Promise<void> {
@@ -1344,6 +1353,10 @@ export async function showFolder($: EngineInterface, root: string, at?: string, 
     return held?.status !== 'ok' || (next !== undefined && !held.entries.some(e => e.name === nameOf(next)))
   })
   await Promise.all(needed.map(dir => listFolder($, dir)))
+  if (at !== undefined && isUnder(at, root)) {
+    const row = joinPath(parentOf(at), nameOnDisk(listings.get(parentOf(at))?.entries ?? [], nameOf(at)))
+    if (row !== at) await editTree($, root, t => ({ ...t, at: row }), false, () => request === requests)
+  }
   return request === requests ? show($, root, request, true) : undefined
 }
 
@@ -1449,6 +1462,11 @@ async function scrollTo($: EngineInterface, to: 'start' | { key: string }, block
 // The pane keeps its scroll position from one file to the next: a file just opened starts at
 // its top. Not waited for, so that the next press is not held up.
 const toTop = ($: EngineInterface, request: number): void => { scrollTo($, 'start', 'start', request).catch(() => {}) }
+// So does a tree with no row to show. Asked for once: a pane always has a top, unlike a row
+// still to be drawn, so a refusal means the person has scrolled since, or sees no pane.
+const treeToTop = ($: EngineInterface, request: number): void => {
+  if (landingFor === request) $.ui.scroll({ to: 'start', in: PANE, block: 'start' }).catch(() => {})
+}
 
 // The replies, read once per finished turn.
 let replyCache: { tick: number; list: { uuid: string; text: string }[] } | undefined
@@ -1473,7 +1491,7 @@ async function openReply($: EngineInterface, uuid: string, focus = false): Promi
 // Open a file at a line or heading: the line is marked and brought into view.
 // `seat` false where the caller opens the pane itself. `fromTop`: without a line or heading, a
 // file is scrolled to its top.
-async function openAt($: EngineInterface, path: string, where: { line?: number; anchor?: string }, seat: Seat | false = {}, fromTop = false): Promise<string | undefined> {
+export async function openAt($: EngineInterface, path: string, where: { line?: number; anchor?: string }, seat: Seat | false = {}, fromTop = false): Promise<string | undefined> {
   await update($, overlays, o => ({ ...o, list: false }))
   const request = ++requests
   const failed = await show($, path, request)
@@ -1481,8 +1499,11 @@ async function openAt($: EngineInterface, path: string, where: { line?: number; 
   // Overtaken by a newer opening, which has the pane now.
   if (!(await isOnScreen($, path))) return undefined
   if (seat) await openPane($, path, seat)
-  // A folder has no lines or headings to land on.
-  if ((await read($, viewed)).kind === 'dir') return undefined
+  // A folder has no lines or headings to land on: its tree starts at its top.
+  if ((await read($, viewed)).kind === 'dir') {
+    treeToTop($, request)
+    return undefined
+  }
   if (fromTop && where.line === undefined && !where.anchor) toTop($, request)
   const bodyOf = () => (isHistoryPage(path) ? Promise.resolve(pageBody(path)) : readBody($, path).then(r => r.body, () => ''))
   let line = where.line !== undefined ? where.line - 1 : undefined
@@ -2201,12 +2222,16 @@ export const register: Register = (on, options) => {
     if (where.path !== path && !(await exists(path)) && (await exists(where.path))) path = where.path
     else { where.line = undefined; where.anchor = undefined }
     await loadBookmarks($)
-    const failed = await show($, path)
+    const request = ++requests
+    const failed = await show($, path, request)
     if (failed) return { text: failed }
     if (!(await isOnScreen($, path))) return { text: `Something else was opened before ${showPath(path)} could be shown.` }
     // A folder has no lines or headings.
-    if ((await read($, viewed)).kind === 'dir') { where.line = undefined; where.anchor = undefined }
+    const isFolder = (await read($, viewed)).kind === 'dir'
+    if (isFolder) { where.line = undefined; where.anchor = undefined }
     const opened = await $.ui.open({ id: PANE, title: titleOf(path) })
+    // Its tree starts at its top. With no path typed it is the one on screen, and stays put.
+    if (isFolder && asked) treeToTop($, request)
     if ((where.line !== undefined || where.anchor) && (await isOnScreen($, path))) {
       const missed = await openAt($, path, where, false)
       if (missed) return { text: missed }
@@ -2523,7 +2548,7 @@ export const register: Register = (on, options) => {
             {isFiltered && tree.rows.length === 0 ? <Text dimColor>no names match</Text> : tree.rows.map(drawRow)}
           </Box>
           <Box key="footer" flexDirection="column">
-            <Text dimColor>{`${tree.folders} folders · ${tree.files} files shown · ${tree.hidden} hidden`}</Text>
+            <Text dimColor>{`${tree.folders} folders · ${tree.files} files shown${isFiltered ? '' : ` · ${tree.hidden} hidden`}`}</Text>
           </Box>
           <Box display="none">
             {sharedKeys}
