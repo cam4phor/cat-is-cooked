@@ -69,8 +69,11 @@ const open = async ($: Any, path: string, props: Any = {}, surface = 'terminal')
 const textOf = (node: Any): string =>
   typeof node === 'string' ? node : !node ? '' : node.props?.label ?? (node.children ?? []).map(textOf).join('')
 const linesIn = async (ui: Any, key: string): Promise<string[]> => ((await ui.find({ key }))?.children ?? []).map(textOf)
+// The blank Box under the rows, which tells Home and End from summed presses.
+const isTall = (node: Any) => node?.type === 'Box' && node.props?.height === 1000 && node.props?.flexShrink === 0
+const hasTall = async (ui: Any) => isTall((await ui.find({ key: 'doc' }))?.children?.at(-1))
 // The lines of the scrolling Box (the spare ones too), of what is above it, and of the footer.
-const body = (ui: Any) => linesIn(ui, 'doc')
+const body = async (ui: Any): Promise<string[]> => ((await ui.find({ key: 'doc' }))?.children ?? []).filter((c: Any) => !isTall(c)).map(textOf)
 const top = (ui: Any) => linesIn(ui, 'table-head')
 const foot = async (ui: Any) => (await linesIn(ui, 'footer')).map(l => l.trimEnd())
 const range = async (ui: Any) => (await foot(ui))[0]
@@ -81,10 +84,12 @@ const key = async (ui: Any, hotkey: string) => {
   if (!twin) throw new Error(`no button has the hotkey ${hotkey}`)
   await ui.press({ key: twin.key })
 }
-// The person moving the engine's window; 23 lines are what a 30-line pane leaves the rows.
+// The person moving the engine's window; 23 lines are what a 30-line pane leaves the rows, with
+// 3 spare ones and the blank Box under them.
 const ROWS = 23
+const CONTENT = ROWS + 3 + 1000
 const scroll = ($: Any, by: number, more: Any = {}) =>
-  $.ui.scroll({ component: 'Pane', requestId: 'file-viewer', by, offset: Math.max(0, Math.min(3, by)), bodyRows: ROWS, contentRows: ROWS + 3, origin: { kind: 'person' }, ...more })
+  $.ui.scroll({ component: 'Pane', requestId: 'file-viewer', by, offset: Math.max(0, Math.min(3, by)), bodyRows: ROWS, contentRows: CONTENT, origin: { kind: 'person' }, ...more })
 const later = (ms: number) => new Promise(r => (globalThis as Any).setTimeout(() => r(undefined), ms))
 
 // Every string a drawing shows, and every element and string in it, as the engine counts them.
@@ -119,7 +124,7 @@ test('a CSV file draws its header, a rule and its rows in lined-up columns', asy
   ])
   // Blank lines after the last row, 3 of them past what shows: the arrow keys need them.
   expect(rows.slice(3).every(l => l.trim() === '')).toBe(true)
-  expect(rows.length).toBe(ROWS + 3)
+  expect([rows.length, await hasTall(ui)]).toEqual([ROWS + 3, true])
   expect(await foot(ui)).toEqual(['rows 1–3 of 3', `${s.disk['/w/a.csv']!.length} B · modified ${(await foot(ui))[1]!.split('modified ')[1]}`])
   expect((await foot(ui))[1]).not.toContain('characters')
   // The footer's first line covers the engine's counter from edge to edge.
@@ -195,7 +200,7 @@ test('cells full of accents, or more cells than a drawing holds, stay inside the
 test('the wheel, the arrows, the page keys, Home and End move the rows, and the engine stays at 0', async ($, on) => {
   const s = seat(on, { '/w/a.csv': people(1000) })
   const ui = await open($, '/w/a.csv')
-  const END = ROWS + 3
+  const END = CONTENT
   for (const [by, first] of [
     [1, 2], [5, 7], [-2, 5], [ROWS, 28], [-ROWS, 5], [-9, 1], [-1, 1],
     [END, 978], [1, 978], [ROWS, 978], [-1, 977], [-END, 1], [-END, 1],
@@ -211,8 +216,26 @@ test('the wheel, the arrows, the page keys, Home and End move the rows, and the 
   expect((await body(ui))[ROWS - 1]).toMatch(/ 9990$/)
   // Wheel ticks that came together, however many, are no Home or End.
   await scroll($, -END)
-  await scroll($, 60, { pointer: { column: 3, row: 9 } })
-  expect(await range(ui)).toBe('rows 61–83 of 1,000')
+  await scroll($, 600, { pointer: { column: 3, row: 9 } })
+  expect(await range(ui)).toBe('rows 601–623 of 1,000')
+  await ui.unmount()
+})
+
+// What a real terminal sent for presses that came quicker than they were answered.
+test('quick presses the engine summed add up, and Home and End among them still reach the ends', async ($, on) => {
+  seat(on, { '/w/a.csv': people(1001) })
+  const ui = await open($, '/w/a.csv', { scroll: { offset: 0, bodyRows: 45 } })
+  // The engine counts the rows of the Box as drawn.
+  const press = async (by: number) => scroll($, by, { bodyRows: 38, contentRows: (await body(ui)).length + (await hasTall(ui) ? 1000 : 0) })
+  for (const [what, sums, first] of [
+    ['five Page Downs', [38, 152], 191], ['forty Downs', [1, 39], 41], ['Down three times, then End', [1, 1046], 964],
+    ['End, then Up twice', [1044, -2], 962], ['End', [1044], 964], ['Up twice and End in one', [1039], 964],
+  ] as const) {
+    await press(-1044)
+    expect([what, await range(ui)]).toEqual([what, 'rows 1–38 of 1,001'])
+    for (const by of sums) await press(by)
+    expect([what, (await range(ui))!.split('–')[0]]).toEqual([what, `rows ${first}`])
+  }
   await ui.unmount()
 })
 
@@ -220,15 +243,14 @@ test('the rows on screen are counted as the engine does, once it has said', asyn
   seat(on, { '/w/a.csv': people(100) })
   const ui = await open($, '/w/a.csv')
   // Fewer fit than was worked out: End still brings the last row, and the footer follows.
-  const fits = { bodyRows: 20, contentRows: 26 }
-  await scroll($, 26, fits)
+  await scroll($, CONTENT, { bodyRows: 20 })
   expect(await range(ui)).toBe('rows 81–100 of 100')
-  expect((await body(ui))[19]).toContain('P100')
+  expect((await body(ui))[19]).toContain('P100 ')
   expect((await body(ui)).length).toBe(23)
   // At the top nothing moves, yet the footer still has the right count.
-  await scroll($, -23, { bodyRows: 20, contentRows: 23 })
+  await scroll($, -1023, { bodyRows: 20, contentRows: 1023 })
   expect(await range(ui)).toBe('rows 1–20 of 100')
-  await scroll($, -1, { bodyRows: 18, contentRows: 23 })
+  await scroll($, -1, { bodyRows: 18, contentRows: 1023 })
   expect(await range(ui)).toBe('rows 1–18 of 100')
   await ui.unmount()
 })
@@ -268,8 +290,9 @@ test("every other page's scroll goes on as it came", async ($, on) => {
   })
   const ui = await open($, '/w/plain.csv')
   await scroll($, 5)
-  const passes = async () => {
-    const sent = { component: 'Pane', requestId: 'file-viewer', by: 7, offset: 9, bodyRows: 20, contentRows: 90, origin: { kind: 'person' } }
+  // As long as a table's own page is, so that its length alone doesn't tell them apart.
+  const passes = async (requestId = 'file-viewer') => {
+    const sent = { component: 'Pane', requestId, by: 7, offset: 9, bodyRows: 20, contentRows: CONTENT, origin: { kind: 'person' } }
     s.scrolls.length = 0
     await scroll($, 7, sent)
     expect(s.scrolls).toEqual([sent])
@@ -281,11 +304,82 @@ test("every other page's scroll goes on as it came", async ($, on) => {
     await passes()
     expect([path, s.writes]).toEqual([path, []])
   }
-  // A table file shown raw scrolls as plain text does, and another pane's scroll is its own.
+  // Another pane's scroll is its own, and a table file shown raw scrolls as plain text does.
   await view($, '/w/plain.csv')
   await ui.drawn()
+  await passes('another-pane')
+  expect(await range(ui)).toBe('rows 1–23 of 50')
   await ui.press({ key: 'raw' })
   await passes()
+  await ui.unmount()
+})
+
+// ---- the engine's window ----
+
+test('a table drawn with the window further down has no blank Box under it, until the window is back', async ($, on) => {
+  const s = seat(on, { '/w/a.csv': people(1000), '/w/slow.csv': people(1000) })
+  const ui = await open($, '/w/a.csv')
+  await ui.drawn()
+  // A scroll while the table is read is the engine's: what is on screen is the page before.
+  let go = () => {}
+  s.gates['/w/slow.csv'] = new Promise(done => { go = done })
+  const loading = view($, '/w/slow.csv')
+  await later(20)
+  s.scrolls.length = 0
+  await scroll($, 3)
+  expect(s.scrolls.map(e => e.offset)).toEqual([3])
+  go()
+  await loading
+  await ui.redraw({ ...PROPS, scroll: { offset: 3, bodyRows: 30 } })
+  expect([await hasTall(ui), (await body(ui)).length, await range(ui)]).toEqual([false, ROWS + 3, 'rows 1–23 of 1,000'])
+  // However little is under the rows, the person's next scroll brings the window back, and no more.
+  s.scrolls.length = 0
+  await scroll($, 5, { offset: 3, contentRows: ROWS + 3 })
+  expect([s.scrolls.map(e => e.offset), await range(ui)]).toEqual([[0], 'rows 1–23 of 1,000'])
+  await ui.redraw({ ...PROPS, scroll: { offset: 0, bodyRows: 30 } })
+  expect([await hasTall(ui), (await body(ui)).length]).toEqual([true, ROWS + 3])
+  await ui.unmount()
+})
+
+test('the rows fill their Box to its right edge, where the engine would draw a scrollbar', async ($, on) => {
+  seat(on, { '/w/a.csv': people(100) })
+  const ui = await open($, '/w/a.csv')
+  const { props } = await ui.find({ key: 'doc' })
+  expect([props.paddingX, props.paddingRight, props.paddingLeft]).toEqual([undefined, undefined, 1])
+  // The header starts at the same column, and no line reaches the pane's edge.
+  expect((await ui.find({ key: 'table-head' })).props.paddingX).toBe(1)
+  expect(Math.max(...[...await top(ui), ...await body(ui)].map(l => l.length))).toBeLessThanOrEqual(56)
+  await ui.unmount()
+})
+
+test('the key list takes the place of the rows, scrolls as the engine does, and gives them back', async ($, on) => {
+  const s = seat(on, { '/w/a.csv': people(1000), '/w/empty.csv': '' })
+  const ui = await open($, '/w/a.csv')
+  await scroll($, 40, { pointer: { column: 1, row: 1 } })
+  const before = [await body(ui), await top(ui), await foot(ui)]
+  await key(ui, '?')
+  const inside = async () => (await ui.find({ key: 'doc' })).children.map((c: Any) => JSON.stringify(c).includes('help-list'))
+  expect([await inside(), (await ui.findAll({ key: 'help-list' })).length]).toEqual([[true], 1])
+  // The engine's counter is right here, so nothing is drawn over it, and no rows are counted.
+  expect([(await ui.find({ key: 'footer' })).props.marginTop, (await foot(ui)).length]).toEqual([undefined, 1])
+  expect((await foot(ui))[0]).toContain('modified')
+  for (const contentRows of [40, CONTENT, ROWS]) {
+    const sent = { component: 'Pane', requestId: 'file-viewer', by: 7, offset: 9, bodyRows: ROWS, contentRows, origin: { kind: 'person' } }
+    s.scrolls.length = 0
+    await scroll($, 7, sent)
+    expect(s.scrolls).toEqual([sent])
+  }
+  // Scrolled down when it closes: the rows come back, and the window with the next drawing.
+  await ui.redraw({ ...PROPS, scroll: { offset: 9, bodyRows: 30 } })
+  expect(await inside()).toEqual([true])
+  await key(ui, '?')
+  expect([await body(ui), await top(ui), await foot(ui)]).toEqual(before)
+  expect(await hasTall(ui)).toBe(false)
+  await ui.redraw({ ...PROPS, scroll: { offset: 0, bodyRows: 30 } })
+  expect(await hasTall(ui)).toBe(true)
+  await view($, '/w/empty.csv')
+  await key(ui, '?')
+  expect(await inside()).toEqual([true])
   await ui.unmount()
 })
 
@@ -332,7 +426,7 @@ test('the controls sit at the right of the header when they fit there', async ($
 test('a pane made narrower works its columns and rows out again', async ($, on) => {
   seat(on, { '/w/a.csv': people(100) })
   const ui = await open($, '/w/a.csv')
-  await scroll($, ROWS + 3)
+  await scroll($, CONTENT)
   expect(await range(ui)).toBe('rows 78–100 of 100')
   await ui.redraw({ ...PROPS, bodyColumns: 24, scroll: { offset: 0, bodyRows: 48 } })
   expect((await top(ui)).slice(1).map(l => l.length)).toEqual([15, 15])
@@ -404,7 +498,9 @@ test('an empty file, a header alone, a binary file and a missing one each say so
   await view($, '/w/head.csv')
   expect((await top(ui))[0]).toBe('name │ city')
   expect((await body(ui)).filter(l => l.trim())).toEqual(['no rows'])
-  expect(await range(ui)).toBe('rows 0–0 of 0')
+  // No rows to count, and none to scroll to: no blank Box, so no counter of the engine's to cover.
+  expect([(await foot(ui)).length, await hasTall(ui), (await ui.find({ key: 'footer' })).props.marginTop]).toEqual([1, false, undefined])
+  expect((await foot(ui))[0]).toMatch(/^10 B · modified /)
   await view($, '/w/bin.csv')
   expect((await body(ui)).join('')).toBe('/w/bin.csv: a binary file (an image, archive or the like); the pane shows text only.')
   await view($, '/w/gone.csv')
@@ -431,7 +527,7 @@ test('of a 5 MB file the first 2 MB are read, once, and the footer says so', asy
   const whole = Math.floor((2_097_152 - 4) / row.length)
   const grouped = whole.toLocaleString('en-US')
   expect(await range(ui)).toBe(`rows 1–${ROWS} of ${grouped} loaded · first 2 MB of 5.0 MB`)
-  await scroll($, ROWS + 3)
+  await scroll($, CONTENT)
   expect(await range(ui)).toContain(`–${grouped} of ${grouped} loaded`)
   await ui.unmount()
 })
@@ -441,7 +537,7 @@ test('a header with no whole row in the part that was read still says it is a pa
   s.sizes['/w/a.csv'] = 3 * 1024 * 1024
   const ui = await open($, '/w/a.csv', { bodyColumns: 100 })
   expect((await body(ui)).filter(l => l.trim())).toEqual(['no rows'])
-  expect(await range(ui)).toBe('rows 0–0 of 0 loaded · first 2 MB of 3.0 MB')
+  expect(await range(ui)).toBe('0 rows loaded · first 2 MB of 3.0 MB')
   await ui.unmount()
 })
 
@@ -543,7 +639,7 @@ test('a table opens at its first row and column, again each time', async ($, on)
 })
 
 // The engine's `$` as far as openAt and /view use it, with its scrolls heard: the kit refuses them.
-const desk = (read: (path: string) => Promise<string> = async () => 'a,b') => {
+const desk = (read: (path: string) => Promise<string> = async () => 'a,b', refusal = '') => {
   const state = new Map<string, { value: unknown; version: number }>()
   const asked: string[] = []
   const $ = {
@@ -556,9 +652,11 @@ const desk = (read: (path: string) => Promise<string> = async () => 'a,b') => {
       },
     },
     clock: { sleep: () => new Promise(() => {}) },
+    process: { run: async () => { throw new Error('no process here') } },
     ui: {
+      resolve: () => Object.fromEntries(['Box', 'Text', 'Markdown', 'Button', 'Input', 'Code'].map(n => [n, n])),
       open: async (e: Any) => { asked.push(`open ${e.title}`); return { isPlaced: true } },
-      scroll: async (e: Any) => { asked.push(`scroll ${e.in} ${e.to}`); return {} },
+      scroll: async (e: Any) => { asked.push(`scroll ${e.in} ${e.to}`); return refusal ? { deny: refusal } : {} },
       toast: () => {},
     },
     fs: { stat: async () => ({ kind: 'file', size: 3, mtimeMs: 1, isLink: false }), read },
@@ -568,11 +666,88 @@ const desk = (read: (path: string) => Promise<string> = async () => 'a,b') => {
   return { $, asked, value }
 }
 
+// The viewer's own hooks, called as the engine does: its `/view`, its drawing of the pane, its
+// scroll. `scroll` gives the offset passed on.
+const hooks = () => {
+  const got = new Map<string, Any>()
+  register(((name: string, ...rest: Any[]) => { got.set(`${name} ${rest.length > 1 ? rest[0].component ?? '' : ''}`.trim(), rest.at(-1)) }) as Any, {} as Any)
+  return {
+    run: ($: Any, args: string) => got.get('command.run')($, { command: 'view', args, ...typed }),
+    draw: ($: Any, offset = 0): Promise<Any> =>
+      got.get('ui.render Pane')($, { surface: 'terminal', component: 'Pane', requestId: 'file-viewer', props: { ...PROPS, scroll: { offset, bodyRows: 30 } } }),
+    scroll: async ($: Any, by: number, more: Any = {}): Promise<number | undefined> => {
+      let passed: number | undefined
+      const e = { component: 'Pane', requestId: 'file-viewer', by, offset: by, bodyRows: ROWS, contentRows: CONTENT, origin: { kind: 'person' }, ...more }
+      await got.get('ui.scroll')($, e, async (sent: Any) => { passed = sent.offset; return {} })
+      return passed
+    },
+  }
+}
+
+test('a table drawn with the window further down asks for its start, once a drawing, refused or not', async () => {
+  for (const refusal of ['', 'the window moved meanwhile']) {
+    let go = () => {}
+    const { $, asked } = desk(async path => {
+      if (path.endsWith('.csv')) await new Promise<void>(done => { go = done })
+      return people(100)
+    }, refusal)
+    const { draw } = hooks()
+    const path = `/o/${refusal.length}.csv`
+    await openAt($, path, {})
+    await later(5)
+    const count = () => asked.filter(a => a === 'scroll file-viewer start').length
+    // The landing's own.
+    expect(count()).toBe(1)
+    const first = draw($, 3)
+    await later(5)
+    go()
+    expect(textOf(await first)).toContain('P1 ')
+    await later(5)
+    expect(count()).toBe(2)
+    await later(200)
+    expect(count()).toBe(2)
+    await draw($, 0)
+    await later(5)
+    expect(count()).toBe(2)
+    // Another page landed, or this one again, while it was being read: the window is the later one's.
+    for (const next of [`/o/b${refusal.length}.csv`, '/o/next.md']) {
+      await openAt($, `/o/b${refusal.length}.csv`, {})
+      const late = draw($, 3)
+      await later(5)
+      await openAt($, next, {})
+      await later(5)
+      const landings = count()
+      go()
+      await late
+      await later(5)
+      expect([next, count()]).toEqual([next, landings])
+    }
+  }
+})
+
+test("a slow table's late drawing leaves the scrolls to the table opened after it", async () => {
+  let go = () => {}
+  const { $, value } = desk(async path => {
+    if (path === '/l/slow.csv') await new Promise<void>(done => { go = done })
+    return people(100)
+  })
+  const { draw, scroll: move } = hooks()
+  await openAt($, '/l/slow.csv', {})
+  const slow = draw($)
+  await later(5)
+  await openAt($, '/l/b.csv', {})
+  await draw($)
+  go()
+  await slow
+  // Before the later table is drawn again.
+  expect(await move($, 4)).toBe(0)
+  expect(value('tableAt')).toMatchObject({ path: '/l/b.csv', row: 4 })
+})
+
 test('a table opened after a scrolled document is scrolled to its start; a plain file is not', async () => {
-  let run: Any
-  register(((name: string, ...rest: Any[]) => { if (name === 'command.run') run = rest.at(-1) }) as Any, {} as Any)
+  const { run } = hooks()
   for (const [path, wanted] of [['/d/a.txt', []], ['/d/t.csv', ['scroll file-viewer start']], ['/d/t.tsv', ['scroll file-viewer start']]] as const) {
-    for (const way of [($: Any) => openAt($, path, {}), ($: Any) => run($, { command: 'view', args: path, ...typed })]) {
+    for (const way of [($: Any) => openAt($, path, {}), ($: Any) => run($, path)]) {
       const { $, asked } = desk()
       await way($)
       await later(5)
@@ -679,6 +854,19 @@ test('outside the terminal 200 rows show, then 200 more, and its scrolls are lef
   expect([await cells(), await label(ui, 'more-rows'), await range(ui)]).toEqual([400, '… 50 more rows', 'rows 1–400 of 450'])
   await ui.press({ key: 'more-rows' })
   expect([await cells(), await label(ui, 'more-rows'), await range(ui)]).toEqual([450, undefined, 'rows 1–450 of 450'])
+  // Its page scrolls as a whole, also when a terminal has the same table.
+  const passes = async () => {
+    for (const [by, offset] of [[5, 5], [-1, 4], [400, 404]] as const) {
+      s.scrolls.length = 0
+      await scroll($, by, { offset, contentRows: 470 })
+      expect(s.scrolls.map(e => e.offset)).toEqual([offset])
+    }
+  }
+  await passes()
+  const beside = await $.ui.mount({ ...PANE, surface: 'terminal' } as Any)
+  await passes()
+  expect(await range(beside)).toBe('rows 1–23 of 450')
+  await beside.unmount()
   await view($, '/w/b.csv')
   expect([await cells(), await label(ui, 'more-rows')]).toEqual([3, undefined])
   await ui.unmount()

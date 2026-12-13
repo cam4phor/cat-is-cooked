@@ -992,14 +992,17 @@ const fitOf = (table: Table, room: number): Fit => {
 // The table as the terminal drew it last: the columns it has for cells, and the rows that show.
 // `guess` is what was left for them after the lines around them, or less than 1. The engine's own
 // number comes with each scroll; how far off the guess was (`rowsOff`) holds for drawings of the
-// same width, with the key list shown or not (`look`).
-type TableBox = { path: string; room: number; rows: number; guess: number; look: string }
+// same width.
+type TableBox = { path: string; room: number; rows: number; guess: number; width: number }
 let tableBox: TableBox | undefined
-let rowsOff = { look: '', by: 0 }
+let rowsOff = { width: 0, by: 0 }
 
 // Blank or not, 3 rows are drawn past those that show: with nothing left to scroll, the engine
 // would keep the arrow keys to itself.
 const SPARE_ROWS = 3
+// Under them, a blank Box this tall. Home and End ask for as many rows as the Box holds, and the
+// engine sums presses that come quickly: with few rows there, five Page Downs would read as End.
+const TALL_ROWS = 1000
 // About what the rows may use of a drawing's 100,000 characters.
 const TABLE_CHARS = 80_000
 
@@ -2336,15 +2339,20 @@ export const register: Register = (on, options) => {
     const { path } = await read($, viewed)
     const box = tableBox
     const parsed = tables.get(path)?.loaded?.parsed
-    if (box?.path !== path || parsed?.kind !== 'table' || (await read($, overlays)).raw) return next(e)
+    const { raw, help } = await read($, overlays)
+    if (box?.path !== path || parsed?.kind !== 'table' || raw || help) return next(e)
+    // What is on screen, by its length: the rows with the blank Box under them, or without it,
+    // where the window only has to go back to the top. Anything else isn't the terminal's table:
+    // the page before it, or the same file on another surface.
+    const isTable = e.contentRows > TALL_ROWS
+    if (!isTable && e.contentRows > e.bodyRows + SPARE_ROWS) return next(e)
     // A plugin's scroll is this one's own, when a table lands. It moves no rows.
-    if (e.origin.kind === 'person') {
+    if (isTable && e.origin.kind === 'person') {
       const rows = Math.max(1, e.bodyRows)
-      rowsOff = { look: box.look, by: rows - box.guess }
+      rowsOff = { width: box.width, by: rows - box.guess }
       box.rows = rows
-      // Home and End ask for as many rows as the engine knows of, which a page key never does.
-      // Wheel ticks added up could: they say where the pointer is.
-      const isEdge = !e.pointer && Math.abs(e.by) > e.bodyRows && Math.abs(e.by) >= e.contentRows
+      // Wheel ticks say where the pointer is; summed, they could reach as far as Home and End.
+      const isEdge = !e.pointer && Math.abs(e.by) > e.contentRows / 2
       const by = isEdge ? Math.sign(e.by) * parsed.table.rows.length : e.by
       await editTable($, path, box, t => ({ row: t.row + by }), request)
     }
@@ -2383,11 +2391,7 @@ export const register: Register = (on, options) => {
     // there prose stays Markdown, and the ⧉ text buttons stay.
     const isClickCopy = isClickToCopy && (e.surface === 'terminal' || e.surface === 'desktop')
     const copyPath = (surface: RenderSurface) => copyText($, path, surface, `Copied the path: ${isDir ? titleOf(path) : baseName(path)}`)
-    const toggleRaw = async () => {
-      await update($, overlays, o => (o.raw || o.rawFor === path ? { ...o, raw: false, rawFor: '' } : { ...o, raw: true }))
-      // The plain file may have been scrolled; the table's rows start at the top of their Box.
-      if (isTableFile && isRaw) treeToTop($, landingFor)
-    }
+    const toggleRaw = () => update($, overlays, o => (o.raw || o.rawFor === path ? { ...o, raw: false, rawFor: '' } : { ...o, raw: true }))
     const toggleList = () => update($, overlays, o => ({ ...o, list: !o.list }))
     const toggleHelp = () => update($, overlays, o => ({ ...o, help: !o.help }))
     const toggleOutline = () => (isFormatted ? update($, overlays, o => ({ ...o, outline: !o.outline })) : undefined)
@@ -2690,16 +2694,15 @@ export const register: Register = (on, options) => {
     // A .csv or .tsv file: its rows in lined-up columns, one line each. The terminal gets the rows
     // on screen alone, under a header that stays, and `ui.scroll` moves them; elsewhere the whole
     // page scrolls, so it gets the first rows and a button for more.
-    const tablePage = async ({ size, mtimeMs, isWhole }: Loaded, table: Table | undefined) => {
+    const tablePage = async ({ size, mtimeMs, isWhole }: Loaded, table: Table | undefined, request: number) => {
       const facts = `${formatSize(size)} · modified ${await modifiedAt($, mtimeMs)}`
       const findBar = drawFind('text in this file', '', 'next', () => {})
       if (!table) {
         return (
           <Box flexDirection="column">
             {header}
-            {help}
             {findBar}
-            <Box key="doc" overflowY="scroll" flexDirection="column" flexGrow={1} paddingX={1} marginTop={1}><Text dimColor>This file is empty</Text></Box>
+            <Box key="doc" overflowY="scroll" flexDirection="column" flexGrow={1} paddingX={1} marginTop={1}>{help ?? <Text dimColor>This file is empty</Text>}</Box>
             <Box key="footer" flexDirection="column"><Text dimColor>{facts}</Text></Box>
             <Box display="none">{sharedKeys}{rawKey}</Box>
             {list}
@@ -2731,15 +2734,22 @@ export const register: Register = (on, options) => {
         </Box>
       ) : null
 
-      // The lines that aren't rows: the top row and the path, the key list (about: it wraps), the
-      // find bar, a blank line, the controls, the header and its rule, and two in the footer.
-      const helpLines = !help ? 0 : 3 + KEYS.replace(/\*\*|`/g, '').split('\n').reduce((n, l) => n + Math.max(1, Math.ceil(l.length / room)), 0)
-      const outside = 7 + helpLines + (find.isOpen ? 2 : 0) + (controls && !isBeside ? 1 : 0)
-      const guess = ((e.props as { scroll?: { bodyRows?: number } }).scroll?.bodyRows || 24) - outside
-      const look = `${columns} ${!!help}`
-      const visible = Math.max(1, guess + (rowsOff.look === look ? rowsOff.by : 0))
+      // The lines that aren't rows: the top row and the path, the find bar, a blank line, the
+      // controls, the header and its rule, and two in the footer.
+      const outside = 7 + (find.isOpen ? 2 : 0) + (controls && !isBeside ? 1 : 0)
+      const { offset = 0, bodyRows = 0 } = (e.props as { scroll?: { offset?: number; bodyRows?: number } }).scroll ?? {}
+      const guess = (bodyRows || 24) - outside
+      const visible = Math.max(1, guess + (rowsOff.width === columns ? rowsOff.by : 0))
+      // The engine's window can be further down when a table is drawn: where the page before, the
+      // plain file or the key list left it. The rows would be out of sight, so it is asked back to
+      // its top, and this one drawing has nothing under the spare rows for the window to be in.
+      // A refusal draws nothing, so it asks no more; the person's next scroll brings it back.
+      const isAstray = isTerminal && !help && offset > 0
       // Loading may have taken a while: another page may be the one on screen by now.
-      if (isTerminal && (await isOnScreen($, path))) tableBox = { path, room, rows: visible, guess, look }
+      if (isTerminal && (await isOnScreen($, path))) {
+        tableBox = { path, room, rows: visible, guess, width: columns }
+        if (isAstray) treeToTop($, request)
+      }
 
       // What a drawing holds is limited: in nodes, 3 a cell (5 elsewhere, where a Box sets its
       // width), and in characters, which a cell full of accents has more of than columns.
@@ -2781,7 +2791,9 @@ export const register: Register = (on, options) => {
       const cellsOfRow = (r: number) => (c: number) => table.rows[r]?.cells[c] ?? ''
       const plainLine = (r: number) => <Text>{r < total ? textsOf(cellsOfRow(r)).join(' │ ') : ' '}</Text>
       const countRows = (from: number, to: number) =>
-        `rows ${grouped(total ? from + 1 : 0)}–${grouped(to)} of ${grouped(total)}${isWhole ? '' : ` loaded · first 2 MB of ${formatSize(size)}`}`
+        `${total ? `rows ${grouped(from + 1)}–${grouped(to)} of ${grouped(total)}` : '0 rows'}${isWhole ? '' : ` loaded · first 2 MB of ${formatSize(size)}`}`
+      // A whole file with no rows has none to count.
+      const hasCount = total > 0 || !isWhole
       const keys = (
         <Box display="none">
           {sharedKeys}
@@ -2812,7 +2824,7 @@ export const register: Register = (on, options) => {
                 : <Button key="more-rows" plain dimColor label={more} onPress={() => editTable($, path, { room, rows: 1 }, t => ({ shown: t.shown + TABLE_ROWS }))} />}
             </Box>
             <Box key="footer" flexDirection="column">
-              <Text dimColor>{countRows(0, drawnRows)}</Text>
+              {hasCount && <Text dimColor>{countRows(0, drawnRows)}</Text>}
               <Text dimColor>{facts}</Text>
             </Box>
             {keys}
@@ -2821,25 +2833,28 @@ export const register: Register = (on, options) => {
         )
       }
       const { row } = clampTable(stands, table, room, visible)
-      const lines = Array.from({ length: drawnRows }, (_, k) =>
-        k === 0 && noRows ? noRows
-        : k < visible && row + k < total && isPressable ? drawLine(`cell:${row + k}`, cellsOfRow(row + k))
-        : plainLine(row + k))
+      // The key list, longer than most panes, takes the rows' place and scrolls as any page does.
+      const isRows = !help && total > 0
+      const inside = help ?? noRows ?? [
+        ...Array.from({ length: drawnRows }, (_, k) =>
+          k < visible && row + k < total && isPressable ? drawLine(`cell:${row + k}`, cellsOfRow(row + k)) : plainLine(row + k)),
+        !isAstray && <Box height={TALL_ROWS} flexShrink={0} />,
+      ]
       // The engine counts the rows left in a line under the Box, and here it is wrong: it knows
-      // only of the spare ones. The footer's first line is drawn over it.
+      // only of the blank ones. The footer's first line is drawn over it. Its scrollbar, as wrong,
+      // shows in the Box's right padding: the rows' Box has none.
       return (
         <Box flexDirection="column">
           {header}
-          {help}
           {findBar}
           <Box key="table-head" flexDirection="column" paddingX={1} marginTop={1}>
             {!isBeside && controls && <Box flexDirection="row" justifyContent="flex-end">{controls}</Box>}
             {isBeside && controls ? <Box flexDirection="row" justifyContent="space-between">{head}{controls}</Box> : head}
             {rule}
           </Box>
-          <Box key="doc" overflowY="scroll" flexDirection="column" flexGrow={1} paddingX={1}>{lines}</Box>
-          <Box key="footer" flexDirection="column" marginTop={-1}>
-            <Text dimColor wrap="truncate-end">{countRows(row, Math.min(row + visible, total)).padEnd(columns)}</Text>
+          <Box key="doc" overflowY="scroll" flexDirection="column" flexGrow={1} paddingLeft={1} {...(help ? { paddingRight: 1 } : {})}>{inside}</Box>
+          <Box key="footer" flexDirection="column" {...(isRows ? { marginTop: -1 } : {})}>
+            {hasCount && !help && <Text dimColor wrap="truncate-end">{countRows(row, Math.min(row + visible, total)).padEnd(columns)}</Text>}
             <Text dimColor wrap="truncate-end">{facts}</Text>
           </Box>
           {keys}
@@ -2850,11 +2865,12 @@ export const register: Register = (on, options) => {
     // Why a table file is drawn as its plain text.
     let unclosed: RenderChildren = null
     if (isTableFile && !isRaw) {
+      const request = landingFor
       const loaded = await loadTable($, path).catch(() => undefined)
       if (!loaded) return bare(missing)
       const { parsed } = loaded
       if (parsed.kind === 'binary') return bare(binary)
-      if (parsed.kind !== 'unclosed') return tablePage(loaded, parsed.kind === 'table' ? parsed.table : undefined)
+      if (parsed.kind !== 'unclosed') return tablePage(loaded, parsed.kind === 'table' ? parsed.table : undefined, request)
       unclosed = <Text color="warning">{`Couldn't read this as a table: a quote on line ${parsed.line} is never closed`}</Text>
     }
     if (isSessions) {
