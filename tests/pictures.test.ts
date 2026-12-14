@@ -374,6 +374,8 @@ test('a colon after a slash is part of the name', () => {
 
 test('Markdown escapes before punctuation are dropped, from the target and the alt', () => {
   expect(pictureLine('![x](a\\(1\\).png)')).toEqual({ alt: 'x', target: 'a(1).png' })
+  // An escaped bracket with no partner.
+  expect(pictureLine('![x](a\\(.png)')).toEqual({ alt: 'x', target: 'a(.png' })
   expect(pictureLine('![x](my\\_pic.png)')).toEqual({ alt: 'x', target: 'my_pic.png' })
   expect(pictureLine('![x](<a\\_b.png>)')).toEqual({ alt: 'x', target: 'a_b.png' })
   expect(pictureLine('![a\\_b](a.png)')).toEqual({ alt: 'a_b', target: 'a.png' })
@@ -452,7 +454,7 @@ test('a PNG with the wrong first chunk, IHDR length or height is null', () => {
   const bytes = png(400, 300)
   const edited = (at: number, value: number) => { const b = bytes.slice(); b[at] = value; return b }
   expect(pngInfo(edited(15, 88))).toBe(null)
-  expect(pngInfo(edited(7, 14))).toBe(null)
+  expect(pngInfo(edited(11, 14))).toBe(null)
   expect(pngInfo(png(5, 0))).toBe(null)
 })
 

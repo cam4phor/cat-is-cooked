@@ -6,6 +6,7 @@
 export type Size = { width: number; height: number }
 // `mirror` is applied first, left to right; then the clockwise turn.
 export type Turn = { degrees: 0 | 90 | 180 | 270; mirror: boolean }
+// `target` is as the Markdown wrote it, maybe percent-encoded: only ever input for `localTarget`.
 export type PictureRef = { alt: string; target: string }
 
 const FORMATS: Record<string, string> = {
