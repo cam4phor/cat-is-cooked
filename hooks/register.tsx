@@ -949,8 +949,8 @@ export const cutLeft = (text: string, width: number) =>
 
 // This build's version (bump it with .claude-plugin/plugin.json's; checked at release), and
 // the one-line note the first session after an update shows.
-export const VERSION = '0.13.0'
-export const WHATS_NEW = 'CSV and TSV files open as a table: the header stays put, < and > move the columns, click a cell to copy it'
+export const VERSION = '0.14.0'
+export const WHATS_NEW = 'pictures show in the pane: open a picture file, or a Markdown file with local pictures'
 const SEEN_VERSION_KEY = 'seenVersion'
 
 // Everything the viewer does, for /view --help: the pane's own list, without its emphasis.
@@ -976,6 +976,7 @@ const helpText = () => [
 
 const KEYS = [
   '- folders: `/view <folder>` shows a tree (click or Enter opens); **.** next file, **,** previous, **-** up to the tree, **h** hidden files, **/** filter by name',
+  '- pictures: /view photo.jpg shows it fitted to the pane; local pictures in a Markdown file show in place; **r** shows an SVG\'s code',
   '- CSV and TSV files open as a table: scroll the rows, **<** and **>** move the columns, click a cell to copy all of it; **r** shows the plain file',
   '- **❝** shows Claude\'s latest reply here (‹ › for earlier ones, ⧉ md copies it as Markdown); it also opens by itself when Claude asks you a question',
   '- a click on a paragraph, list item or quote copies it as plain text (code blocks, tables and headings keep their own buttons); turn **Click to copy** off in the plugin\'s settings and the **⧉ text** buttons come back (a section or a reply as plain text)',

@@ -45,7 +45,7 @@ A picture in Markdown:
 - A picture inside a sentence stays as text.
 
 ## Limits
-- Pictures show in Ghostty, kitty and iTerm2 only. VS Code and the phone app can only show the caption. The desktop app may show PNG pictures; that needs trying.
+- Pictures show in Ghostty and kitty only. *(iTerm2 was left out: it takes only picture bytes, at most 2 MiB a drawing, and couldn't be tested.)* VS Code and the phone app can only show the caption. The desktop app may show PNG pictures; that needs trying.
 - Formats other than PNG are converted with `sips`, which comes with macOS. On other systems only PNG shows.
 - Converted copies go in a temporary folder and are reused until the original changes. Your files are never modified.
 
