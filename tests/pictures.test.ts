@@ -236,10 +236,8 @@ test('over many sizes and rooms: inside the room, and the side that sets the sca
     if (widthFull) expect(got.columns).toBe(maxC)
     if (heightFull) expect(got.rows).toBe(maxR)
     if (!widthFull && !heightFull) {
-      // The real size: the side with less room to spare takes its whole cells.
-      const isWidth = maxC * c.width * size.height <= maxR * c.height * size.width
-      if (isWidth) expect(got.columns).toBe(Math.max(1, Math.floor(size.width / c.width)))
-      else expect(got.rows).toBe(Math.max(1, Math.floor(size.height / c.height)))
+      // The real size: the width takes its whole cells.
+      expect(got.columns).toBe(Math.max(1, Math.floor(size.width / c.width)))
     }
     // The other side is the nearest cell to the picture's proportion, unless held at 1 or at its room.
     const exactRows = (got.columns * c.width * size.height) / (size.width * c.height)
@@ -370,4 +368,127 @@ test('an empty target, or one with only a suffix, is not a file', () => {
 test('a colon after a slash is part of the name', () => {
   expect(localTarget('a/b:c.png', dir, home)).toBe('/docs/notes/a/b:c.png')
   expect(localTarget('./a:b.png', dir, home)).toBe('/docs/notes/a:b.png')
+})
+
+// ---- fix round: escapes, entities, controls ----
+
+test('Markdown escapes before punctuation are dropped, from the target and the alt', () => {
+  expect(pictureLine('![x](a\\(1\\).png)')).toEqual({ alt: 'x', target: 'a(1).png' })
+  expect(pictureLine('![x](my\\_pic.png)')).toEqual({ alt: 'x', target: 'my_pic.png' })
+  expect(pictureLine('![x](<a\\_b.png>)')).toEqual({ alt: 'x', target: 'a_b.png' })
+  expect(pictureLine('![a\\_b](a.png)')).toEqual({ alt: 'a_b', target: 'a.png' })
+  expect(pictureLine('![x](a\\qb.png)')).toEqual({ alt: 'x', target: 'a\\qb.png' })
+  expect(pictureLine('<img src="a\\_b.png" alt="c\\_d">')).toEqual({ alt: 'c\\_d', target: 'a\\_b.png' })
+})
+
+test('an escaped # ? or % in a Markdown target stays a character of the name', () => {
+  const dir = '/d'
+  for (const [line, name] of [['![x](a\\#1.png)', 'a#1.png'], ['![x](a\\?1.png)', 'a?1.png'], ['![x](100\\%.png)', '100%.png'], ['![x](a\\%20b.png)', 'a%20b.png']]) {
+    const ref = pictureLine(line ?? '')
+    expect(localTarget(ref?.target ?? '', dir, '/h')).toBe(`/d/${name}`)
+  }
+})
+
+test('a title may hold escaped quotes', () => {
+  expect(pictureLine('![x](a.png "say \\"hi\\"")')).toEqual({ alt: 'x', target: 'a.png' })
+  expect(pictureLine("![x](a.png 'it\\'s')")).toEqual({ alt: 'x', target: 'a.png' })
+  expect(pictureLine('![x](a.png "say \\"hi\\")')).toBe(null)
+})
+
+test('img attributes decode the five entities once', () => {
+  expect(pictureLine('<img src="a&amp;b.png" alt="&quot;hi&quot; &lt;b&gt; it&#39;s">')).toEqual({ alt: '"hi" <b> it\'s', target: 'a&b.png' })
+  expect(pictureLine('<img src="a.png" alt="&amp;lt;">')).toEqual({ alt: '&lt;', target: 'a.png' })
+  expect(pictureLine('<img src="a.png" alt="&copy; &amp">')).toEqual({ alt: '&copy; &amp', target: 'a.png' })
+})
+
+test('each valid escape decodes even beside an invalid one; multi-byte letters whole', () => {
+  expect(localTarget('a%20%ff.png', dir, home)).toBe('/docs/notes/a %ff.png')
+  expect(localTarget('%ff%20a.png', dir, home)).toBe('/docs/notes/%ff a.png')
+  expect(localTarget('%D0%BA%ff%D0%B0.png', dir, home)).toBe('/docs/notes/к%ffа.png')
+  expect(localTarget('%D0%20a.png', dir, home)).toBe('/docs/notes/%D0 a.png')
+})
+
+test('a control character in the path, after decoding, is not a file', () => {
+  expect(localTarget('a%00b.png', dir, home)).toBe(null)
+  expect(localTarget('a%0Ab.png', dir, home)).toBe(null)
+  expect(localTarget('a%7Fb.png', dir, home)).toBe(null)
+  expect(localTarget('a\tb.png', dir, home)).toBe(null)
+  expect(localTarget('a%C2%85b.png', dir, home)).toBe(null)
+  expect(localTarget('a%20b.png', dir, home)).toBe('/docs/notes/a b.png')
+})
+
+test('sips keys count only at the start of a line', () => {
+  expect(sipsSize('/tmp/pixelWidth: 9\n  pixelWidth: 400\n  pixelHeight: 300\n')).toEqual({ width: 400, height: 300 })
+  expect(sipsSize('/tmp/my pixelWidth: 4 pixelHeight: 5\n')).toBe(null)
+  expect(sipsSize('x pixelWidth: 4\n  pixelHeight: 5\n')).toBe(null)
+})
+
+test('fitCells falls back on sizes that are not numbers above 0', () => {
+  const room = { columns: 100, rows: 100 }
+  for (const bad of [0, -1, NaN, Infinity]) {
+    expect(fitCells({ width: 800, height: 800 }, room, { width: bad, height: 16 })).toEqual(fitCells({ width: 800, height: 800 }, room, cell))
+    expect(fitCells({ width: 800, height: 800 }, room, { width: 8, height: bad })).toEqual(fitCells({ width: 800, height: 800 }, room, cell))
+    expect(fitCells({ width: bad, height: 800 }, room, cell)).toEqual({ columns: 1, rows: 1 })
+    expect(fitCells({ width: 800, height: bad }, room, cell)).toEqual({ columns: 1, rows: 1 })
+  }
+  expect(fitCells({ width: 800, height: 800 }, { columns: NaN, rows: 20 }, cell)).toEqual({ columns: 1, rows: 1 })
+})
+
+test('at real size the width sets the box, whatever the room', () => {
+  const size = { width: 100, height: 120 }
+  const want = { columns: 12, rows: 8 }
+  for (const room of [{ columns: 100, rows: 100 }, { columns: 13, rows: 8 }, { columns: 13, rows: 9 }, { columns: 13, rows: 100 }, { columns: 255, rows: 8 }])
+    expect(fitCells(size, room, cell)).toEqual(want)
+  // Rounding the height up is allowed where the room holds it: 100 x 24 pixels is 1.5 rows.
+  expect(fitCells({ width: 100, height: 24 }, { columns: 100, rows: 2 }, cell)).toEqual({ columns: 12, rows: 2 })
+  expect(fitCells({ width: 100, height: 56 }, { columns: 100, rows: 4 }, cell)).toEqual({ columns: 12, rows: 4 })
+})
+
+test('the 255-row cap', () => {
+  expect(fitCells({ width: 10, height: 100_000 }, { columns: 1000, rows: 1000 }, cell)).toEqual({ columns: 1, rows: 255 })
+})
+
+test('a PNG with the wrong first chunk, IHDR length or height is null', () => {
+  const bytes = png(400, 300)
+  const edited = (at: number, value: number) => { const b = bytes.slice(); b[at] = value; return b }
+  expect(pngInfo(edited(15, 88))).toBe(null)
+  expect(pngInfo(edited(7, 14))).toBe(null)
+  expect(pngInfo(png(5, 0))).toBe(null)
+})
+
+test('an Exif block that is not what is expected means no turn', () => {
+  const exif = (edit: (b: number[]) => void) => {
+    const block = tiff(true, [[274, 6]])
+    edit(block)
+    return turnOf(png(4, 4, chunk('eXIf', block), chunk('IDAT', [])))
+  }
+  expect(exif(() => {})).toEqual({ degrees: 90, mirror: false })
+  expect(exif(b => { b[3] = 43 })).toEqual(none)
+  expect(exif(b => { b[13] = 4 })).toEqual(none)
+  expect(exif(b => { b[17] = 2 })).toEqual(none)
+  expect(exif(b => { b[7] = 250 })).toEqual(none)
+  expect(exif(b => { b[7] = 20 })).toEqual(none)
+})
+
+// Time for one call, in milliseconds, best of three.
+const timeOf = (fn: () => unknown) => {
+  let best = Infinity
+  for (let i = 0; i < 3; i++) {
+    const start = Date.now()
+    fn()
+    best = Math.min(best, Date.now() - start)
+  }
+  return best
+}
+
+test('long input costs time in proportion to its length', () => {
+  const lines = (n: number) => ['![', '[![', '![a](', '<p><a ', '<img src="', '![a](<', '%', '%zz', '%D0%', '../', '\\\\']
+    .map(piece => piece.repeat(Math.ceil(n / piece.length)))
+  const small = lines(50_000), large = lines(200_000)
+  const run = (fn: (line: string) => unknown) => (all: string[]) => () => all.forEach(l => fn(l))
+  for (const fn of [pictureLine, (l: string) => localTarget(l, dir, home)]) {
+    const a = timeOf(run(fn)(small)), b = timeOf(run(fn)(large))
+    expect(b <= 12 * Math.max(a, 5)).toBe(true)
+  }
+  expect(localTarget('%20'.repeat(100_000), dir, home)?.length).toBe(dir.length + 1 + 100_000)
 })

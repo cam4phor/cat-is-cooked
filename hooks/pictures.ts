@@ -94,12 +94,16 @@ export const pngInfo = (bytes: Uint8Array): (Size & { turn: Turn }) | null => {
 }
 
 export const sipsSize = (stdout: string): Size | null => {
+  // Only at the start of a line, so that a file name holding the key can't pass for it.
   const read = (key: string) => {
-    const at = stdout.indexOf(key)
-    if (at < 0) return null
-    const m = /^\s*(-?\d+(?:\.\d+)?)/.exec(stdout.slice(at + key.length, at + key.length + 40))
-    const n = m ? Math.round(Number(m[1])) : 0
-    return n >= 1 ? n : null
+    for (const line of stdout.split('\n')) {
+      const rest = line.trimStart()
+      if (!rest.startsWith(key)) continue
+      const m = /^\s*(-?\d+(?:\.\d+)?)/.exec(rest.slice(key.length, key.length + 40))
+      const n = m ? Math.round(Number(m[1])) : 0
+      return n >= 1 ? n : null
+    }
+    return null
   }
   const width = read('pixelWidth:'), height = read('pixelHeight:')
   return width === null || height === null ? null : { width, height }
@@ -111,14 +115,18 @@ export const turned = (size: Size, turn: Turn): Size =>
 // ---- cells ----
 
 export const fitCells = (size: Size, room: { columns: number; rows: number }, cell: Size): { columns: number; rows: number } => {
+  const isGood = (n: number) => Number.isFinite(n) && n > 0
+  if (!isGood(size.width) || !isGood(size.height)) return { columns: 1, rows: 1 }
+  if (!isGood(cell.width) || !isGood(cell.height)) cell = { width: 8, height: 16 }
   const maxC = Math.max(1, Math.min(Math.floor(room.columns) || 0, MAX_CELLS))
   const maxR = Math.max(1, Math.min(Math.floor(room.rows) || 0, MAX_CELLS))
   // The largest box that fits: the scale is the smallest of the real size and what the room's
   // width and height allow; the side that sets it takes whole cells, the other is rounded.
   const byWidth = (maxC * cell.width) / size.width
   const byHeight = (maxR * cell.height) / size.height
-  const isWidthSetting = byWidth <= byHeight
   const scale = Math.min(1, byWidth, byHeight)
+  // At the real size the width sets the box, so that it is the same in every room it fits.
+  const isWidthSetting = scale === 1 || byWidth <= byHeight
   // The setting side's cells: all the room's, or at the real size the whole cells it holds.
   const set = (pixels: number, cellPixels: number, max: number) => (scale < 1 ? max : Math.floor(pixels / cellPixels))
   const other = (pixels: number, cellPixels: number) => Math.round((pixels * scale) / cellPixels)
@@ -147,6 +155,13 @@ const balanced = (s: string, at: number, open: string, close: string): number =>
   return -1
 }
 
+// A backslash before ASCII punctuation is dropped. In a target, # ? and % become %-escapes
+// first, so that localTarget finds them as characters of the name, not as a suffix or an escape.
+const PUNCT = /\\([!-/:-@[-`{-~])/g
+const unescape = (s: string) => (s.includes('\\') ? s.replace(PUNCT, '$1') : s)
+const ESCAPED = new Map([['#', '%23'], ['?', '%3F'], ['%', '%25']])
+const unescapeTarget = (s: string) => (s.includes('\\') ? s.replace(PUNCT, (_, ch: string) => ESCAPED.get(ch) ?? ch) : s)
+
 // `(target "title")` from the `(` at `at`: where it ends, just past the `)`, and its target.
 const destination = (s: string, at: number): { end: number; target: string } | null => {
   let i = at + 1
@@ -155,7 +170,7 @@ const destination = (s: string, at: number): { end: number; target: string } | n
   if (s[i] === '<') {
     const close = s.indexOf('>', i + 1)
     if (close < 0 || s.slice(i + 1, close).includes('<')) return null
-    target = s.slice(i + 1, close)
+    target = unescapeTarget(s.slice(i + 1, close))
     i = close + 1
   } else {
     const from = i
@@ -167,13 +182,13 @@ const destination = (s: string, at: number): { end: number; target: string } | n
         depth--
       }
     }
-    target = s.slice(from, i)
+    target = unescapeTarget(s.slice(from, i))
   }
   if (target === '') return null
   while (isSpace(s[i])) i++
   const quote = s[i]
   if (quote === '"' || quote === "'" || quote === '(') {
-    const close = quote === '(' ? balanced(s, i + 1, '(', ')') : s.indexOf(quote, i + 1)
+    const close = quote === '(' ? balanced(s, i + 1, '(', ')') : balanced(s, i + 1, '\0', quote)
     if (close < 0) return null
     i = close + 1
     while (isSpace(s[i])) i++
@@ -187,7 +202,7 @@ const markdownImage = (s: string, at: number): { end: number; ref: PictureRef } 
   const close = balanced(s, at + 2, '[', ']')
   if (close < 0 || s[close + 1] !== '(') return null
   const dest = destination(s, close + 1)
-  return dest && { end: dest.end, ref: { alt: s.slice(at + 2, close), target: dest.target } }
+  return dest && { end: dest.end, ref: { alt: unescape(s.slice(at + 2, close)), target: dest.target } }
 }
 
 const markdownPicture = (s: string): PictureRef | null => {
@@ -240,6 +255,9 @@ const htmlTag = (s: string, at: number): Tag | null => {
   }
 }
 
+const ENTITIES: Record<string, string> = { '&amp;': '&', '&quot;': '"', '&#39;': "'", '&lt;': '<', '&gt;': '>' }
+const decodeEntities = (s: string) => (s.includes('&') ? s.replace(/&(?:amp|quot|#39|lt|gt);/g, e => ENTITIES[e] ?? e) : s)
+
 const WRAPPERS = new Set(['p', 'a', 'picture', 'div'])
 
 const htmlPicture = (line: string): PictureRef | null => {
@@ -252,7 +270,7 @@ const htmlPicture = (line: string): PictureRef | null => {
     if (!t || t.isClosing) return null
     at = t.end
     if (t.name === 'img') {
-      const target = t.attrs.get('src')
+      const target = decodeEntities(t.attrs.get('src') ?? '')
       if (!target) return null
       let i = at
       for (let n = open.length - 1; n >= 0; n--) {
@@ -262,7 +280,7 @@ const htmlPicture = (line: string): PictureRef | null => {
         i = c.end
       }
       while (isSpace(line[i])) i++
-      return i === line.length ? { alt: t.attrs.get('alt') ?? '', target } : null
+      return i === line.length ? { alt: decodeEntities(t.attrs.get('alt') ?? ''), target } : null
     }
     if (!WRAPPERS.has(t.name) || open.length >= 8) return null
     open.push(t.name)
@@ -279,8 +297,31 @@ export const pictureLine = (line: string): PictureRef | null => {
 
 const HEX_RUN = /(?:%[0-9A-Fa-f]{2})+/g
 
-const decode = (s: string) =>
-  s.includes('%') ? s.replace(HEX_RUN, run => { try { return decodeURIComponent(run) } catch { return run } }) : s
+// One %xx at a time where a whole run won't decode (an invalid byte in it): a letter of several
+// bytes is decoded whole, and a byte that is not part of one stays as written.
+const decodeRun = (run: string): string => {
+  try { return decodeURIComponent(run) } catch { /* go byte by byte */ }
+  let out = ''
+  for (let i = 0; i < run.length;) {
+    const lead = parseInt(run.slice(i + 1, i + 3), 16)
+    const bytes = lead < 0x80 ? 1 : lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1
+    let piece = run.slice(i, i + 3 * bytes)
+    try { piece = decodeURIComponent(piece) } catch { piece = run.slice(i, i + 3) }
+    out += piece
+    i += piece.startsWith('%') ? 3 : 3 * bytes
+  }
+  return out
+}
+
+const decode = (s: string) => (s.includes('%') ? s.replace(HEX_RUN, decodeRun) : s)
+
+const hasControl = (s: string) => {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i)
+    if (c < 32 || (c >= 127 && c < 160)) return true
+  }
+  return false
+}
 
 const hasScheme = (s: string) => {
   if (!/[A-Za-z]/.test(s[0] ?? '')) return false
@@ -300,6 +341,7 @@ export const localTarget = (target: string, dir: string, home: string): string |
   if (query >= 0) t = t.slice(0, query)
   if (t === '') return null
   t = decode(t)
+  if (hasControl(t)) return null
   const full = t.startsWith('~/') ? `${home}/${t.slice(2)}` : t.startsWith('/') ? t : `${dir}/${t}`
   const parts: string[] = []
   for (const part of full.split('/')) {
