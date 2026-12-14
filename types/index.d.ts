@@ -49,6 +49,7 @@ declare module 'claude-code' {
       trees: Shaped<Trees>
       treeTick: Shaped<number>
       pictureTick: Shaped<number>
+      pictureWorker: Shaped<number>
       tableAt: Shaped<TableAt>
     }
   }

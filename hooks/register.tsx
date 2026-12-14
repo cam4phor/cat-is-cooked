@@ -719,7 +719,9 @@ async function modifiedAt($: EngineInterface, mtimeMs: number): Promise<string> 
     try {
       const ran = await $.process.run([...SYSTEM_DATE, String(Math.floor(mtimeMs / 1000))], { timeoutMs: 3000 })
       when = (ran.exitCode === 0 && ran.stdout.trim()) || formatTime(mtimeMs)
-    } catch {
+    } catch (error) {
+      // A drawing that a newer one replaced has its calls aborted: the newer one asks for itself.
+      if (/\baborted\b/.test(String(error))) return formatTime(mtimeMs)
       when = formatTime(mtimeMs)
     }
     systemDates.set(mtimeMs, when)
@@ -842,6 +844,8 @@ const NEW_TREE: TreeState = { open: [], more: {}, at: '' }
 const treeTick = atom({ plugin: 'file-viewer', key: 'treeTick' } as const, 0, { shape: 'treeTick-1' })
 // Bumped when a picture is ready, or can't be shown, so what asked for it draws again.
 const pictureTick = atom({ plugin: 'file-viewer', key: 'pictureTick' } as const, 0, { shape: 'pictureTick-1' })
+// When the worker that prepares the pictures started: one from before a reload sees a later time here.
+const pictureWorker = atom({ plugin: 'file-viewer', key: 'pictureWorker' } as const, 0, { shape: 'pictureWorker-1' })
 
 // Where the table on screen stands: set back to its start whenever a page lands.
 const TABLE_ROWS = 200
@@ -1108,15 +1112,23 @@ async function headingLine($: EngineInterface, path: string, table: Table, ancho
 const isSvgPath = (p: string) => /\.svg$/i.test(p)
 const hasNoText = (p: string) => isPicturePath(p) && !isSvgPath(p)
 
-// macOS's own converter, and how long one run of it may take.
+// macOS's own converter; how long one run of it may take, and one picture in all.
 const SIPS = '/usr/bin/sips'
 const SIPS_MS = 15_000
+const PICTURE_MS = 30_000
+// What sips ends with when a file is no picture. Anything else that goes wrong says nothing of the
+// file, so it is tried again, this many times in all.
+const NO_PICTURE = 13
+const PICTURE_TRIES = 3
 // The largest file that is looked at; the largest PNG the terminal gets as it is, in bytes and
 // pixels a side; and the longer side of a converted copy, at most.
 const PICTURE_BYTES = 50 * 1024 * 1024
 const PNG_BYTES = 20 * 1024 * 1024
 const PNG_SIDE = 4096
 const COPY_SIDE = 1600
+// An SVG with a longer side under the first has no size of its own ("1em"): it is drawn at the second.
+const SVG_LEAST = 16
+const SVG_SIDE = 256
 // What is read of a PNG for its size and turn. Where a colour profile longer than this comes before
 // the turn, the turn isn't found, and the picture shows as it is.
 const PNG_HEAD = 256 * 1024
@@ -1124,6 +1136,9 @@ const PICTURES_KEPT = 100
 
 const UNREADABLE = "the file can't be read as a picture"
 const PNG_ONLY = 'only PNG pictures can be shown on this system'
+const OVER_SSH = "Pictures don't show over ssh"
+// The terminal is on another machine then, and can't read this one's files. Read once a session.
+let isOverSsh = false
 
 // `file`: the PNG to show, the original or a converted copy. `size`: the original's, put upright.
 // `generation`: another number for each picture prepared, so that the terminal reads a path again.
@@ -1131,16 +1146,27 @@ type Shown = { state: 'ready'; file: string; generation: number; size: Size } | 
 export type Picture = Shown | { state: 'pending' }
 // A picture file as it was at one size and time.
 type Version = { path: string; size: number; mtimeMs: number }
+// `page`: the page that asked for it last. `again`: a version that is to be tried again on a later
+// look, and how often it was: this one, or a newer one whose file may still be being written.
+type HeldPicture = Version & { picture: Shown; page: string; again?: Version & { tries: number } }
 // The pictures used last, oldest first, by path.
-const pictures = new Map<string, Version & { picture: Shown }>()
-// Those still to be prepared, the newest request last, each with the page that asked for it. One is
-// prepared at a time, `preparing`; the queue is the session's, so a drawing only adds to it.
-let wantedPictures: (Version & { page: string })[] = []
-let preparing: Version | undefined
-let isQueueRunning = false
-let generations = 0
+const pictures = new Map<string, HeldPicture>()
+// Those still to be prepared, the newest request last, and the one that is: a drawing only adds to
+// them. `isAskedAgain`: asked for while it was looked up whether anyone still wants it.
+type PictureJob = Version & { page: string; isAskedAgain?: boolean }
+let wantedPictures: PictureJob[] = []
+let preparing: PictureJob | undefined
+let wakePictures = () => {}
+let workerToken = 0
+let isRedrawDue = false
+// What was drawn before its picture was there, with the page. A drawing that was under way when the
+// picture landed may have missed the redraw; and a request can be lost with the worker that had it.
+const drawnWithout = new Map<string, string>()
+// From the clock, so that numbers given before a reload don't come again.
+let generations = Date.now()
 
 const isSameVersion = (a: Version | undefined, b: Version) => a?.path === b.path && a.size === b.size && a.mtimeMs === b.mtimeMs
+const versionOf = ({ path, size, mtimeMs }: Version): Version => ({ path, size, mtimeMs })
 const cantShow = (reason: string): Shown => ({ state: 'failed', reason })
 
 // A picture, for a drawing: from memory after one stat. What isn't there is asked for and lands in a
@@ -1155,50 +1181,143 @@ async function lookAtPicture($: EngineInterface, path: string, page?: string): P
   const st = await $.fs.stat(path).catch(() => undefined)
   if (st?.kind !== 'file') return { picture: cantShow('file not found') }
   const now: Version = { path, size: st.size, mtimeMs: st.mtimeMs }
-  if (now.size === 0) return { picture: cantShow(UNREADABLE), from: now }
-  if (now.size > PICTURE_BYTES) return { picture: cantShow('it is larger than 50 MB'), from: now }
+  if (isOverSsh) return { picture: cantShow("pictures don't show over ssh"), from: now }
   const held = pictures.get(path)
   if (held) {
+    held.page = asker
     pictures.delete(path)
     pictures.set(path, held)
-    if (isSameVersion(held, now)) return { picture: held.picture, from: held }
+    if (isSameVersion(held, now)) {
+      drawnWithout.delete(path)
+      return { picture: held.picture, from: held }
+    }
   }
-  wantedPictures = wantedPictures.filter(w => w.path !== path)
-  if (!isSameVersion(preparing, now)) {
-    wantedPictures.push({ ...now, page: asker })
-    if (!isQueueRunning) $.clock.after(0, () => { void preparePictures($) })
-  }
+  drawnWithout.set(path, asker)
+  // One to be tried again waits for the next look at the files, whatever is drawn until then.
+  if (!isSameVersion(held?.again, now)) askPicture(now, asker)
   return held?.picture.state === 'ready' ? { picture: held.picture, from: held } : { picture: { state: 'pending' }, from: now }
 }
 
-// Prepare what is wanted, the newest first, until nothing is. Never throws.
-async function preparePictures($: EngineInterface): Promise<void> {
-  if (isQueueRunning) return
-  isQueueRunning = true
-  try {
-    for (let next = wantedPictures.pop(); next; next = wantedPictures.pop()) {
-      const { page, ...version } = next
-      if (!(await isOnScreen($, page)) || isSameVersion(pictures.get(version.path), version)) continue
-      preparing = version
-      const picture = await makePicture($, version).catch(() => cantShow(UNREADABLE))
-      pictures.delete(version.path)
-      pictures.set(version.path, { ...version, picture })
-      for (const old of pictures.keys()) if (pictures.size > PICTURES_KEPT) pictures.delete(old)
-      preparing = undefined
+// Have a picture prepared, the newest request first; one that is being prepared isn't started twice.
+function askPicture(version: Version, page: string): void {
+  wantedPictures = wantedPictures.filter(w => w.path !== version.path)
+  if (preparing && isSameVersion(preparing, version)) {
+    preparing.page = page
+    preparing.isAskedAgain = true
+    return
+  }
+  wantedPictures.push({ ...versionOf(version), page })
+  wakePictures()
+}
+
+// Draw again what shows pictures. The engine refuses a write made while a drawing is under way:
+// tried again shortly, and at each look at the files until it is done.
+async function redrawPictures($: EngineInterface): Promise<void> {
+  isRedrawDue = true
+  for (let tries = 0; tries < 5 && isRedrawDue; tries++) {
+    try {
       await update($, pictureTick, n => n + 1)
+      isRedrawDue = false
+    } catch {
+      await $.clock.sleep(80).catch(() => undefined)
     }
-  } catch { /* the session is going: nothing to draw */ } finally {
-    preparing = undefined
-    isQueueRunning = false
   }
 }
 
-const readPng = async ($: EngineInterface, path: string) =>
-  pngInfo(fromBase64((await $.fs.read(path, { as: 'bytes', offset: 0, length: PNG_HEAD })).base64))
+// Prepares what is wanted, one picture at a time, for as long as the session lasts. It runs on the
+// session's own `$`: a drawing's ends with the drawing, and takes its calls along. It looks at the
+// queue and starts to wait in one go, so no request falls between. Once a newer one has started (the
+// module was loaded again), it ends.
+async function runPictures($: EngineInterface): Promise<void> {
+  const token = (workerToken = Math.max(Date.now(), workerToken + 1))
+  wakePictures()
+  const isMine = async () => token === workerToken && (await read($, pictureWorker).catch(() => 0)) <= token
+  await update($, pictureWorker, was => Math.max(was, token)).catch(() => {})
+  for (;;) {
+    while (wantedPictures.length === 0 && token === workerToken) await new Promise<void>(done => { wakePictures = done })
+    if (!(await isMine())) return
+    const job = wantedPictures.pop()
+    if (!job) continue
+    preparing = job
+    // Whatever goes wrong with one is its own: the next is waiting.
+    await preparePicture($, job, isMine).catch(() => {})
+    if (preparing === job) preparing = undefined
+  }
+}
+
+async function preparePicture($: EngineInterface, job: PictureJob, isMine: () => Promise<boolean>): Promise<void> {
+  let isOver = false
+  // Whether to go on: the page that asked is still on screen, or it was asked for again just now.
+  const isWanted = async () => {
+    if (isOver || !(await isMine())) return false
+    job.isAskedAgain = false
+    if ((await isOnScreen($, job.page).catch(() => true)) || job.isAskedAgain) return !isOver
+    // From here on, a request for it is a new one.
+    if (preparing === job) preparing = undefined
+    return false
+  }
+  if (!(await isWanted())) return
+  // Undefined when there was no answer about the file: an abort, or too long.
+  const made = await inTime($, makePicture($, job, isWanted), PICTURE_MS).catch(() => undefined)
+  isOver = true
+  if (made === LEFT) return
+
+  const version = versionOf(job)
+  const held = pictures.get(job.path)
+  const tries = isSameVersion(held?.again, job) ? (held?.again?.tries ?? 0) + 1 : 1
+  // A file that was a picture may be in the middle of being written: the old one stays for another look.
+  const isOldShown = held?.picture.state === 'ready' && !isSameVersion(held, job)
+  const isSettled = made?.state === 'ready' || tries >= (made ? (isOldShown ? 2 : 1) : PICTURE_TRIES)
+  if (held && isOldShown && !isSettled) {
+    held.again = { ...version, tries }
+    return
+  }
+  pictures.delete(job.path)
+  pictures.set(job.path, { ...version, picture: made ?? cantShow(UNREADABLE), page: job.page, ...(isSettled ? {} : { again: { ...version, tries } }) })
+  for (const old of pictures.keys()) if (pictures.size > PICTURES_KEPT) pictures.delete(old)
+  await redrawPictures($)
+}
+
+// A look at the pictures of the page on screen, every second and a half: prepare again what changed,
+// what is to be tried again, and what has lost its copy, for which the terminal draws a blank box.
+let isLooking = false
+async function refreshPictures($: EngineInterface, page: string): Promise<void> {
+  for (const [path, on] of drawnWithout) {
+    const held = pictures.get(path)
+    if (on === page && (held?.again || preparing?.path === path || wantedPictures.some(w => w.path === path))) continue
+    // Once is enough: a drawing that still shows it notes it again.
+    drawnWithout.delete(path)
+    if (on === page) isRedrawDue = true
+  }
+  if (isRedrawDue) void redrawPictures($)
+  if (isLooking) return
+  isLooking = true
+  try {
+    for (const held of [...pictures.values()].filter(h => h.page === page)) {
+      const st = await inTime($, $.fs.stat(held.path).catch(() => undefined))
+      const now = st?.kind === 'file' && { path: held.path, size: st.size, mtimeMs: st.mtimeMs }
+      if (now && (!isSameVersion(held, now) || isSameVersion(held.again, now))) askPicture(now, page)
+      else if (held.picture.state === 'ready' && held.picture.file !== held.path
+        && (await inTime($, $.fs.exists(held.picture.file).catch(() => true))) === false && pictures.get(held.path) === held) {
+        pictures.delete(held.path)
+        await redrawPictures($)
+      }
+    }
+  } finally {
+    isLooking = false
+  }
+}
+
 // Whether a PNG has its last chunk: the terminal draws nothing of one that was cut short.
 const IEND = [0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]
-async function isWholePng($: EngineInterface, { path, size }: Version): Promise<boolean> {
-  const end = fromBase64((await $.fs.read(path, { as: 'bytes', offset: Math.max(0, size - IEND.length), length: IEND.length })).base64)
+const readBytes = async ($: EngineInterface, path: string, offset: number, length: number): Promise<Uint8Array> => {
+  const got = await inTime($, $.fs.read(path, { as: 'bytes', offset, length }))
+  if (!got) throw new Error('the read took too long')
+  return fromBase64(got.base64)
+}
+const readPng = async ($: EngineInterface, path: string) => pngInfo(await readBytes($, path, 0, PNG_HEAD))
+const isWholePng = async ($: EngineInterface, path: string, size: number): Promise<boolean> => {
+  const end = await readBytes($, path, Math.max(0, size - IEND.length), IEND.length)
   return IEND.every((v, k) => end[k] === v)
 }
 
@@ -1208,13 +1327,28 @@ async function copiesFolder($: EngineInterface): Promise<string | undefined> {
   return base?.startsWith('/') ? `${base.replace(/\/+$/, '')}/file-viewer-pictures` : undefined
 }
 
+// The finished copy of a version, by the start of its name; the rest is the picture's upright size.
+async function findCopy($: EngineInterface, folder: string, start: string): Promise<{ file: string; size: Size } | undefined> {
+  for (const { name, kind, size } of (await inTime($, $.fs.list(folder).catch(() => []))) ?? []) {
+    const m = kind === 'file' && name.startsWith(start) ? /^(\d+)x(\d+)\.png$/.exec(name.slice(start.length)) : null
+    const file = `${folder}/${name}`
+    if (m && (await isWholePng($, file, size).catch(() => false))) return { file, size: { width: Number(m[1]), height: Number(m[2]) } }
+  }
+  return undefined
+}
+
 // A picture as a PNG that the terminal can read: the file itself, or a copy that is converted, made
-// smaller and turned upright. Throws, or says why, when there is none.
-async function makePicture($: EngineInterface, version: Version): Promise<Shown> {
-  const { path, size } = version
+// smaller and turned upright. LEFT once nobody wants it. Throws when there was no answer about the
+// file, as when a run was aborted or took too long.
+const LEFT = Symbol('left')
+async function makePicture($: EngineInterface, job: PictureJob, isWanted: () => Promise<boolean>): Promise<Shown | typeof LEFT> {
+  const { path, size, mtimeMs } = job
+  const until = Date.now() + PICTURE_MS
+  if (size === 0) return cantShow(UNREADABLE)
+  if (size > PICTURE_BYTES) return cantShow('it is larger than 50 MB')
   const isPng = formatName(path) === 'PNG'
   const own = isPng ? await readPng($, path) : null
-  const isWhole = own !== null && (await isWholePng($, version))
+  const isWhole = own !== null && (await isWholePng($, path, size))
   const ready = (file: string, of: Size): Shown => ({ state: 'ready', file, generation: ++generations, size: { width: of.width, height: of.height } })
   if (own && isWhole && size <= PNG_BYTES && Math.max(own.width, own.height) <= PNG_SIDE && !own.turn.degrees && !own.turn.mirror) return ready(path, own)
 
@@ -1222,38 +1356,62 @@ async function makePicture($: EngineInterface, version: Version): Promise<Shown>
   const without = cantShow(isPng && !isWhole ? UNREADABLE : PNG_ONLY)
   const folder = await copiesFolder($)
   if (!folder) return without
-  const run = async (...argv: string[]) => {
-    const ran = await $.process.run(argv, { timeoutMs: SIPS_MS })
+  // A finished copy has a name of its own for each version of a file, and is there only once it is
+  // whole. Until then each step writes a name that nothing else uses.
+  const start = `${fingerprint(path)}-${size}-${mtimeMs}-`
+  const found = await findCopy($, folder, start)
+  if (found) return ready(found.file, found.size)
+  const draft = `${folder}/draft-${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`
+  const drafts: string[] = []
+  let file = path
+
+  // What a command printed; undefined when sips says that the file is no picture.
+  const run = async (...argv: string[]): Promise<string | undefined> => {
+    if (!(await isWanted())) throw LEFT
+    const ran = await $.process.run(argv, { timeoutMs: Math.max(1, Math.min(SIPS_MS, until - Date.now())) })
+    if (ran.exitCode === NO_PICTURE) return undefined
     if (ran.exitCode !== 0) throw new Error(`${argv[0]} exited with ${ran.exitCode}`)
     return ran.stdout
   }
-  // Each step writes a new name, made from the path, size and time, and is the next one's source.
-  const name = `${folder}/${fingerprint(`${path}\n${size}\n${version.mtimeMs}`)}-${Date.now().toString(36)}`
-  let file = path
-  let steps = 0
-  const step = async (...args: string[]) => {
-    const out = `${name}-${++steps}.png`
-    await run(SIPS, ...args, file, '--out', out)
-    // sips can end with 0 and have written nothing.
-    await $.fs.stat(out)
+  // Each step is the next one's source. sips can also end with 0 and have written nothing.
+  const step = async (...args: string[]): Promise<boolean> => {
+    const out = `${draft}-${drafts.length + 1}.png`
+    drafts.push(out)
+    if ((await run(SIPS, ...args, file, '--out', out)) === undefined || !(await $.fs.exists(out))) return false
     file = out
+    return true
   }
   try {
-    const was = own ?? sipsSize(await run(SIPS, '-g', 'pixelWidth', '-g', 'pixelHeight', path))
+    const was = own ?? sipsSize((await run(SIPS, '-g', 'pixelWidth', '-g', 'pixelHeight', path)) ?? '')
     if (!was) return cantShow(UNREADABLE)
     // Without its folder, sips would write a file by the folder's name.
-    if (!(await $.fs.stat(folder).then(() => true, () => false))) await run('/bin/mkdir', '-p', '-m', '700', folder)
-    // -Z makes a small picture larger, too.
-    await step('-s', 'format', 'png', ...(Math.max(was.width, was.height) > COPY_SIDE ? ['-Z', String(COPY_SIDE)] : []))
+    if (!(await $.fs.exists(folder))) await run('/bin/mkdir', '-p', '-m', '700', folder)
+    const longer = Math.max(was.width, was.height)
+    const isTiny = isSvgPath(path) && longer < SVG_LEAST
+    // -Z makes a small picture larger, too; and it fails where the shorter side would come to nothing.
+    const side = isTiny ? SVG_SIDE : longer > COPY_SIDE && Math.min(was.width, was.height) * COPY_SIDE >= longer ? COPY_SIDE : 0
+    if (!(await step('-s', 'format', 'png', ...(side ? ['-Z', String(side)] : [])))) return cantShow(UNREADABLE)
     // sips leaves the turn to whoever draws the copy, as a tag. It stays in the turned copy as well, so
     // it is read once, here. Two runs: in one, sips doesn't mirror and turn in the order given.
     const copy = await readPng($, file)
     if (!copy) return cantShow(UNREADABLE)
-    if (copy.turn.mirror) await step('-f', 'horizontal')
-    if (copy.turn.degrees) await step('-r', String(copy.turn.degrees))
-    return ready(file, turned(was, copy.turn))
-  } catch {
-    return (await $.fs.stat(SIPS).then(() => true, () => false)) ? cantShow(UNREADABLE) : without
+    if (copy.turn.mirror && !(await step('-f', 'horizontal'))) return cantShow(UNREADABLE)
+    if (copy.turn.degrees && !(await step('-r', String(copy.turn.degrees)))) return cantShow(UNREADABLE)
+    const upright = turned(isTiny ? copy : was, copy.turn)
+    // Changed while it was converted: this copy isn't that version's, so it doesn't get its name.
+    const st = await inTime($, $.fs.stat(path).catch(() => undefined))
+    if (st?.size === size && st.mtimeMs === mtimeMs) {
+      const finished = `${folder}/${start}${upright.width}x${upright.height}.png`
+      if (await $.fs.rename(file, finished).then(() => true, () => false)) { drafts.pop(); file = finished }
+    }
+    return ready(file, upright)
+  } catch (error) {
+    if (error === LEFT) return LEFT
+    if (await $.fs.exists(SIPS)) throw error
+    return without
+  } finally {
+    // Only what was written here, and not the copy that is used.
+    for (const old of drafts) if (old !== file) void $.fs.remove(old).catch(() => {})
   }
 }
 
@@ -1282,9 +1440,9 @@ let landingFor = 0
 // How long a folder may take to list, and one thing may hold back the next.
 const LIST_MS = 5000
 
-// What `work` gives, or undefined once it has taken LIST_MS.
-const inTime = <T,>($: EngineInterface, work: Promise<T>): Promise<T | undefined> =>
-  Promise.race([work, $.clock.sleep(LIST_MS).then(() => undefined, () => work)])
+// What `work` gives, or undefined once it has taken `ms`.
+const inTime = <T,>($: EngineInterface, work: Promise<T>, ms = LIST_MS): Promise<T | undefined> =>
+  Promise.race([work, $.clock.sleep(ms).then(() => undefined, () => work)])
 
 // How the pane is opened beside its title: asking for the keyboard, or filling the window
 // (an open that does not say so takes a full pane back to the side).
@@ -2427,6 +2585,10 @@ export const register: Register = (on, options) => {
   })
 
   on('session.start', async ($, e, next) => {
+    isOverSsh = !!((await $.env.get('SSH_CONNECTION').catch(() => undefined)) || (await $.env.get('SSH_TTY').catch(() => undefined)))
+    // Once this hook is over. Raised again after a reload, for the module that was loaded.
+    const startPictures = () => { void runPictures($) }
+    void $.clock.sleep(0).then(startPictures, startPictures)
     await $.command.register({
       name: 'view',
       description: 'Show a file or a folder in the side pane: /view path/to/file.md or /view . (relative, ~ or absolute)',
@@ -2454,8 +2616,7 @@ export const register: Register = (on, options) => {
       await loadBookmarks($)   // another session may have changed them
       const now = await read($, viewed)
       if (!now.path) return
-      // Should a drawing's timer never have come back.
-      if (wantedPictures.length > 0) void preparePictures($)
+      void refreshPictures($, now.path).catch(() => {})
       // A tree: every second tick, its expanded folders. Only that lists; the look below
       // at the root's own time redraws at most.
       folderTicks = now.kind === 'dir' ? folderTicks + 1 : 0
@@ -2943,10 +3104,13 @@ export const register: Register = (on, options) => {
 
     // A picture file, fitted to the rows and columns there are. It is prepared outside the drawing.
     const picturePage = async () => {
-      const { picture, from } = await lookAtPicture($, path, path)
+      let { picture, from } = await lookAtPicture($, path, path)
+      const when = from && (await modifiedAt($, from.mtimeMs))
+      // The date can take longer than the picture.
+      if (picture.state === 'pending') ({ picture, from } = await lookAtPicture($, path, path))
       const isTerminal = e.surface === 'terminal'
       const dims = picture.state === 'ready' ? `${picture.size.width} × ${picture.size.height} · ` : ''
-      const facts = from && <Text dimColor wrap="truncate-end">{`${dims}${formatName(path)} · ${formatSize(from.size)} · modified ${await modifiedAt($, from.mtimeMs)}`}</Text>
+      const facts = from && <Text dimColor wrap="truncate-end">{`${dims}${formatName(path)} · ${formatSize(from.size)} · modified ${when}`}</Text>
       const drawPicture = async ({ file, generation, size }: Extract<Picture, { state: 'ready' }>) => {
         // Each time: it changes with the terminal's font.
         const { value: cell } = await $.state.get({ plugin: 'engine', key: 'cellPixels' })
@@ -2960,10 +3124,12 @@ export const register: Register = (on, options) => {
           </Box>
         )
       }
-      const content = picture.state === 'pending' ? <Text dimColor>loading picture…</Text>
+      const elsewhere = <Text dimColor>Pictures show only in the terminal</Text>
+      const content = isOverSsh && from ? (isTerminal ? <Text dimColor>{OVER_SSH}</Text> : elsewhere)
+        : picture.state === 'pending' ? <Text dimColor>loading picture…</Text>
         : picture.state === 'failed' ? <Text color="warning">{`Couldn't show this picture: ${picture.reason}`}</Text>
         : isTerminal ? await drawPicture(picture)
-        : <Text dimColor>Pictures show only in the terminal</Text>
+        : elsewhere
       return (
         <Box flexDirection="column">
           {header}
