@@ -177,6 +177,7 @@ const LOADING = 'loading picture…'
 const because = (reason: string) => `Couldn't show this picture: ${reason}`
 const UNREADABLE = because("the file can't be read as a picture")
 const PNG_ONLY = because('only PNG pictures can be shown on this system')
+const NEEDS_MACOS = because('this PNG needs converting, which works only on macOS')
 
 // ---- what is shown ----
 
@@ -358,7 +359,7 @@ test('a picture deleted while it is open says so', async ($, on) => {
 test('with no sips, only PNGs the terminal can read itself are shown', async ($, on) => {
   const s = seat(on, { '/q4/a.jpg': { width: 10, height: 10 }, '/q4/ok.png': png(30, 20), '/q4/big.png': png(5000, 20), '/q4/text.png': 'just words' }, { scratchpadDir: '/scratch', hasSips: false })
   const ui = await open($, '/q4/a.jpg')
-  for (const [name, says] of [['a.jpg', PNG_ONLY], ['big.png', PNG_ONLY], ['text.png', UNREADABLE]] as const) {
+  for (const [name, says] of [['a.jpg', PNG_ONLY], ['big.png', NEEDS_MACOS], ['text.png', UNREADABLE]] as const) {
     await view($, `/q4/${name}`)
     await s.clock.settle()
     expect([name, await doc(ui)]).toEqual([name, says])
@@ -366,6 +367,17 @@ test('with no sips, only PNGs the terminal can read itself are shown', async ($,
   await view($, '/q4/ok.png')
   await s.clock.settle()
   expect((await image(ui)).source.file).toBe('/q4/ok.png')
+  await ui.unmount()
+})
+
+test('a PNG that needs converting says so where there is no sips', async ($, on) => {
+  const s = seat(on, { '/q7/big.png': png(5000, 20), '/q7/turned.png': png(30, 20, 6) }, { scratchpadDir: '/scratch', hasSips: false })
+  const ui = await open($, '/q7/big.png')
+  for (const name of ['big.png', 'turned.png']) {
+    await view($, `/q7/${name}`)
+    await s.clock.settle()
+    expect([name, await doc(ui)]).toEqual([name, NEEDS_MACOS])
+  }
   await ui.unmount()
 })
 
@@ -452,6 +464,47 @@ test('the pane notices by itself that its picture has changed', async ($, on) =>
   await s.clock.settle()
   expect((await foot(ui))[0]).toContain('60 × 40')
   await ui.unmount()
+})
+
+test('once the pane is closed no picture is prepared, and opened again it shows the one there is now', async ($, on) => {
+  const path = '/r5/a.jpg'
+  const s = seat(on, { [path]: { width: 30, height: 20 } })
+  const ui = await open($, path)
+  await s.clock.settle()
+  expect((await foot(ui))[0]).toContain('30 × 20')
+  await ui.press({ key: 'close-chip' })
+  await ui.unmount()
+  s.runs.length = 0
+  s.stats.length = 0
+  s.disk[path] = { width: 60, height: 40 }
+  s.times[path] = 2
+  for (let k = 0; k < 3; k++) await look(s)
+  // The look at the page's own file is all there is.
+  expect([s.runs, s.stats.length]).toEqual([[], 3])
+  await view($, '')
+  const again = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await s.clock.settle()
+  expect((await foot(again))[0]).toContain('60 × 40')
+  await again.unmount()
+})
+
+test('what is queued when the pane closes is dropped, and the one being prepared stops at its next step', async ($, on) => {
+  const s = seat(on, { '/r6/n.md': '![a](a.jpg)\n\n![b](b.jpg)', '/r6/a.jpg': { width: 30, height: 20 }, '/r6/b.jpg': { width: 30, height: 20 } })
+  const { gate, go } = hold()
+  s.gates['/r6/a.jpg'] = gate
+  const ui = await open($, '/r6/n.md')
+  await s.clock.settle()
+  await ui.press({ key: 'close-chip' })
+  await ui.unmount()
+  go()
+  await look(s)
+  await look(s)
+  expect([s.runs.map(r => r.at(-1)), copies(s)]).toEqual([['/r6/a.jpg'], []])
+  await view($, '')
+  const again = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await s.clock.settle()
+  expect((await again.findAll({ type: 'Image' })).length).toBe(2)
+  await again.unmount()
 })
 
 test('ten quick steps through a folder convert only the last', async ($, on) => {
@@ -590,6 +643,54 @@ test('a line or a heading asked of a picture without text is ignored', async ($,
     expect(said).toContain('Showing /t3/a.jpg beside the chat')
   }
   expect([s.reads, s.toasts]).toEqual([[], []])
+})
+
+// Its code with find, as any file of code, and no switch: a picture of it can't be drawn.
+const isCode = async (ui: Any, s: Seat) => {
+  const keys = (await ui.findAll({ type: 'Button' })).map((b: Any) => b.props.hotkey)
+  expect((await ui.findAll({ type: 'Code' })).map((c: Any) => c.props.source).join('\n')).toBe(SVG)
+  expect([await ui.find({ key: 'raw' }), keys.includes('r'), keys.includes('/'), await image(ui)]).toEqual([undefined, false, true, undefined])
+  expect([s.runs, await foot(ui)]).toEqual([[], [expect.stringContaining('characters')]])
+}
+
+test('outside the terminal an SVG opens as its code, and nothing is converted', async ($, on) => {
+  const s = seat(on, { '/t7/a.svg': drawing() })
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  for (const surface of ['desktop', 'vscode', 'mobile'] as const) {
+    await view($, '/t7/a.svg')
+    const ui: Any = await $.ui.mount({ ...PANE, surface } as Any)
+    await look(s)
+    await isCode(ui, s)
+    await ui.unmount()
+  }
+})
+
+for (const [where, world] of [
+  ['over ssh', { env: { SSH_TTY: 'x' } }], ["in macOS's own Terminal", { env: { TERM_PROGRAM: 'Apple_Terminal' } }], ['without sips', { hasSips: false }],
+] as const) test(`an SVG opens as its code ${where}, at a line too`, async ($, on) => {
+  const s = seat(on, { '/t8/a.svg': drawing() }, { scratchpadDir: '/scratch', ...world })
+  const ui = await open($, '/t8/a.svg')
+  await look(s)
+  await isCode(ui, s)
+  await meanwhile(s, view($, '/t8/a.svg:12'))
+  await ui.drawn()
+  expect(!!(await ui.find({ type: 'Text', text: /▶ line 12/ }))).toBe(true)
+  await isCode(ui, s)
+  await ui.unmount()
+})
+
+test("in macOS's own Terminal a photo has its message, and nothing is read or run", async ($, on) => {
+  const s = seat(on, { '/t9/a.png': png(30, 20), '/t9/b.jpg': { width: 30, height: 20 } }, { scratchpadDir: '/scratch', env: { TERM_PROGRAM: 'Apple_Terminal' } })
+  const ui = await open($, '/t9/a.png')
+  for (const [name, format] of [['a.png', 'PNG'], ['b.jpg', 'JPG']]) {
+    await view($, `/t9/${name}`)
+    await ui.drawn()
+    await look(s)
+    expect([await doc(ui), await image(ui)]).toEqual(["This terminal can't show pictures", undefined])
+    expect((await foot(ui))[0]).toMatch(new RegExp(`^${format} · .* · modified …$`))
+  }
+  expect([s.reads, s.runs]).toEqual([[], []])
+  await ui.unmount()
 })
 
 test('r left on for another file leaves pictures as they are', async ($, on) => {

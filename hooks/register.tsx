@@ -976,7 +976,8 @@ const helpText = () => [
 
 const KEYS = [
   '- folders: `/view <folder>` shows a tree (click or Enter opens); **.** next file, **,** previous, **-** up to the tree, **h** hidden files, **/** filter by name',
-  '- pictures: /view photo.jpg shows it fitted to the pane; local pictures in a Markdown file show in place; **r** shows an SVG\'s code',
+  '- pictures: `/view photo.jpg` shows it fitted to the pane; local pictures in a Markdown file show in place, with the alt text or the file\'s name under them; click that to open one (**←** comes back, or **[** after a click in the pane)',
+  '- an HTML `<img>` on one line shows too, alone or inside a one-line `<p>`, `<a>`, `<div>` or `<picture>`; spread over several lines it stays text',
   '- CSV and TSV files open as a table: scroll the rows, **<** and **>** move the columns, click a cell to copy all of it; **r** shows the plain file',
   '- **❝** shows Claude\'s latest reply here (‹ › for earlier ones, ⧉ md copies it as Markdown); it also opens by itself when Claude asks you a question',
   '- a click on a paragraph, list item or quote copies it as plain text (code blocks, tables and headings keep their own buttons); turn **Click to copy** off in the plugin\'s settings and the **⧉ text** buttons come back (a section or a reply as plain text)',
@@ -993,7 +994,7 @@ const KEYS = [
   '- **/** find in this file, **Enter** or **n** next match, **p** the one before',
   '- hover a heading for **⧉ copy** (the section as written) and **@ ask** (puts its file and lines in your prompt); with Click to copy off, **⧉ text** too (plain text, paragraphs joined)',
   '- a green bar marks paragraphs changed since you opened the file; **↓ next** visits them, **✓ seen** clears them',
-  '- **c** copy the file path (or click it), **r** switch between the raw source and the formatted page',
+  '- **c** copy the file path (or click it), **r** switch between raw and formatted, for every file that has both',
   '- **[** back to the file before, **]** forward again (the arrows at the top left)',
   '- **b** bookmark or unbookmark this file (the star at the top right)',
   '- **l** show or hide the bookmark list (the bookmark at the top left), **1-9** open bookmark 1 to 9',
@@ -1228,12 +1229,17 @@ const PICTURES_KEPT = 100
 
 const UNREADABLE = "the file can't be read as a picture"
 const PNG_ONLY = 'only PNG pictures can be shown on this system'
+const NEEDS_MACOS = 'this PNG needs converting, which works only on macOS'
 const OVER_SSH = "Pictures don't show over ssh"
 // The terminal is on another machine then, and can't read this one's files. Read once a session.
 let isOverSsh = false
 // macOS's own Terminal draws no pictures. Of the others that don't, none says so for sure.
 const NO_PICTURES = "This terminal can't show pictures"
 let isPlainTerminal = false
+// Why this session's terminal shows no picture at all, if it doesn't: nothing is read or run for one.
+const noPictures = () => (isOverSsh ? OVER_SSH : isPlainTerminal ? NO_PICTURES : undefined)
+// Without it, an SVG can't be drawn. Looked up once a session.
+let hasSips = true
 
 // `file`: the PNG to show, the original or a converted copy. `size`: the original's, put upright.
 // `generation`: another number for each picture prepared, so that the terminal reads a path again.
@@ -1254,6 +1260,8 @@ let preparing: PictureJob | undefined
 let wakePictures = () => {}
 let workerToken = 0
 let isRedrawDue = false
+// The person, or a key of the pane, has closed it: nothing is prepared until it is drawn again.
+let isPaneClosed = false
 // What was drawn before its picture was there, with the page. A drawing that was under way when the
 // picture landed may have missed the redraw; and a request can be lost with the worker that had it.
 const drawnWithout = new Map<string, string>()
@@ -1312,7 +1320,8 @@ function lookUp(path: string, now: Version | NoAnswer | undefined, asker: string
     return { picture: cantShow(now ? UNREADABLE : 'file not found') }
   }
   unseen.delete(path)
-  if (isOverSsh) return { picture: cantShow("pictures don't show over ssh"), from: now }
+  const without = noPictures()
+  if (without) return { picture: cantShow(`${without[0]?.toLowerCase()}${without.slice(1)}`), from: now }
   const held = pictures.get(path)
   if (held) {
     held.page = asker
@@ -1391,7 +1400,7 @@ async function preparePicture($: EngineInterface, job: PictureJob, isMine: () =>
   const isWanted = async () => {
     if (isOver || !(await isMine())) return false
     job.isAskedAgain = false
-    if ((await isOnScreen($, job.page).catch(() => true)) || job.isAskedAgain) return !isOver
+    if (((await isOnScreen($, job.page).catch(() => true)) && !isPaneClosed) || job.isAskedAgain) return !isOver
     // From here on, a request for it is a new one.
     if (preparing === job) preparing = undefined
     return false
@@ -1425,6 +1434,7 @@ async function preparePicture($: EngineInterface, job: PictureJob, isMine: () =>
 // A file that went, or came, is drawn again.
 let isLooking = false
 async function refreshPictures($: EngineInterface, page: string): Promise<void> {
+  if (isPaneClosed) return
   for (const [path, on] of drawnWithout) {
     const held = pictures.get(path)
     if (on === page && (held?.again || preparing?.path === path || wantedPictures.some(w => w.path === path))) continue
@@ -1520,9 +1530,9 @@ async function makePicture($: EngineInterface, job: PictureJob, isWanted: () => 
   if (own && isWhole && size <= PNG_BYTES && Math.max(own.width, own.height) <= PNG_SIDE && !own.turn.degrees && !own.turn.mirror) return ready(path, own)
 
   // Why not, where there is no sips: a .png that is no whole PNG shows nowhere.
-  const without = cantShow(isPng && !isWhole ? UNREADABLE : PNG_ONLY)
+  const without = async () => cantShow(!isPng ? PNG_ONLY : !isWhole ? UNREADABLE : (await $.fs.exists(SIPS)) ? PNG_ONLY : NEEDS_MACOS)
   const folder = await copiesFolder($)
-  if (!folder) return without
+  if (!folder) return without()
   // A finished copy has a name of its own for each version of a file, and is there only once it is
   // whole. Until then each step writes a name that nothing else uses.
   const start = `${fingerprint(path)}-${size}-${mtimeMs}-`
@@ -1576,7 +1586,7 @@ async function makePicture($: EngineInterface, job: PictureJob, isWanted: () => 
   } catch (error) {
     if (error === LEFT) return LEFT
     if (await $.fs.exists(SIPS)) throw error
-    return without
+    return without()
   } finally {
     // Only what was written here, and not the copy that is used.
     for (const old of drafts) if (old !== kept) void $.fs.remove(old).catch(() => {})
@@ -2098,16 +2108,22 @@ const titleOf = (path: string) => (path === REPLY ? "Claude's reply" : path === 
 // lands. `rows`: how tall the document's pictures were when the terminal drew it last, if it has.
 type Place = { key: string; block: 'start' | 'center'; request: number; body: string; rows?: string }
 let place: Place | undefined
-// The document with pictures that the terminal drew last: for which landing, how tall its pictures
-// are, whether any is still to come, and the keys of its parts.
-type DrawnDoc = { body: string; request: number; rows: string; isPending: boolean; keys: Set<string> }
+// The document with pictures that the terminal drew last: for which landing, since when it is on
+// screen (0 where it came without a picture), how tall its pictures are, whether any is still to
+// come, and the keys of its parts. `rows` is missing while its outline has its place. There is none
+// once its raw text, another page or no pane is there instead.
+type DrawnDoc = { path: string; body: string; request: number; since: number; rows?: string; isPending: boolean; keys: Set<string> }
 let drawnDoc: DrawnDoc | undefined
 // The terminal's drawings of the pane so far.
 let drawings = 0
+// A document that comes back brings its pictures back: the engine can answer a scroll before they have
+// their height, also when none of them is still to come. They have it this long after the drawing.
+const LAID_OUT_MS = 100
 const placeOf = (key: string, block: Place['block'], request: number): Place | undefined => {
-  if (!pictured?.parts.size || isOverSsh || isPlainTerminal) return undefined
+  // Only a document's blocks and their parts have pictures among them.
+  if (!pictured?.parts.size || noPictures() || !/^[bp]\d/.test(key)) return undefined
   const { body } = pictured
-  const drawn = drawnDoc?.body === body ? drawnDoc : undefined
+  const drawn = drawnDoc?.body === body && drawnDoc.rows !== undefined && Date.now() - drawnDoc.since >= LAID_OUT_MS ? drawnDoc : undefined
   return drawn?.request === request && !drawn.isPending ? undefined : { key, block, request, body, ...(drawn ? { rows: drawn.rows } : {}) }
 }
 // The person moved the window. A click moves the ring to what it presses, maybe after the press has
@@ -2127,10 +2143,15 @@ const personMoved = (by: 'scroll' | 'ring') => {
 async function scrollTo($: EngineInterface, to: 'start' | { key: string }, block: 'start' | 'center', request = landingFor, most = 8): Promise<void> {
   for (let tries = 0; tries < most && landingFor === request; tries++) {
     const next = to === 'start' ? undefined : placeOf(to.key, block, request)
+    // From here on, so that the ring of the click that asked doesn't count as a move.
+    jumpedAt = Date.now()
+    const moves = personMoves
     const moved = await $.ui.scroll({ to, in: PANE, block }).catch(() => ({ deny: 'failed' }))
     if (!('deny' in moved) || moved.deny === undefined) {
-      place = next
+      // Not for a person who moved on while the scroll was answered.
+      place = personMoves === moves ? next : undefined
       jumpedAt = Date.now()
+      if (place) void keepPlace($, 5)
       return
     }
     await $.clock.sleep(80).catch(() => undefined)
@@ -2144,28 +2165,57 @@ async function scrollToLine($: EngineInterface, block: string, part: string | un
 }
 // Back to the place where it was, once the pictures above it have another height. `looks`: how often
 // to see whether they have, a moment apart: the drawing follows the redraw that was asked for.
+// One at a time for a place: a newer one takes over, with the looks that the other had left. (That
+// one's `$` can be a drawing's, and end with it.)
+let keeping: { place: Place; looks: number } | undefined
 async function keepPlace($: EngineInterface, looks = 1): Promise<void> {
+  const was = place
+  if (!was) return
+  const mine = keeping = { place: was, looks: Math.max(looks, keeping?.place === was ? keeping.looks : 0) }
+  const isOver = () => keeping !== mine || place !== was || was.request !== landingFor
   const pause = () => $.clock.sleep(80).catch(() => undefined)
-  for (let k = 0; k < looks; k++) {
+  for (let k = 0; mine.looks > 0; k++, mine.looks--) {
     if (k > 0) await pause()
-    const was = place
-    if (!was || was.request !== landingFor) return
-    if (drawnDoc?.body !== was.body || drawnDoc.request !== was.request) continue
+    if (isOver()) return
+    // Not on screen: there is nothing to scroll to.
+    if (drawnDoc?.body !== was.body || drawnDoc.request !== was.request || drawnDoc.rows === undefined) continue
     const { rows, isPending } = drawnDoc
     const isLast = !isPending
     const isMoved = rows !== was.rows
     if (isMoved) {
       // Until that drawing is on screen.
       await pause()
-      if (place !== was || was.request !== landingFor) return
+      if (isOver()) return
       const moved = await $.ui.scroll({ to: { key: was.key }, in: PANE, block: was.block }).catch(() => ({ deny: 'failed' }))
-      if ('deny' in moved && moved.deny !== undefined) return
+      if ('deny' in moved && moved.deny !== undefined) break
       was.rows = rows
     }
     if (isLast && place === was) place = undefined
-    if (isLast || isMoved) return
+    if (isLast || isMoved) break
+  }
+  if (keeping === mine) keeping = undefined
+}
+
+// While the pane closes, and once it has: what is queued for it is dropped, and no jump is kept.
+// Where something keeps it open, all goes on.
+async function closing<T>(close: () => Promise<T>): Promise<T> {
+  isPaneClosed = true
+  let isKept = true
+  try {
+    const done = await close()
+    isKept = (done as { deny?: string } | undefined)?.deny !== undefined
+    return done
+  } finally {
+    if (isKept) isPaneClosed = false
+    // Unless it was drawn again meanwhile.
+    if (isPaneClosed) {
+      wantedPictures = []
+      place = undefined
+      drawnDoc = undefined
+    }
   }
 }
+const closePane = ($: EngineInterface): Promise<void> => closing(() => $.ui.close({ id: PANE }))
 
 // The caption that a picture was opened from as a page, and its document's text then: [ leads back
 // to it, until the document is left or opened in another way.
@@ -2851,6 +2901,7 @@ export const register: Register = (on, options) => {
     // One started from it, as kitty can be, may have kept its name.
     isPlainTerminal = (await $.env.get('TERM_PROGRAM').catch(() => undefined)) === 'Apple_Terminal'
       && !(await $.env.get('TERM').catch(() => undefined))?.includes('kitty')
+    hasSips = await $.fs.exists(SIPS).catch(() => true)
     // Once this hook is over. Raised again after a reload, for the module that was loaded.
     const startPictures = () => { void runPictures($) }
     void $.clock.sleep(0).then(startPictures, startPictures)
@@ -2910,7 +2961,7 @@ export const register: Register = (on, options) => {
   on('command.run', { command: 'view' }, async ($, e) => {
     const typed = e.args.trim()
     if (typed === '--close') {
-      await $.ui.close({ id: PANE })
+      await closePane($)
       const { path: last } = await read($, viewed)
       return { text: last ? `Closed the pane. /view reopens ${last}` : 'Closed the pane.' }
     }
@@ -3005,6 +3056,9 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
+  // The person's own close. A plugin may not hear of those it makes itself: those go through `closePane`.
+  on('ui.close', { id: PANE }, ($, e, next) => closing(() => next(e)))
+
   // A table draws only the rows on screen: a scroll moves which ones those are, and the engine's
   // own window stays at its top. Every other page's scroll is the engine's, as it came.
   on('ui.scroll', { requestId: PANE }, async ($, e, next) => {
@@ -3037,6 +3091,7 @@ export const register: Register = (on, options) => {
     const { Box, Text, Markdown, Button, Input, Code, Image } = $.ui.resolve(e)
     const drawnFor = landingFor
     const drawing = e.surface === 'terminal' ? ++drawings : 0
+    isPaneClosed = false
     const isReplaced = () => drawing > 0 && drawing !== drawings
     const { path, kind } = await read($, viewed)
     const isDir = kind === 'dir'
@@ -3065,7 +3120,11 @@ export const register: Register = (on, options) => {
     const showsDiagram = isDiagramFile && !isRaw
     const isTableFile = !isDir && !isPage(path) && isTablePath(path)
     const isSvgFile = !isDir && !isPage(path) && isSvgPath(path)
-    const showsPicture = !isDir && !isPage(path) && isPicturePath(path) && !(isSvgFile && isRaw)
+    // Where an SVG can't be drawn it is a file of code, with no switch.
+    const isSvgDrawn = isSvgFile && e.surface === 'terminal' && !noPictures() && hasSips
+    const showsPicture = !isDir && !isPage(path) && isPicturePath(path) && (!isSvgFile || (isSvgDrawn && !isRaw))
+    // Another page, or the raw text, has the place of the document drawn before.
+    if (drawing && !isReplaced() && (drawnDoc?.path !== path || isRaw)) drawnDoc = undefined
     // VS Code and the phone draw a Button card as its label alone, which would hide the text:
     // there prose stays Markdown, and the ⧉ text buttons stay.
     const isClickCopy = isClickToCopy && (e.surface === 'terminal' || e.surface === 'desktop')
@@ -3138,7 +3197,7 @@ export const register: Register = (on, options) => {
           {!isPage(path) && <Text> </Text>}
           {chip('help', '?', toggleHelp)}
           <Text> </Text>
-          {chip('close-chip', '✕', () => $.ui.close({ id: PANE }))}
+          {chip('close-chip', '✕', () => closePane($))}
         </Box>
       </Box>
       {isMemory ? (
@@ -3171,7 +3230,7 @@ export const register: Register = (on, options) => {
         {!isDir && (
           <Box flexDirection="row" columnGap={2}>
             <Button key="ask-file" plain dimColor label="@ ask" onPress={() => ask(`${path} `)} />
-            {(isMarkdown || isDiagramFile || isTableFile || isSvgFile) && <Button key="raw" plain dimColor label={isRaw ? 'formatted' : 'raw'} onPress={toggleRaw} />}
+            {(isMarkdown || isDiagramFile || isTableFile || isSvgDrawn) && <Button key="raw" plain dimColor label={isRaw ? 'formatted' : 'raw'} onPress={toggleRaw} />}
           </Box>
         )}
       </Box>
@@ -3266,7 +3325,7 @@ export const register: Register = (on, options) => {
       !isPage(path) && <Button key="key-up" plain hotkey="-" label="up to the folder" onPress={() => goUp($, seat)} />,
       !isPage(path) && !isDir && <Button key="key-next-file" plain hotkey="." label="next file" onPress={() => stepInFolder($, 1, seat)} />,
       !isPage(path) && !isDir && <Button key="key-prev-file" plain hotkey="," label="previous file" onPress={() => stepInFolder($, -1, seat)} />,
-      <Button key="close" plain hotkey="q" label="close" onPress={() => $.ui.close({ id: PANE })} />,
+      <Button key="close" plain hotkey="q" label="close" onPress={() => closePane($)} />,
     ]
     const sharedKeys = [
       <Button key="key-bookmark" plain hotkey="b" label="bookmark" onPress={toggleMark} />,
@@ -3407,7 +3466,8 @@ export const register: Register = (on, options) => {
         )
       }
       const elsewhere = <Text dimColor>Pictures show only in the terminal</Text>
-      const content = isOverSsh && from ? (isTerminal ? <Text dimColor>{OVER_SSH}</Text> : elsewhere)
+      const without = noPictures()
+      const content = without && from ? (isTerminal ? <Text dimColor>{without}</Text> : elsewhere)
         : picture.state === 'pending' ? <Text dimColor>loading picture…</Text>
         : picture.state === 'failed' ? <Text color="warning">{`Couldn't show this picture: ${picture.reason}`}</Text>
         : isTerminal ? await drawPicture(picture)
@@ -3775,7 +3835,7 @@ export const register: Register = (on, options) => {
     const keyOnly = (
       <Box display="none">
         {sharedKeys}
-        {rawKey}
+        {(!isSvgFile || isSvgDrawn) && rawKey}
         <Button key="key-outline" plain hotkey="o" label="outline" onPress={toggleOutline} />
         {findKeys(moveFind)}
       </Box>
@@ -4274,7 +4334,8 @@ export const register: Register = (on, options) => {
           continue
         }
         const target = resolvePath(decoded(file), base, homeDir)
-        if (BINARY_EXT.test(target)) continue
+        // A picture opens as one. One that is itself a link's label isn't what that link leads to.
+        if (isPicturePath(target) ? link.label.startsWith('![') : BINARY_EXT.test(target)) continue
         if (!(await $.fs.stat(target).then(st => st.kind === 'file' || st.kind === 'dir', () => false))) {
           row.push({ label: `✗ ${link.label} (missing)`, key: `link:${n}:${k}`, go: () => $.ui.toast(`Not found: ${showPath(target)}`) })
           continue
@@ -4289,11 +4350,12 @@ export const register: Register = (on, options) => {
     // From the part there is no room for, the rest of the paragraph is text, as it is without pictures.
     const inParts = new Set<number>()
     const heights: number[] = []
+    let hasImages = false
     const keys = new Set<string>()
     let isPending = false
     const documentPictures = async () => {
       const first = shownPictures(parts)
-      const without = isOverSsh ? OVER_SSH : isPlainTerminal ? NO_PICTURES : undefined
+      const without = noPictures()
       const { value: cell } = await $.state.get({ plugin: 'engine', key: 'cellPixels' })
       // Last, so that nothing is waited for between this look and the drawing.
       const looks = without ? [] : await lookAtPictures($, first.map(p => p.path), path, isReplaced)
@@ -4308,6 +4370,7 @@ export const register: Register = (on, options) => {
         // At most three lines: alt text has no limit of its own.
         const name = cutCells(oneLine(p.alt).trim() || oneLine(baseName(p.path)), Math.max(8, 3 * room - dims.length))
         const alt = `${name} · this terminal can't show pictures`
+        if (ready) hasImages = true
         const box = ready && fitCells(ready.size, { columns: room, rows: most }, cell ?? { width: 8, height: 16 })
         const note = p.isLate ? '' : without ?? (picture?.state === 'failed' ? `Couldn't show this picture: ${picture.reason}` : '')
         const isLoading = !p.isLate && !without && (!picture || picture.state === 'pending')
@@ -4375,7 +4438,11 @@ export const register: Register = (on, options) => {
       if (drawn) inParts.add(n)
       prose.set(n, drawn ?? drawProse(seg.text, n))
     }
-    if (draw && !isReplaced()) drawnDoc = { body, request: drawnFor, rows: heights.join(), isPending, keys: pinned.outline ? new Set() : keys }
+    if (draw && !isReplaced()) {
+      const was = drawnDoc?.body === body && drawnDoc.rows !== undefined ? drawnDoc : undefined
+      drawnDoc = pinned.outline ? { path, body, request: drawnFor, since: 0, isPending: true, keys: new Set() }
+        : { path, body, request: drawnFor, since: was?.since ?? (hasImages ? Date.now() : 0), rows: heights.join(), isPending, keys }
+    }
     // A diagram file is one diagram, charged like a block of a page: what it draws must fit
     // the engine's limits (MAX_BYTES characters, CARD_NODES nodes), or it says the pane is full.
     let fileDrawing: RenderChildren = null

@@ -4,12 +4,14 @@ What each version of `file-viewer` added. After an update, the first session sho
 
 ## 0.14.0 (2026-12-14)
 - `/view photo.jpg` shows the picture, fitted to the pane and never larger than its real size, where it used to show a message about a binary file. The footer gives its size in pixels, format, file size and modified time. Files: `.png .jpg .jpeg .gif .webp .heic .svg .bmp .tif .tiff .ico`.
-- In a Markdown file, a picture on a line of its own, starting in the first column, with a local path, shows in place with its caption under it (at most half the pane's height, at most 20 per document). Click the caption to open the picture; `[` comes back. Pictures in lists, quotes, tables, code and comments stay text.
-- Only Ghostty and kitty draw pictures. iTerm2 and tmux show a line of text instead, as do macOS's own Terminal, VS Code, the desktop app and the phone app. Over ssh the pane says so. VS Code, the desktop app, the phone app and kitty have not been tried.
-- A PNG up to 4,096 pixels a side and 20 MB is shown as it is. Every other format is converted with macOS's `sips`, so on other systems only PNG shows. A file over 50 MB is refused.
+- In a Markdown file, a picture on a line of its own, starting in the first column, with a local path, shows in place with its caption under it (at most half the pane's height, at most 20 per document). The caption is the alt text, or the file's name where there is none. Click it to open the picture. `←` comes back, or `[` after a click in the pane. An HTML `<img>` works on one line, alone or inside a `<p>`, `<a>`, `<div>` or `<picture>`; one spread over several lines stays text. Pictures in lists, quotes, tables, code and comments stay text.
+- Only Ghostty and kitty draw pictures. iTerm2 and tmux show a line of text instead, as do macOS's own Terminal, VS Code, the desktop app and the phone app. Over ssh the pane says so. VS Code, the desktop app, the phone app and kitty have not been tried. No person has seen pictures in a real Ghostty window yet, only in a test terminal that answers like one.
+- A PNG up to 4,096 pixels a side and 20 MB is shown as it is. Every other format is converted with macOS's `sips`, so without macOS only PNGs up to that size show. A file over 50 MB is refused.
 - A GIF shows its first frame only. Photos taken with the phone turned show upright. A very small SVG icon is drawn larger than its size.
 - Pictures from the web are never downloaded: they stay as text. Your pictures are only read. Converted copies go in a `file-viewer-pictures` folder in the session's temporary folder and are reused; the system clears them.
-- An SVG has `raw` (or `r`) for its code. `.` and `,` stop at pictures.
+- An SVG has `raw` (or `r`) for its code. Where pictures can't be drawn (outside the terminal, over ssh, in macOS's own Terminal, or without `sips`), it opens as its code, as before.
+- A link to a picture file in a Markdown file gets its `↗` button.
+- `.` and `,` stop at pictures.
 
 ## 0.13.0 (2026-12-13)
 - `.csv` and `.tsv` files open as a table, where they used to open as plain text. Scroll the rows with the wheel, the arrows, PageUp/PageDown and Home/End: the header stays put, and the footer says which rows you see and how many there are. `r` shows the plain file.

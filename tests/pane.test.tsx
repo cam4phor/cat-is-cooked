@@ -1192,7 +1192,7 @@ test('/view --help lists everything; an update shows its note once', async ($, o
   expect(help).toContain('/view <folder>')
   expect(help).toContain('previous')
   expect(help).toContain('CSV and TSV files open as a table: scroll the rows, < and > move the columns, click a cell to copy all of it; r shows the plain file')
-  expect(help).toContain('pictures: /view photo.jpg shows it fitted to the pane; local pictures in a Markdown file show in place; r shows an SVG\'s code')
+  expect(help).toContain('pictures: /view photo.jpg shows it fitted to the pane; local pictures in a Markdown file show in place, with the alt text or the file\'s name under them')
   expect(VERSION).toBe('0.14.0')
   expect(toasts[0]).toContain('pictures show in the pane: open a picture file, or a Markdown file with local pictures')
 })

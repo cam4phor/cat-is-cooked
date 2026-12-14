@@ -284,6 +284,16 @@ test('a hundred badges cost nothing: from the web, or past the twentieth', async
   await ui.unmount()
 })
 
+test('a link to a picture file opens it, as links to other files do', async ($, on) => {
+  const s = seat(on, { '/f5/n.md': 'See [the shot](a.png), [gone](b.jpg), [a zip](c.zip), ![in a sentence](d.png) and [![small](d.png)](e.png).', '/f5/a.png': png(30, 20), '/f5/c.zip': 'PK', '/f5/d.png': png(30, 20), '/f5/e.png': png(30, 20) })
+  const ui = await open($, '/f5/n.md')
+  const links = (await ui.findAll({ type: 'Button' })).filter((b: Any) => String(b.key).startsWith('link:'))
+  expect(links.map((b: Any) => b.props.label)).toEqual(['↗ the shot', '✗ gone (missing)'])
+  await meanwhile(s, ui.press({ key: links[0].key }))
+  expect(await pathOn(ui)).toBe('/f5/a.png')
+  await ui.unmount()
+})
+
 test("Claude's replies keep their picture lines as text", async ($, on) => {
   on('session.messages', () => ({ value: [{ role: 'user', text: 'hi', uuid: '1' }, { role: 'assistant', text: 'Look:\n\n![a](/b3/a.png)', uuid: '2' }] }) as never)
   const s = seat(on, { '/b3/a.png': png(30, 20) })
@@ -517,11 +527,14 @@ const desk = (disk: Disk) => {
   const gates: Record<string, Promise<void> | undefined> = {}
   // What a picture's stat does first: it can wait, and fail.
   const onStat: { first?: (p: string) => Promise<void> } = {}
+  // What a scroll's answer waits for, and what runs before a change of the overlays is through.
+  const onScroll: { first?: () => Promise<unknown> } = {}
+  const onOverlays: { first?: () => Promise<unknown> } = {}
   let tick = async () => {}
   const $ = {
     state: {
       get: async (ref: Any) => state.get(ref.key) ?? { value: undefined, version: 0 },
-      set: async (ref: Any, value: unknown) => { const version = (state.get(ref.key)?.version ?? 0) + 1; state.set(ref.key, { value, version }); return { isSet: true, version } },
+      set: async (ref: Any, value: unknown) => { const version = (state.get(ref.key)?.version ?? 0) + 1; state.set(ref.key, { value, version }); if (ref.key === 'overlays') await onOverlays.first?.(); return { isSet: true, version } },
     },
     clock: { sleep: (ms: number) => (ms <= 80 ? later(ms / 20).then(() => gates.sleep) : new Promise(() => {})), after: () => {}, every: (_: number, fn: () => Promise<void>) => { tick = fn } },
     env: { get: async () => undefined },
@@ -532,7 +545,7 @@ const desk = (disk: Disk) => {
     ui: {
       resolve: () => Object.fromEntries(['Box', 'Text', 'Markdown', 'Button', 'Input', 'Code', 'Image'].map(n => [n, n])),
       open: async () => ({ isPlaced: true }),
-      scroll: async (e: Any) => { asked.push(`${e.to.key ?? e.to} ${e.block}`); return {} },
+      scroll: async (e: Any) => { asked.push(`${e.to.key ?? e.to} ${e.block}`); await onScroll.first?.(); return {} },
       toast: () => {},
     },
     fs: {
@@ -548,7 +561,8 @@ const desk = (disk: Disk) => {
   register(((name: string, ...rest: Any[]) => { got.set(`${name} ${rest.length > 1 ? rest[0].component ?? '' : ''}`.trim(), rest.at(-1)) }) as Any, {} as Any)
   const draw = (props: Any = {}): Promise<Any> => got.get('ui.render Pane')($, { surface: 'terminal', component: 'Pane', requestId: 'file-viewer', props: { ...PROPS, ...props } })
   return {
-    asked, gates, onStat, draw,
+    asked, gates, onStat, onScroll, onOverlays, draw,
+    close: (answer: Any = { value: undefined }) => got.get('ui.close')($, { id: 'file-viewer', origin: { kind: 'person' } }, async () => answer),
     start: async () => { await got.get('session.start')($, { cwd: '/w', isInteractive: false }, async () => ({})); await later(10) },
     run: (args: string) => got.get('command.run')($, { command: 'view', args, ...typed }),
     move: (by: number) => got.get('ui.scroll')($, { component: 'Pane', requestId: 'file-viewer', by, offset: 5, bodyRows: 20, contentRows: 80, origin: { kind: 'person' } }, async () => ({})),
@@ -796,6 +810,162 @@ test('a jump into a document seen before holds until a picture that has changed 
   expect(d.asked).toEqual(['b2 center', 'b2 center'])
 })
 
+// Two pictures above a heading, both there and on screen for a while, and the heading's outline
+// entry pressed by `entry`. `last`: whether the second picture is there.
+const outlined = async (dir: string, last = true) => {
+  const disk: Disk = { [`${dir}/n.md`]: '![a](a.png)\n\n![b](b.png)\n\n# Target\n\nBelow.', [`${dir}/o.md`]: 'o', [`${dir}/a.png`]: png(400, 400), [`${dir}/b.png`]: png(400, 400) }
+  const d = desk(disk)
+  const { gate, go } = hold()
+  if (!last) d.gates[`${dir}/b.png`] = gate
+  await d.start()
+  await d.run(`${dir}/n.md`)
+  for (let k = 0; k < 3; k++) { await d.draw(); await later(50) }
+  return { ...d, disk, go, key: 'b2 start', entry: async () => { await d.press('outline'); d.asked.length = 0; await d.press('ol:2') } }
+}
+// Long enough for every look after a jump.
+const settled = () => later(60)
+
+test('an outline entry below pictures is scrolled to again once the document is back, and no more', async () => {
+  const d = await outlined('/l1')
+  await d.entry()
+  expect(d.asked).toEqual([d.key])
+  await d.draw()
+  await d.look()
+  expect(d.asked).toEqual([d.key, d.key])
+  await d.draw({ scroll: { offset: 0, bodyRows: 12 } })
+  await d.look()
+  expect(d.asked).toEqual([d.key, d.key])
+})
+
+test('that does not wait for the look every second and a half', async () => {
+  const d = await outlined('/l2')
+  await d.press('outline')
+  const tree = await d.draw()
+  d.asked.length = 0
+  const pressed = pressIn(tree, 'ol:2')
+  await later(2)
+  await d.draw()
+  await pressed
+  await settled()
+  expect(d.asked).toEqual([d.key, d.key])
+})
+
+test('nor does it matter whether the document was drawn before the scroll was asked for', async () => {
+  const d = await outlined('/l3')
+  await d.press('outline')
+  const tree = await d.draw()
+  d.asked.length = 0
+  d.onOverlays.first = () => d.draw()
+  await pressIn(tree, 'ol:2')
+  await settled()
+  expect(d.asked).toEqual([d.key, d.key])
+})
+
+test('an outline entry pressed while a picture is still to come holds until it has landed', async () => {
+  const d = await outlined('/l4', false)
+  await d.entry()
+  await d.draw()
+  await d.look()
+  expect(d.asked).toEqual([d.key, d.key])
+  d.go()
+  await later(10)
+  await d.draw()
+  await settled()
+  expect(d.asked).toEqual([d.key, d.key, d.key])
+})
+
+for (const how of ['scroll', 'ring', 'scroll while it is answered'] as const) test(`an outline entry brings nobody back who has moved on: ${how}`, async () => {
+  const d = await outlined(`/l5${how.length}`)
+  if (how === 'scroll while it is answered') d.onScroll.first = () => d.move(1)
+  await d.entry()
+  if (how === 'scroll') await d.move(1)
+  if (how === 'ring') { await later(320); await d.focus('person') }
+  await d.draw()
+  await d.look()
+  await settled()
+  expect(d.asked).toEqual([d.key])
+})
+
+test("the click on an outline entry, whose ring moves while the scroll is answered, does not end the jump", async () => {
+  const d = await outlined('/l6')
+  d.onScroll.first = () => d.focus('person')
+  await d.entry()
+  await d.draw()
+  await d.look()
+  expect(d.asked).toEqual([d.key, d.key])
+})
+
+test('with the outline or the raw text on screen, a picture that lands asks for no scroll', async () => {
+  for (const change of ['outline', 'raw'] as const) {
+    const d = twoAbove(`/l7${change}`)
+    await d.start()
+    await d.run(`/l7${change}/n.md:7`)
+    await d.draw()
+    await d.look()
+    d.overlay({ [change]: true })
+    await d.draw()
+    await d.landA()
+    expect([change, d.asked]).toEqual([change, []])
+    await d.landB()
+    await d.look()
+    expect([change, d.asked]).toEqual([change, []])
+    // Back, with both there: to the line that was asked for.
+    d.overlay({ [change]: false })
+    await d.draw()
+    await d.look()
+    expect([change, d.asked]).toEqual([change, ['b3 center']])
+  }
+})
+
+test('a line jump in the raw text is not made again when the document is drawn', async () => {
+  const d = await outlined('/l8')
+  d.overlay({ raw: true })
+  await d.draw()
+  d.asked.length = 0
+  await d.run('/l8/n.md:5')
+  await d.draw()
+  expect(d.asked).toEqual(['r0 center'])
+  d.overlay({ raw: false })
+  await d.draw()
+  await d.look()
+  expect(d.asked).toEqual(['r0 center'])
+})
+
+for (const from of ['another page', 'a closed pane'] as const) test(`a line jump from ${from} is made again once the pictures are back`, async () => {
+  const dir = `/l9${from.length}`
+  const d = await outlined(dir)
+  if (from === 'another page') { await d.run(`${dir}/o.md`); await d.draw() } else await d.close()
+  d.asked.length = 0
+  await d.run(`${dir}/n.md:7`)
+  await d.draw()
+  await d.look()
+  await d.look()
+  expect(d.asked).toEqual(['b3 center', 'b3 center'])
+})
+
+test('a pane that another plugin keeps open goes on as before', async () => {
+  const d = twoAbove('/l11')
+  await d.start()
+  await d.run('/l11/n.md:7')
+  await d.draw()
+  await d.look()
+  await d.close({ deny: 'not now' })
+  await d.landA()
+  expect(d.asked).toEqual(['b3 center'])
+})
+
+test('one scroll is asked for, however many look whether the pictures are back', async () => {
+  const d = await outlined('/l10')
+  await d.entry()
+  const { gate, go } = hold()
+  d.gates.sleep = gate
+  await d.draw()
+  for (let k = 0; k < 3; k++) { await d.tick(); await later(10) }
+  go()
+  await settled()
+  expect(d.asked).toEqual([d.key, d.key])
+})
+
 const CAPTIONED = '![a](a.png)\n\nText.\n\n![b](b.png)'
 test('[ from a picture leads back to its caption each time; another way there starts at the top', async () => {
   const d = desk({ '/g3/n.md': CAPTIONED, '/g3/a.png': png(30, 20), '/g3/b.png': png(30, 20), '/g3/o.md': 'o' })
@@ -804,8 +974,9 @@ test('[ from a picture leads back to its caption each time; another way there st
   await d.draw()
   d.asked.length = 0
   await d.press('open-picture:p2:0')
-  for (const way of ['back', 'forward', 'back']) { await d.press(way); await d.draw(); await later(20) }
-  expect(d.asked).toEqual(['start start', 'p2:0 center', 'start start', 'p2:0 center'])
+  for (const way of ['back', 'forward', 'back']) { await d.press(way); await d.draw(); await d.look() }
+  // The caption twice: the pictures above it have only just come back.
+  expect(d.asked).toEqual(['start start', 'p2:0 center', 'p2:0 center', 'start start', 'p2:0 center', 'p2:0 center'])
   await d.run('/g3/o.md')
   d.asked.length = 0
   await d.press('back')
