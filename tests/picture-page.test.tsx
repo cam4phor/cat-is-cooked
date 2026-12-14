@@ -42,7 +42,11 @@ const seat = (on: On, disk: Record<string, Node>, world: { scratchpadDir?: strin
   const gates: Record<string, Promise<void> | undefined> = {}
   const { hasSips = true } = world
   // What sips does instead, for a source.
-  const faults: Record<string, 'timeout' | 'writes nothing' | 'aborted once'> = {}
+  const faults: Record<string, 'timeout' | 'writes nothing' | 'aborted once' | 'no room'> = {}
+  // What a run with this flag waits for, whatever its source; and whether a rename is refused.
+  const during: Record<string, (() => Promise<void>) | undefined> = {}
+  const renames = { isRefused: false }
+  const stats: string[] = []
   // Paths whose reads, or whose size and time, never answer; and what the Mac's date waits for or says.
   const stuck = new Set<string>()
   const dates: { gate?: Promise<void>; isAborted?: boolean; says?: string } = {}
@@ -73,6 +77,7 @@ const seat = (on: On, disk: Record<string, Node>, world: { scratchpadDir?: strin
   })
   on('fs.exists', (_, e) => ({ value: disk[e.path] !== undefined }))
   on('fs.rename', (_, e: Any) => {
+    if (renames.isRefused) return { deny: 'EPERM' } as Any
     const n = at(e.from)
     disk[e.to] = n
     delete disk[e.from]
@@ -80,6 +85,7 @@ const seat = (on: On, disk: Record<string, Node>, world: { scratchpadDir?: strin
   })
   on('fs.remove', (_, e) => { at(e.path); removed.push(e.path); delete disk[e.path]; return { value: undefined } as Any })
   on('fs.stat', (_, e) => {
+    stats.push(e.path)
     const n = at(e.path)
     const size = sizes[e.path] ?? (n === null ? 0 : isPhoto(n) ? 5000 : n.length)
     return { value: { kind: n === null ? 'dir' : 'file', size, mtimeMs: times[e.path] ?? 1, isLink: false } }
@@ -107,12 +113,14 @@ const seat = (on: On, disk: Record<string, Node>, world: { scratchpadDir?: strin
     }
     runs.push(argv)
     limits.push(e.init?.timeoutMs ?? (e as Any).timeoutMs)
+    if (argv[0] === '/bin/mkdir' && faults[argv.at(-1)!]) return done(1)
     if (argv[0] === '/bin/mkdir') { disk[argv.at(-1)!] = null; return done(0) }
     if (argv[0] !== SIPS || !hasSips) throw new Error(`spawn ${argv[0]} ENOENT`)
     const isAsking = argv.includes('-g')
     const from = isAsking ? argv.at(-1)! : argv.at(-3)!
     const out = argv.at(-1)!
     await gates[from]
+    for (const flag of argv) await during[flag]?.()
     if (faults[from] === 'timeout') throw new Error('timed out')
     if (faults[from] === 'aborted once') { delete faults[from]; return { deny: `$.process.run(${SIPS}) aborted` } as Any }
     const n = disk[from]
@@ -120,6 +128,7 @@ const seat = (on: On, disk: Record<string, Node>, world: { scratchpadDir?: strin
     if (isAsking) return done(0, `${from}\n  pixelWidth: ${info?.width ?? '<nil>'}${from.endsWith('.svg') ? '.000' : ''}\n  pixelHeight: ${info?.height ?? '<nil>'}\n`)
     if (!info) return done(13)
     if (faults[from] === 'writes nothing') return done(0)
+    if (faults[from] === 'no room') return done(13)
     const k = argv.includes('-Z') ? Number(argv[argv.indexOf('-Z') + 1]) / Math.max(info.width, info.height) : 1
     const isTurned = argv.includes('-r') && argv[argv.indexOf('-r') + 1] !== '180'
     const [w, h] = [Math.round(info.width * k), Math.round(info.height * k)]
@@ -127,7 +136,7 @@ const seat = (on: On, disk: Record<string, Node>, world: { scratchpadDir?: strin
     return done(0)
   })
   const clock = mock.clock(on)
-  return { disk, sizes, times, reads, runs, removed, limits, toasts, filled, gates, faults, stuck, dates, ticks, clock }
+  return { disk, sizes, times, reads, runs, removed, limits, toasts, filled, gates, faults, during, renames, stats, stuck, dates, ticks, clock }
 }
 type Seat = ReturnType<typeof seat>
 
@@ -306,14 +315,12 @@ test('a file over 50 MB is refused before anything reads it', async ($, on) => {
   await ui.unmount()
 })
 
-test('what is no picture says so: empty, text, cut short, or nothing written', async ($, on) => {
+test('what is no picture says so, once: empty, or text', async ($, on) => {
   const s = seat(on, {
-    '/q2/empty.jpg': '', '/q2/text.jpg': 'just words', '/q2/text.png': 'just words', '/q2/cut.png': png(300, 200).slice(0, 50),
-    '/q2/void.gif': { width: 10, height: 10 },
+    '/q2/empty.jpg': '', '/q2/text.jpg': 'just words', '/q2/text.png': 'just words',
   })
-  s.faults['/q2/void.gif'] = 'writes nothing'
   const ui = await open($, '/q2/empty.jpg')
-  for (const name of ['empty.jpg', 'text.jpg', 'text.png', 'cut.png', 'void.gif']) {
+  for (const name of ['empty.jpg', 'text.jpg', 'text.png']) {
     await view($, `/q2/${name}`)
     await s.clock.settle()
     expect([name, await doc(ui), await image(ui)]).toEqual([name, UNREADABLE, undefined])
@@ -325,10 +332,10 @@ test('what is no picture says so: empty, text, cut short, or nothing written', a
     expect([name, await doc(ui), s.runs.length]).toEqual([name, UNREADABLE, runs])
   }
   // Until the file changes.
-  delete s.faults['/q2/void.gif']
-  s.times['/q2/void.gif'] = 2
+  s.disk['/q2/text.png'] = { width: 10, height: 10 }
+  s.times['/q2/text.png'] = 2
   const { gate, go } = hold()
-  s.gates['/q2/void.gif'] = gate
+  s.gates['/q2/text.png'] = gate
   await ui.redraw()
   expect(await doc(ui)).toBe(LOADING)
   go()
@@ -792,10 +799,11 @@ test('a worker from before a reload stops, and the new one goes on', async () =>
   await h.start()
   h.show('/v2/doc.md')
   // The module loaded again: another copy of it has started its own worker.
-  h.state.set('pictureWorker', { value: { shape: 'pictureWorker-1', value: Date.now() + 20 }, version: 9 })
+  h.state.set('pictureWorker', { value: { shape: 'pictureWorker-1', value: Date.now() + 3_600_000 }, version: 9 })
   await h.ask('/v2/a.jpg', '/v2/doc.md')
   await later(40)
   expect(h.runs).toEqual([])
+  // This one loaded once more, after the clock went back an hour: it is the newest all the same.
   await h.start()
   await h.ask('/v2/a.jpg', '/v2/doc.md')
   await later(20)
@@ -1018,4 +1026,109 @@ for (const name of ['SSH_CONNECTION', 'SSH_TTY']) test(`over ssh (${name}) nothi
   const phone: Any = await $.ui.mount({ ...PANE, surface: 'mobile' } as Any)
   expect((await linesIn(phone, 'doc'))[1]).toBe('Pictures show only in the terminal')
   await phone.unmount()
+})
+
+// ---- what a conversion leaves behind ----
+
+test('a conversion that fails after sips gave a size is tried three times, then keeps its message', async ($, on) => {
+  const s = seat(on, { '/w1/full.jpg': { width: 10, height: 10 }, '/w1/void.gif': { width: 10, height: 10 }, '/w1/cut.png': png(300, 200).slice(0, 50) })
+  s.faults['/w1/full.jpg'] = 'no room'
+  s.faults['/w1/void.gif'] = 'writes nothing'
+  const ui = await open($, '/w1/full.jpg')
+  for (const name of ['full.jpg', 'void.gif', 'cut.png']) {
+    s.runs.length = 0
+    await view($, `/w1/${name}`)
+    await ui.drawn()
+    await s.clock.settle()
+    for (let k = 1; k <= 5; k++) {
+      expect([name, await doc(ui), made(s).length]).toEqual([name, UNREADABLE, Math.min(k, 3)])
+      await look(s)
+    }
+  }
+  // Room again in time: the picture shows, with the file as it was.
+  s.times['/w1/full.jpg'] = 2
+  await view($, '/w1/full.jpg')
+  await ui.drawn()
+  await s.clock.settle()
+  expect(await doc(ui)).toBe(UNREADABLE)
+  delete s.faults['/w1/full.jpg']
+  await look(s)
+  expect(await image(ui)).toBeDefined()
+  await ui.unmount()
+})
+
+test('a conversion that stops early leaves no draft', async ($, on) => {
+  const s = seat(on, { '/w2/left.jpg': { width: 800, height: 600, tag: 5 }, '/w2/slow.jpg': { width: 800, height: 600, tag: 5 }, '/w2/n.md': '# one' })
+  const ui = await open($, '/w2/left.jpg')
+  const { gate, go } = hold()
+  s.during['-s'] = () => gate
+  await s.clock.settle()
+  await view($, '/w2/n.md')
+  await ui.drawn()
+  go()
+  await s.clock.settle()
+  expect([made(s).length, copies(s)]).toEqual([1, []])
+  // A later step that fails: its source was a draft as well.
+  s.during['-s'] = undefined
+  for (const flag of ['-f', '-r']) {
+    s.during[flag] = async () => { throw new Error('timed out') }
+    s.times['/w2/slow.jpg'] = flag === '-f' ? 2 : 3
+    await view($, '/w2/slow.jpg')
+    await ui.drawn()
+    await s.clock.settle()
+    expect([flag, await doc(ui), copies(s)]).toEqual([flag, UNREADABLE, []])
+    s.during[flag] = undefined
+  }
+  await ui.unmount()
+})
+
+test('a copy that got no name of its own goes once another has taken its place', async ($, on) => {
+  // The person's own file, named as a draft is.
+  const own = '/w3/draft-1.png'
+  const s = seat(on, { '/w3/a.jpg': { width: 800, height: 600 }, [own]: png(30, 20) })
+  s.renames.isRefused = true
+  const ui = await open($, '/w3/a.jpg')
+  await s.clock.settle()
+  const first = (await image(ui)).source.file
+  expect(copies(s)).toEqual([first])
+  await look(s)
+  expect(copies(s)).toEqual([first])
+  s.times['/w3/a.jpg'] = 2
+  await look(s)
+  const second = (await image(ui)).source.file
+  expect(second).not.toBe(first)
+  expect(copies(s)).toEqual([second])
+  for (const time of [2, 3]) {
+    s.times[own] = time
+    await view($, own)
+    await ui.drawn()
+    await s.clock.settle()
+  }
+  expect([s.disk[own], copies(s)]).toEqual([png(30, 20), [second]])
+  await ui.unmount()
+})
+
+test('a drawing asks for the size and time of its picture once, ready or not', async ($, on) => {
+  const s = seat(on, { '/w4/a.jpg': { width: 800, height: 600 } })
+  const { gate, go } = hold()
+  s.gates['/w4/a.jpg'] = gate
+  const ui = await open($, '/w4/a.jpg')
+  await s.clock.settle()
+  const statsOfADrawing = async () => { s.stats.length = 0; await ui.redraw(); return s.stats.filter(p => p === '/w4/a.jpg').length }
+  const whilePending = await statsOfADrawing()
+  expect(await doc(ui)).toBe(LOADING)
+  go()
+  await s.clock.settle()
+  expect(await image(ui)).toBeDefined()
+  expect(whilePending).toBe(await statsOfADrawing())
+  await ui.unmount()
+})
+
+test('without its folder, no copy is written', async ($, on) => {
+  const s = seat(on, { '/w5/a.jpg': { width: 800, height: 600 } })
+  s.faults[FOLDER] = 'no room'
+  const ui = await open($, '/w5/a.jpg')
+  await s.clock.settle()
+  expect([await doc(ui), made(s)]).toEqual([UNREADABLE, []])
+  await ui.unmount()
 })

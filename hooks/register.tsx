@@ -1116,8 +1116,8 @@ const hasNoText = (p: string) => isPicturePath(p) && !isSvgPath(p)
 const SIPS = '/usr/bin/sips'
 const SIPS_MS = 15_000
 const PICTURE_MS = 30_000
-// What sips ends with when a file is no picture. Anything else that goes wrong says nothing of the
-// file, so it is tried again, this many times in all.
+// What sips ends with when a file is no picture; also when it can't write, so it counts only where
+// nothing is written. Whatever else goes wrong is tried again, this many times in all.
 const NO_PICTURE = 13
 const PICTURE_TRIES = 3
 // The largest file that is looked at; the largest PNG the terminal gets as it is, in bytes and
@@ -1229,7 +1229,9 @@ async function redrawPictures($: EngineInterface): Promise<void> {
 // queue and starts to wait in one go, so no request falls between. Once a newer one has started (the
 // module was loaded again), it ends.
 async function runPictures($: EngineInterface): Promise<void> {
-  const token = (workerToken = Math.max(Date.now(), workerToken + 1))
+  // Later than any before it, also where the clock went back.
+  const last = await read($, pictureWorker).catch(() => 0)
+  const token = (workerToken = Math.max(Date.now(), last + 1, workerToken + 1))
   wakePictures()
   const isMine = async () => token === workerToken && (await read($, pictureWorker).catch(() => 0)) <= token
   await update($, pictureWorker, was => Math.max(was, token)).catch(() => {})
@@ -1268,7 +1270,7 @@ async function preparePicture($: EngineInterface, job: PictureJob, isMine: () =>
   // A file that was a picture may be in the middle of being written: the old one stays for another look.
   const isOldShown = held?.picture.state === 'ready' && !isSameVersion(held, job)
   const isSettled = made?.state === 'ready' || tries >= (made ? (isOldShown ? 2 : 1) : PICTURE_TRIES)
-  if (held && isOldShown && !isSettled) {
+  if (held && isOldShown && !isSettled && tries < 2) {
     held.again = { ...version, tries }
     return
   }
@@ -1276,6 +1278,7 @@ async function preparePicture($: EngineInterface, job: PictureJob, isMine: () =>
   pictures.set(job.path, { ...version, picture: made ?? cantShow(UNREADABLE), page: job.page, ...(isSettled ? {} : { again: { ...version, tries } }) })
   for (const old of pictures.keys()) if (pictures.size > PICTURES_KEPT) pictures.delete(old)
   await redrawPictures($)
+  dropUnnamedCopies($)
 }
 
 // A look at the pictures of the page on screen, every second and a half: prepare again what changed,
@@ -1305,6 +1308,17 @@ async function refreshPictures($: EngineInterface, page: string): Promise<void> 
     }
   } finally {
     isLooking = false
+  }
+}
+
+// Copies made here that couldn't get a name to be found by: no use once no picture is held with them.
+const unnamedCopies = new Set<string>()
+function dropUnnamedCopies($: EngineInterface): void {
+  const used = new Set([...pictures.values()].map(h => h.picture.state === 'ready' ? h.picture.file : undefined))
+  for (const file of unnamedCopies) {
+    if (used.has(file)) continue
+    unnamedCopies.delete(file)
+    void $.fs.remove(file).catch(() => {})
   }
 }
 
@@ -1364,39 +1378,38 @@ async function makePicture($: EngineInterface, job: PictureJob, isWanted: () => 
   const draft = `${folder}/draft-${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`
   const drafts: string[] = []
   let file = path
+  let kept: string | undefined
 
-  // What a command printed; undefined when sips says that the file is no picture.
-  const run = async (...argv: string[]): Promise<string | undefined> => {
+  const run = async (...argv: string[]) => {
     if (!(await isWanted())) throw LEFT
-    const ran = await $.process.run(argv, { timeoutMs: Math.max(1, Math.min(SIPS_MS, until - Date.now())) })
-    if (ran.exitCode === NO_PICTURE) return undefined
-    if (ran.exitCode !== 0) throw new Error(`${argv[0]} exited with ${ran.exitCode}`)
-    return ran.stdout
+    return $.process.run(argv, { timeoutMs: Math.max(1, Math.min(SIPS_MS, until - Date.now())) })
   }
   // Each step is the next one's source. sips can also end with 0 and have written nothing.
-  const step = async (...args: string[]): Promise<boolean> => {
+  const step = async (...args: string[]): Promise<void> => {
     const out = `${draft}-${drafts.length + 1}.png`
     drafts.push(out)
-    if ((await run(SIPS, ...args, file, '--out', out)) === undefined || !(await $.fs.exists(out))) return false
+    const { exitCode } = await run(SIPS, ...args, file, '--out', out)
+    if (exitCode !== 0 || !(await $.fs.exists(out))) throw new Error(`sips made no copy (${exitCode})`)
     file = out
-    return true
   }
   try {
-    const was = own ?? sipsSize((await run(SIPS, '-g', 'pixelWidth', '-g', 'pixelHeight', path)) ?? '')
+    const asked = own ? undefined : await run(SIPS, '-g', 'pixelWidth', '-g', 'pixelHeight', path)
+    if (asked && asked.exitCode !== 0 && asked.exitCode !== NO_PICTURE) throw new Error(`sips exited with ${asked.exitCode}`)
+    const was = own ?? sipsSize(asked?.stdout ?? '')
     if (!was) return cantShow(UNREADABLE)
     // Without its folder, sips would write a file by the folder's name.
-    if (!(await $.fs.exists(folder))) await run('/bin/mkdir', '-p', '-m', '700', folder)
+    if (!(await $.fs.exists(folder)) && (await run('/bin/mkdir', '-p', '-m', '700', folder)).exitCode !== 0) throw new Error('no folder for the copies')
     const longer = Math.max(was.width, was.height)
     const isTiny = isSvgPath(path) && longer < SVG_LEAST
     // -Z makes a small picture larger, too; and it fails where the shorter side would come to nothing.
     const side = isTiny ? SVG_SIDE : longer > COPY_SIDE && Math.min(was.width, was.height) * COPY_SIDE >= longer ? COPY_SIDE : 0
-    if (!(await step('-s', 'format', 'png', ...(side ? ['-Z', String(side)] : [])))) return cantShow(UNREADABLE)
+    await step('-s', 'format', 'png', ...(side ? ['-Z', String(side)] : []))
     // sips leaves the turn to whoever draws the copy, as a tag. It stays in the turned copy as well, so
     // it is read once, here. Two runs: in one, sips doesn't mirror and turn in the order given.
     const copy = await readPng($, file)
-    if (!copy) return cantShow(UNREADABLE)
-    if (copy.turn.mirror && !(await step('-f', 'horizontal'))) return cantShow(UNREADABLE)
-    if (copy.turn.degrees && !(await step('-r', String(copy.turn.degrees)))) return cantShow(UNREADABLE)
+    if (!copy) throw new Error('the copy is no PNG')
+    if (copy.turn.mirror) await step('-f', 'horizontal')
+    if (copy.turn.degrees) await step('-r', String(copy.turn.degrees))
     const upright = turned(isTiny ? copy : was, copy.turn)
     // Changed while it was converted: this copy isn't that version's, so it doesn't get its name.
     const st = await inTime($, $.fs.stat(path).catch(() => undefined))
@@ -1404,6 +1417,8 @@ async function makePicture($: EngineInterface, job: PictureJob, isWanted: () => 
       const finished = `${folder}/${start}${upright.width}x${upright.height}.png`
       if (await $.fs.rename(file, finished).then(() => true, () => false)) { drafts.pop(); file = finished }
     }
+    kept = file
+    if (file.startsWith(draft)) unnamedCopies.add(file)
     return ready(file, upright)
   } catch (error) {
     if (error === LEFT) return LEFT
@@ -1411,7 +1426,7 @@ async function makePicture($: EngineInterface, job: PictureJob, isWanted: () => 
     return without
   } finally {
     // Only what was written here, and not the copy that is used.
-    for (const old of drafts) if (old !== file) void $.fs.remove(old).catch(() => {})
+    for (const old of drafts) if (old !== kept) void $.fs.remove(old).catch(() => {})
   }
 }
 
@@ -3104,10 +3119,16 @@ export const register: Register = (on, options) => {
 
     // A picture file, fitted to the rows and columns there are. It is prepared outside the drawing.
     const picturePage = async () => {
-      let { picture, from } = await lookAtPicture($, path, path)
+      const look = await lookAtPicture($, path, path)
+      const { from } = look
+      let { picture } = look
       const when = from && (await modifiedAt($, from.mtimeMs))
       // The date can take longer than the picture.
-      if (picture.state === 'pending') ({ picture, from } = await lookAtPicture($, path, path))
+      const landed = picture.state === 'pending' ? pictures.get(path) : undefined
+      if (landed && from && isSameVersion(landed, from)) {
+        drawnWithout.delete(path)
+        picture = landed.picture
+      }
       const isTerminal = e.surface === 'terminal'
       const dims = picture.state === 'ready' ? `${picture.size.width} × ${picture.size.height} · ` : ''
       const facts = from && <Text dimColor wrap="truncate-end">{`${dims}${formatName(path)} · ${formatSize(from.size)} · modified ${when}`}</Text>
