@@ -177,20 +177,29 @@ test('the turn of values 5 and 7 does what EXIF says: transpose and transverse',
 
 const cell = { width: 8, height: 16 }
 
-test('a picture is fitted in the room with its proportions', () => {
-  // 800 x 800 pixels: 100 cells wide would be 1600 high, so the rows decide: 20 rows of 16 are 320 pixels, 40 columns.
+test('the largest box that fits, with the other side rounded to the nearest cell', () => {
+  // The two examples of the rule: 1920 x 1080 with 8 x 16 cells.
+  expect(fitCells({ width: 1920, height: 1080 }, { columns: 60, rows: 40 }, cell)).toEqual({ columns: 60, rows: 17 })
+  expect(fitCells({ width: 1920, height: 1080 }, { columns: 100, rows: 20 }, cell)).toEqual({ columns: 71, rows: 20 })
+  // A tall photo: the rows set the scale; 20 rows are 320 pixels, 1170 * 320 / 2532 = 147.9 pixels, 18.5 cells.
+  // 1748 x 496: 60 columns are 480 pixels, 496 * 480 / 1748 = 136.2 pixels, 8.5 rows.
+  expect(fitCells({ width: 1170, height: 2532 }, { columns: 100, rows: 20 }, cell)).toEqual({ columns: 18, rows: 20 })
+  expect(fitCells({ width: 1748, height: 496 }, { columns: 60, rows: 40 }, cell)).toEqual({ columns: 60, rows: 9 })
   expect(fitCells({ width: 800, height: 800 }, { columns: 100, rows: 20 }, cell)).toEqual({ columns: 40, rows: 20 })
   expect(fitCells({ width: 800, height: 400 }, { columns: 60, rows: 40 }, cell)).toEqual({ columns: 60, rows: 15 })
+  // 10 x 21 pixel cells: 800 x 800 in 100 x 20 is 420 pixels high, 42 columns.
   expect(fitCells({ width: 800, height: 800 }, { columns: 100, rows: 20 }, { width: 10, height: 21 })).toEqual({ columns: 42, rows: 20 })
+  expect(fitCells({ width: 1920, height: 1080 }, { columns: 60, rows: 40 }, { width: 10, height: 21 })).toEqual({ columns: 60, rows: 16 })
 })
 
-test('it never goes past the picture\'s real size', () => {
+test('a picture smaller than the room is shown at its real size, in whole cells', () => {
   expect(fitCells({ width: 80, height: 160 }, { columns: 100, rows: 100 }, cell)).toEqual({ columns: 10, rows: 10 })
+  expect(fitCells({ width: 100, height: 100 }, { columns: 100, rows: 100 }, cell)).toEqual({ columns: 12, rows: 6 })
   expect(fitCells({ width: 1, height: 1 }, { columns: 100, rows: 100 }, cell)).toEqual({ columns: 1, rows: 1 })
 })
 
-test('it never goes past 255 cells', () => {
-  expect(fitCells({ width: 100_000, height: 100_000 }, { columns: 1000, rows: 1000 }, cell)).toEqual({ columns: 254, rows: 127 })
+test('the room is limited to 255 by 255 cells', () => {
+  expect(fitCells({ width: 100_000, height: 100_000 }, { columns: 1000, rows: 1000 }, cell)).toEqual({ columns: 255, rows: 128 })
 })
 
 test('a very wide picture takes one row and as many columns as the room has', () => {
@@ -207,14 +216,37 @@ test('a room with nothing in it still gives 1 by 1', () => {
   expect(fitCells({ width: 800, height: 800 }, { columns: 0, rows: 0 }, cell)).toEqual({ columns: 1, rows: 1 })
 })
 
-test('the rounding error in proportion is the smallest the cells allow', () => {
-  const size = { width: 1000, height: 333 }
-  const room = { columns: 30, rows: 30 }
-  const got = fitCells(size, room, cell)
-  const error = (c: number, r: number) => Math.abs(Math.log((c * cell.width) / (r * cell.height) / (size.width / size.height)))
-  let best = Infinity
-  for (let c = 1; c <= 30; c++) for (let r = 1; r <= 30; r++) best = Math.min(best, error(c, r))
-  expect(error(got.columns, got.rows) - best < 1e-9).toBe(true)
+test('over many sizes and rooms: inside the room, and the side that sets the scale is full', () => {
+  let seed = 12345
+  const next = (max: number) => {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    return 1 + (seed >> 8) % max
+  }
+  for (let n = 0; n < 2000; n++) {
+    const size = { width: next(n % 3 === 0 ? 20_000 : 3000), height: next(n % 5 === 0 ? 20_000 : 3000) }
+    const room = { columns: next(300), rows: next(80) }
+    const c = n % 2 ? cell : { width: 10, height: 21 }
+    const got = fitCells(size, room, c)
+    const maxC = Math.min(room.columns, 255), maxR = Math.min(room.rows, 255)
+    expect(got.columns >= 1 && got.columns <= maxC && got.rows >= 1 && got.rows <= maxR).toBe(true)
+    // Scales as fractions, compared by cross-multiplying: the room's width over the picture's is
+    // maxC*cw/w; the real size is 1.
+    const widthFull = maxC * c.width <= size.width && maxC * c.width * size.height <= maxR * c.height * size.width
+    const heightFull = maxR * c.height <= size.height && maxR * c.height * size.width < maxC * c.width * size.height
+    if (widthFull) expect(got.columns).toBe(maxC)
+    if (heightFull) expect(got.rows).toBe(maxR)
+    if (!widthFull && !heightFull) {
+      // The real size: the side with less room to spare takes its whole cells.
+      const isWidth = maxC * c.width * size.height <= maxR * c.height * size.width
+      if (isWidth) expect(got.columns).toBe(Math.max(1, Math.floor(size.width / c.width)))
+      else expect(got.rows).toBe(Math.max(1, Math.floor(size.height / c.height)))
+    }
+    // The other side is the nearest cell to the picture's proportion, unless held at 1 or at its room.
+    const exactRows = (got.columns * c.width * size.height) / (size.width * c.height)
+    const exactColumns = (got.rows * c.height * size.width) / (size.height * c.width)
+    if (widthFull) expect(got.rows === 1 || got.rows === maxR || Math.abs(got.rows - exactRows) <= 0.5 + 1e-9).toBe(true)
+    if (heightFull) expect(got.columns === 1 || got.columns === maxC || Math.abs(got.columns - exactColumns) <= 0.5 + 1e-9).toBe(true)
+  }
 })
 
 // ---- picture lines ----

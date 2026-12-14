@@ -111,25 +111,20 @@ export const turned = (size: Size, turn: Turn): Size =>
 // ---- cells ----
 
 export const fitCells = (size: Size, room: { columns: number; rows: number }, cell: Size): { columns: number; rows: number } => {
-  const maxC = Math.max(1, Math.min(Math.floor(room.columns) || 0, MAX_CELLS, Math.floor(size.width / cell.width)))
-  const maxR = Math.max(1, Math.min(Math.floor(room.rows) || 0, MAX_CELLS, Math.floor(size.height / cell.height)))
-  // Cells are taller than wide, so the cells' proportion c*cw : r*ch is what is matched to the
-  // picture's. The error is measured as a ratio, so wide and tall are treated alike.
-  const target = size.width / size.height
-  let best = { columns: 1, rows: 1 }, bestError = Infinity, bestArea = 0
-  for (let c = 1; c <= maxC; c++) {
-    const ideal = (c * cell.width) / (cell.height * target)
-    for (const r of new Set([Math.floor(ideal), Math.ceil(ideal)])) {
-      const rows = Math.min(maxR, Math.max(1, r))
-      const error = Math.abs(Math.log((c * cell.width) / (rows * cell.height) / target))
-      if (error < bestError - 1e-12 || (error < bestError + 1e-12 && c * rows > bestArea)) {
-        best = { columns: c, rows }
-        bestError = Math.min(error, bestError)
-        bestArea = c * rows
-      }
-    }
-  }
-  return best
+  const maxC = Math.max(1, Math.min(Math.floor(room.columns) || 0, MAX_CELLS))
+  const maxR = Math.max(1, Math.min(Math.floor(room.rows) || 0, MAX_CELLS))
+  // The largest box that fits: the scale is the smallest of the real size and what the room's
+  // width and height allow; the side that sets it takes whole cells, the other is rounded.
+  const byWidth = (maxC * cell.width) / size.width
+  const byHeight = (maxR * cell.height) / size.height
+  const isWidthSetting = byWidth <= byHeight
+  const scale = Math.min(1, byWidth, byHeight)
+  // The setting side's cells: all the room's, or at the real size the whole cells it holds.
+  const set = (pixels: number, cellPixels: number, max: number) => (scale < 1 ? max : Math.floor(pixels / cellPixels))
+  const other = (pixels: number, cellPixels: number) => Math.round((pixels * scale) / cellPixels)
+  const columns = isWidthSetting ? set(size.width, cell.width, maxC) : other(size.width, cell.width)
+  const rows = isWidthSetting ? other(size.height, cell.height) : set(size.height, cell.height, maxR)
+  return { columns: Math.min(maxC, Math.max(1, columns)), rows: Math.min(maxR, Math.max(1, rows)) }
 }
 
 // ---- picture lines ----
