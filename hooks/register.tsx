@@ -1257,7 +1257,7 @@ let isRedrawDue = false
 // What was drawn before its picture was there, with the page. A drawing that was under way when the
 // picture landed may have missed the redraw; and a request can be lost with the worker that had it.
 const drawnWithout = new Map<string, string>()
-// What was drawn as not found, with the page: it may still come.
+// What was drawn as not found, or as a file that can't be looked at, with the page: it may still come.
 const unseen = new Map<string, string>()
 // From the clock, so that numbers given before a reload don't come again.
 let generations = Date.now()
@@ -1272,28 +1272,44 @@ const cantShow = (reason: string): Shown => ({ state: 'failed', reason })
 export const pictureOf = async ($: EngineInterface, path: string, page?: string): Promise<Picture> => (await lookAtPicture($, path, page)).picture
 
 // The same, with the size and time of the file that the picture was made from; none when it is gone.
-type Look = { picture: Picture; from?: Version }
-const lookAtPicture = async ($: EngineInterface, path: string, page?: string): Promise<Look> =>
-  (await lookAtPictures($, [path], page))[0] ?? { picture: { state: 'pending' } }
+// `isAwaited`: the file as it is now has yet to land, whatever is shown until then.
+type Look = { picture: Picture; from?: Version; isAwaited?: true }
+const lookAtPicture = async ($: EngineInterface, path: string, page?: string, isReplaced?: () => boolean): Promise<Look> =>
+  (await lookAtPictures($, [path], page, isReplaced))[0] ?? { picture: { state: 'pending' } }
 
 // Several at once, as a document has them, in the order given. What isn't there is asked for from the
-// last to the first, so that the first is prepared first.
-async function lookAtPictures($: EngineInterface, paths: string[], page?: string): Promise<Look[]> {
+// last to the first, so that the first is prepared first. `isReplaced`: whether a newer drawing has
+// taken this one's place: its calls were aborted then, and it notes and asks for nothing.
+async function lookAtPictures($: EngineInterface, paths: string[], page?: string, isReplaced = () => false): Promise<Look[]> {
   await read($, pictureTick)
   const asker = page ?? (await read($, viewed)).path
-  const files = new Map<string, Version>()
+  const files = new Map<string, Version | NoAnswer>()
   await Promise.all([...new Set(paths)].map(async path => {
-    const st = await $.fs.stat(path).catch(() => undefined)
-    if (st?.kind === 'file') files.set(path, { path, size: st.size, mtimeMs: st.mtimeMs })
+    const st = await $.fs.stat(path).catch(noAnswer)
+    if (typeof st === 'string') files.set(path, st)
+    else if (st?.kind === 'file') files.set(path, { path, size: st.size, mtimeMs: st.mtimeMs })
   }))
+  if (isReplaced()) return paths.map(() => ({ picture: { state: 'pending' }, isAwaited: true }))
   return [...paths].reverse().map(path => lookUp(path, files.get(path), asker)).reverse()
 }
 
-// `now`: the file as it is, if there is one.
-function lookUp(path: string, now: Version | undefined, asker: string): Look {
-  if (!now) {
+// Why a file's size and time aren't known, where it isn't that there is no file. An abort says
+// nothing of the file.
+type NoAnswer = 'aborted' | 'refused'
+const noAnswer = (error: unknown): NoAnswer | undefined => {
+  const text = error instanceof Error ? error.message : String(error)
+  return / aborted$/.test(text) ? 'aborted' : / failed: E(?!NOENT$|NOTDIR$)[A-Z]+$/.test(text) ? 'refused' : undefined
+}
+// `now`: the file as it is, if there is one. After an abort the next look at the files has it drawn again.
+function lookUp(path: string, now: Version | NoAnswer | undefined, asker: string): Look {
+  if (now === 'aborted') {
+    drawnWithout.set(path, asker)
+    const { picture } = pictures.get(path) ?? {}
+    return { picture: picture?.state === 'ready' ? picture : { state: 'pending' }, isAwaited: true }
+  }
+  if (!now || now === 'refused') {
     unseen.set(path, asker)
-    return { picture: cantShow('file not found') }
+    return { picture: cantShow(now ? UNREADABLE : 'file not found') }
   }
   unseen.delete(path)
   if (isOverSsh) return { picture: cantShow("pictures don't show over ssh"), from: now }
@@ -1310,7 +1326,7 @@ function lookUp(path: string, now: Version | undefined, asker: string): Look {
   drawnWithout.set(path, asker)
   // One to be tried again waits for the next look at the files, whatever is drawn until then.
   if (!isSameVersion(held?.again, now)) askPicture(now, asker)
-  return held?.picture.state === 'ready' ? { picture: held.picture, from: held } : { picture: { state: 'pending' }, from: now }
+  return held?.picture.state === 'ready' ? { picture: held.picture, from: held, isAwaited: true } : { picture: { state: 'pending' }, from: now, isAwaited: true }
 }
 
 // A document's pictures are these now: what it held before isn't looked at for it any more.
@@ -2077,22 +2093,32 @@ const titleOf = (path: string) => (path === REPLY ? "Claude's reply" : path === 
   : baseName(path))
 
 // Where a jump brought the window while pictures of its document were still to come: one above it
-// that lands pushes it down, and it is brought there again. It ends once they are all there, or when
-// the person moves or another page lands. `awaited`: those that were still to come; `rows`: how tall
-// the document's pictures were drawn then, if it had been drawn.
-type Place = { key: string; block: 'start' | 'center'; request: number; body: string; awaited: string[]; rows?: string }
+// that lands pushes it down, and it is brought there again. It ends with the first drawing made for
+// the same landing that has them all as their files are now, or when the person moves or another page
+// lands. `rows`: how tall the document's pictures were when the terminal drew it last, if it has.
+type Place = { key: string; block: 'start' | 'center'; request: number; body: string; rows?: string }
 let place: Place | undefined
 // The document with pictures that the terminal drew last: for which landing, how tall its pictures
 // are, whether any is still to come, and the keys of its parts.
 type DrawnDoc = { body: string; request: number; rows: string; isPending: boolean; keys: Set<string> }
 let drawnDoc: DrawnDoc | undefined
-const isKnown = (path: string) => pictures.has(path) || unseen.has(path)
+// The terminal's drawings of the pane so far.
+let drawings = 0
 const placeOf = (key: string, block: Place['block'], request: number): Place | undefined => {
-  if (!pictured || isOverSsh || isPlainTerminal) return undefined
-  const { body, parts } = pictured
+  if (!pictured?.parts.size || isOverSsh || isPlainTerminal) return undefined
+  const { body } = pictured
   const drawn = drawnDoc?.body === body ? drawnDoc : undefined
-  const awaited = shownPictures(parts).map(p => p.path).filter(path => !isKnown(path))
-  return awaited.length > 0 || drawn?.isPending ? { key, block, request, body, awaited, ...(drawn ? { rows: drawn.rows } : {}) } : undefined
+  return drawn?.request === request && !drawn.isPending ? undefined : { key, block, request, body, ...(drawn ? { rows: drawn.rows } : {}) }
+}
+// The person moved the window. A click moves the ring to what it presses, maybe after the press has
+// made its jump: a move of the ring this soon after one is that click's, not a move away.
+const CLICK_MS = 300
+let personMoves = 0
+let jumpedAt = 0
+const personMoved = (by: 'scroll' | 'ring') => {
+  if (by === 'ring' && Date.now() - jumpedAt < CLICK_MS) return
+  place = undefined
+  personMoves++
 }
 
 // Bring an element of the pane, or its top, into view. It may only appear with the redraw an
@@ -2104,6 +2130,7 @@ async function scrollTo($: EngineInterface, to: 'start' | { key: string }, block
     const moved = await $.ui.scroll({ to, in: PANE, block }).catch(() => ({ deny: 'failed' }))
     if (!('deny' in moved) || moved.deny === undefined) {
       place = next
+      jumpedAt = Date.now()
       return
     }
     await $.clock.sleep(80).catch(() => undefined)
@@ -2123,9 +2150,9 @@ async function keepPlace($: EngineInterface, looks = 1): Promise<void> {
     if (k > 0) await pause()
     const was = place
     if (!was || was.request !== landingFor) return
-    if (drawnDoc?.body !== was.body) continue
+    if (drawnDoc?.body !== was.body || drawnDoc.request !== was.request) continue
     const { rows, isPending } = drawnDoc
-    const isLast = !isPending && was.awaited.every(isKnown)
+    const isLast = !isPending
     const isMoved = rows !== was.rows
     if (isMoved) {
       // Until that drawing is on screen.
@@ -2147,18 +2174,20 @@ let cameFrom: Caption | undefined
 // To the document's top where the caption isn't drawn: its text is another one, or shown raw, or the
 // drawing had no room for it. A scroll to a key that isn't there would wait for it to appear.
 async function backToCaption($: EngineInterface, { path, body, key }: Caption, request: number): Promise<void> {
+  jumpedAt = Date.now()
+  const moves = personMoves
   const isRaw = (await read($, overlays)).raw
   if (isRaw || (await readBody($, path).then(r => r.body, () => undefined)) !== body) return toTop($, request)
   await scrollTo($, { key }, 'center', request)
   // About five seconds: a drawing can wait for the Mac's date.
-  for (let tries = 0; tries < 60 && landingFor === request; tries++) {
+  for (let tries = 0; tries < 60 && landingFor === request && personMoves === moves; tries++) {
     if (drawnDoc?.request === request) {
       if (!drawnDoc.keys.has(key)) toTop($, request)
       return
     }
     await $.clock.sleep(80).catch(() => undefined)
   }
-  toTop($, request)
+  if (personMoves === moves) toTop($, request)
 }
 // The pane keeps its scroll position from one file to the next: a file just opened starts at
 // its top. Not waited for, so that the next press is not held up.
@@ -2972,14 +3001,14 @@ export const register: Register = (on, options) => {
 
   // The ring that the person moves takes the window along.
   on('ui.focus', { requestId: PANE }, ($, e, next) => {
-    if (e.origin.kind === 'person') place = undefined
+    if (e.origin.kind === 'person') personMoved('ring')
     return next(e)
   })
 
   // A table draws only the rows on screen: a scroll moves which ones those are, and the engine's
   // own window stays at its top. Every other page's scroll is the engine's, as it came.
   on('ui.scroll', { requestId: PANE }, async ($, e, next) => {
-    if (e.origin.kind === 'person') place = undefined
+    if (e.origin.kind === 'person') personMoved('scroll')
     const request = landingFor
     const { path } = await read($, viewed)
     const box = tableBox
@@ -3007,6 +3036,8 @@ export const register: Register = (on, options) => {
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Markdown, Button, Input, Code, Image } = $.ui.resolve(e)
     const drawnFor = landingFor
+    const drawing = e.surface === 'terminal' ? ++drawings : 0
+    const isReplaced = () => drawing > 0 && drawing !== drawings
     const { path, kind } = await read($, viewed)
     const isDir = kind === 'dir'
     if (!path) return <Text dimColor>Nothing to show. Type /view path/to/file</Text>
@@ -3349,7 +3380,7 @@ export const register: Register = (on, options) => {
 
     // A picture file, fitted to the rows and columns there are. It is prepared outside the drawing.
     const picturePage = async () => {
-      const look = await lookAtPicture($, path, path)
+      const look = await lookAtPicture($, path, path, isReplaced)
       const { from } = look
       let { picture } = look
       const when = from && (await modifiedAt($, from.mtimeMs))
@@ -3395,7 +3426,7 @@ export const register: Register = (on, options) => {
     }
     if (showsPicture) return picturePage()
 
-    const binary = <Text dimColor>{showPath(path)}: a binary file (an image, archive or the like); the pane shows text only.</Text>
+    const binary = <Text dimColor>{showPath(path)}: a binary file (an archive, a video or the like); the pane shows text only.</Text>
     const bare = (content: RenderChildren) => (
       <Box flexDirection="column">
         {header}
@@ -4265,8 +4296,8 @@ export const register: Register = (on, options) => {
       const without = isOverSsh ? OVER_SSH : isPlainTerminal ? NO_PICTURES : undefined
       const { value: cell } = await $.state.get({ plugin: 'engine', key: 'cellPixels' })
       // Last, so that nothing is waited for between this look and the drawing.
-      const looks = without ? [] : await lookAtPictures($, first.map(p => p.path), path)
-      isPending = looks.some(l => l.picture.state === 'pending')
+      const looks = without ? [] : await lookAtPictures($, first.map(p => p.path), path, isReplaced)
+      isPending = looks.some(l => l.isAwaited)
       const lookOf = new Map(first.map((p, k) => [p, looks[k]?.picture]))
       const { bodyRows = 0 } = (e.props as { scroll?: { bodyRows?: number } }).scroll ?? {}
       const most = Math.max(3, Math.floor((bodyRows || 24) / 2))
@@ -4283,7 +4314,8 @@ export const register: Register = (on, options) => {
         const openPicture = async () => {
           const failed = await openAt($, p.path, {}, seat, true)
           if (failed) $.ui.toast(failed)
-          else cameFrom = { path, body, key: id }
+          // Not when something newer was opened meanwhile.
+          else if (await isOnScreen($, p.path)) cameFrom = { path, body, key: id }
         }
         return {
           height: box?.rows ?? (note || isLoading ? 1 : 0),
@@ -4343,7 +4375,7 @@ export const register: Register = (on, options) => {
       if (drawn) inParts.add(n)
       prose.set(n, drawn ?? drawProse(seg.text, n))
     }
-    if (draw) drawnDoc = { body, request: drawnFor, rows: heights.join(), isPending, keys: pinned.outline ? new Set() : keys }
+    if (draw && !isReplaced()) drawnDoc = { body, request: drawnFor, rows: heights.join(), isPending, keys: pinned.outline ? new Set() : keys }
     // A diagram file is one diagram, charged like a block of a page: what it draws must fit
     // the engine's limits (MAX_BYTES characters, CARD_NODES nodes), or it says the pane is full.
     let fileDrawing: RenderChildren = null

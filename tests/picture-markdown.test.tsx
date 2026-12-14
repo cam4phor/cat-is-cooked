@@ -515,6 +515,8 @@ const desk = (disk: Disk) => {
   const state = new Map<string, { value: unknown; version: number }>()
   const asked: string[] = []
   const gates: Record<string, Promise<void> | undefined> = {}
+  // What a picture's stat does first: it can wait, and fail.
+  const onStat: { first?: (p: string) => Promise<void> } = {}
   let tick = async () => {}
   const $ = {
     state: {
@@ -534,7 +536,7 @@ const desk = (disk: Disk) => {
       toast: () => {},
     },
     fs: {
-      stat: async (p: string) => { if (!(p in disk)) throw missing(p); return { kind: 'file', size: disk[p]!.length, mtimeMs: 1, isLink: false } },
+      stat: async (p: string) => { if (p.endsWith('.png')) await onStat.first?.(p); if (!(p in disk)) throw missing(p); return { kind: 'file', size: disk[p]!.length, mtimeMs: 1, isLink: false } },
       read: async (p: string, init?: Any) => {
         await gates[p]
         return init?.as === 'bytes' ? { base64: toBase64(bytesOf(disk[p]!).slice(init.offset, init.offset + init.length)) } : disk[p]
@@ -546,7 +548,7 @@ const desk = (disk: Disk) => {
   register(((name: string, ...rest: Any[]) => { got.set(`${name} ${rest.length > 1 ? rest[0].component ?? '' : ''}`.trim(), rest.at(-1)) }) as Any, {} as Any)
   const draw = (props: Any = {}): Promise<Any> => got.get('ui.render Pane')($, { surface: 'terminal', component: 'Pane', requestId: 'file-viewer', props: { ...PROPS, ...props } })
   return {
-    asked, gates, draw,
+    asked, gates, onStat, draw,
     start: async () => { await got.get('session.start')($, { cwd: '/w', isInteractive: false }, async () => ({})); await later(10) },
     run: (args: string) => got.get('command.run')($, { command: 'view', args, ...typed }),
     move: (by: number) => got.get('ui.scroll')($, { component: 'Pane', requestId: 'file-viewer', by, offset: 5, bodyRows: 20, contentRows: 80, origin: { kind: 'person' } }, async () => ({})),
@@ -615,7 +617,7 @@ const twoAbove = (dir: string) => {
   d.gates[`${dir}/a.png`] = a.gate
   d.gates[`${dir}/b.png`] = b.gate
   // One lands, and is drawn; `late`: only after the worker has given up looking for that drawing.
-  const land = async (go: () => void, late = false) => { d.asked.length = 0; go(); await later(late ? 80 : 5); await d.draw(); await later(30) }
+  const land = async (go: () => void, late = false) => { d.asked.length = 0; go(); await later(late ? 150 : 10); await d.draw(); await later(60) }
   return { ...d, disk, landA: (late?: boolean) => land(a.go, late), landB: (late?: boolean) => land(b.go, late) }
 }
 
@@ -655,6 +657,8 @@ test('a jump made with every picture there is made once', async () => {
   await d.landB()
   d.asked.length = 0
   await d.run('/g6/n.md:7')
+  await d.draw()
+  await d.look()
   await d.draw({ scroll: { offset: 0, bodyRows: 12 } })
   await d.look()
   expect(d.asked).toEqual(['b3 center'])
@@ -693,6 +697,8 @@ for (const how of ['scroll', 'focus'] as const) test(`once the person moves (${h
   await d.run(`/g9${how}/n.md:7`)
   await d.draw()
   await d.look()
+  // Longer after the jump than a click's own move of the ring.
+  await later(320)
   // The viewer's own move of the ring is not the person's.
   await d.focus('plugin')
   await d.landA()
@@ -700,6 +706,7 @@ for (const how of ['scroll', 'focus'] as const) test(`once the person moves (${h
   // During the pause before the window would be brought back.
   const { gate, go } = hold()
   await d.landB(true)
+  await later(320)
   d.gates.sleep = gate
   await d.tick()
   await later(20)
@@ -708,6 +715,85 @@ for (const how of ['scroll', 'focus'] as const) test(`once the person moves (${h
   await later(20)
   await d.look()
   expect(d.asked).toEqual([])
+})
+
+test("a click's own move of the ring, after the press that jumped, does not end the jump", async () => {
+  const d = twoAbove('/i1')
+  await d.start()
+  await d.run('/i1/n.md')
+  await d.draw()
+  d.type('far below')
+  await d.press('find-next')
+  await d.focus('person')
+  await d.landA()
+  expect(d.asked).toEqual(['b3 center'])
+})
+
+test('a drawing whose stats were aborted says nothing of the files, and keeps the jump', async () => {
+  const d = twoAbove('/i2')
+  await d.start()
+  await d.run('/i2/n.md:7')
+  d.onStat.first = async () => { throw new Error('$.fs.stat aborted') }
+  const tree = JSON.stringify(await d.draw())
+  expect([tree.includes('file not found'), tree.includes(LOADING)]).toEqual([false, true])
+  d.onStat.first = undefined
+  await d.look()
+  await d.draw()
+  await d.look()
+  await d.landA()
+  expect(d.asked).toEqual(['b3 center'])
+  await d.landB()
+  expect(d.asked).toEqual(['b3 center'])
+})
+
+test('a drawing that a newer one has replaced notes nothing, whatever its stats say', async () => {
+  const d = twoAbove('/i3')
+  await d.start()
+  await d.run('/i3/n.md:7')
+  const { gate, go } = hold()
+  d.onStat.first = async p => { await gate; throw missing(p) }
+  const old = d.draw()
+  await later(5)
+  d.onStat.first = undefined
+  await d.draw()
+  go()
+  await old
+  await d.look()
+  await d.landA()
+  expect(d.asked).toEqual(['b3 center'])
+})
+
+test('a file that cannot be looked at is not called missing', async () => {
+  const d = desk({ '/i4/n.md': '![a](a.png)', '/i4/a.png': png(30, 20) })
+  await d.start()
+  await d.run('/i4/n.md')
+  d.onStat.first = async p => { throw new Error(`${p} failed: EACCES`) }
+  expect(JSON.stringify(await d.draw())).toContain(because("the file can't be read as a picture"))
+})
+
+test('a jump into a document seen before holds until a picture that has changed since has landed', async () => {
+  const disk: Disk = { '/i5/n.md': '![a](a.png)\n\nText.\n\nBelow.', '/i5/a.png': png(400, 400), '/i5/o.md': 'o' }
+  const d = desk(disk)
+  await d.start()
+  await d.run('/i5/n.md')
+  await d.draw()
+  await later(30)
+  await d.draw()
+  await d.run('/i5/o.md')
+  disk['/i5/a.png'] = [...png(400, 100), ...png(400, 100)]
+  const { gate, go } = hold()
+  d.gates['/i5/a.png'] = gate
+  d.asked.length = 0
+  await d.run('/i5/n.md:5')
+  // The old picture stands in for the new one, as tall as it was.
+  await d.draw()
+  await d.look()
+  expect(d.asked).toEqual(['b2 center'])
+  go()
+  await later(5)
+  await d.draw()
+  await later(30)
+  expect(d.asked).toEqual(['b2 center', 'b2 center'])
 })
 
 const CAPTIONED = '![a](a.png)\n\nText.\n\n![b](b.png)'
@@ -747,4 +833,48 @@ test('[ leads to the top where the caption is not drawn any more, and waits for 
     await later(20)
     expect([change, d.asked.at(-1), change === 'outline' || d.asked.length === 1]).toEqual([change, 'start start', true])
   }
+})
+
+test('[ with no drawing to come goes to the top after a while, unless the person has moved', async () => {
+  for (const [k, how] of ['nothing', 'scroll', 'ring'].entries()) {
+    const path = `/j${k}/n.md`
+    const d = desk({ [path]: CAPTIONED, [`/j${k}/a.png`]: png(30, 20), [`/j${k}/b.png`]: png(30, 20) })
+    await d.start()
+    await d.run(path)
+    await d.draw()
+    await d.press('open-picture:p2:0')
+    d.asked.length = 0
+    const { gate, go } = hold()
+    d.gates.sleep = gate
+    await d.press('back')
+    await later(320)
+    if (how === 'scroll') await d.move(1)
+    if (how === 'ring') await d.focus('person')
+    d.gates.sleep = undefined
+    // A drawing without the caption, once the person has moved: they stay where they are.
+    if (how !== 'nothing') { d.overlay({ outline: true }); await d.draw() }
+    go()
+    await later(how === 'nothing' ? 1500 : 100)
+    expect([how, d.asked]).toEqual([how, how === 'nothing' ? ['p2:0 center', 'start start'] : ['p2:0 center']])
+  }
+})
+
+test('a caption whose picture was overtaken by another opening is not remembered', async () => {
+  const d = desk({ '/j5/n.md': CAPTIONED, '/j5/a.png': png(30, 20), '/j5/b.png': png(30, 20), '/j5/o.md': 'o' })
+  await d.start()
+  await d.run('/j5/n.md')
+  const tree = await d.draw()
+  const { gate, go } = hold()
+  d.onStat.first = () => gate
+  const pressed = pressIn(tree, 'open-picture:p2:0')
+  await later(5)
+  await d.run('/j5/o.md')
+  go()
+  await pressed
+  d.onStat.first = undefined
+  d.asked.length = 0
+  await d.press('back')
+  await d.draw()
+  await later(20)
+  expect(d.asked).toEqual(['start start'])
 })
