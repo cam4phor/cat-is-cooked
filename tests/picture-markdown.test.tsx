@@ -1,0 +1,595 @@
+import { expect, mock, test } from 'claude-code/testing'
+import type { On } from 'claude-code'
+import { pictureParts, register, segments } from '../hooks/register'
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Any = any
+
+const PROPS = { title: 't', isFocused: false, bodyColumns: 60, placement: 'dock', scroll: { offset: 0, bodyRows: 30 }, view: {} } as const
+const PANE = { plugin: 'file-viewer', component: 'Pane', requestId: 'file-viewer', props: PROPS } as const
+const typed = { origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 } } as const
+
+// ---- made-up files ----
+
+const u32 = (n: number) => [(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255]
+const chunk = (type: string, data: number[], crc = [1, 2, 3, 4]) => [...u32(data.length), ...[...type].map(c => c.charCodeAt(0)), ...data, ...crc]
+// A PNG's chunks, with no pixels in them.
+const png = (width: number, height: number): number[] => [
+  137, 80, 78, 71, 13, 10, 26, 10, ...chunk('IHDR', [...u32(width), ...u32(height), 8, 2, 0, 0, 0]),
+  ...chunk('IDAT', [0, 0, 0]), ...chunk('IEND', [], [0xae, 0x42, 0x60, 0x82]),
+]
+type Disk = Record<string, number[] | string>
+const toBase64 = (bytes: number[]) => btoa(bytes.reduce((s, b) => s + String.fromCharCode(b), ''))
+const bytesOf = (n: number[] | string) => (typeof n === 'string' ? [...n].map(c => c.charCodeAt(0)) : n)
+const isCopy = (p: string) => p.startsWith('/scratch/')
+const missing = (p: string) => new Error(`${p} failed: ENOENT`)
+
+// A disk in memory, with a sips that makes an 80 by 40 PNG of any other picture.
+const seat = (on: On, disk: Disk, env: Record<string, string> = {}) => {
+  const times: Record<string, number> = {}
+  const stats: string[] = []
+  const reads: string[] = []
+  const runs: string[][] = []
+  const copied: string[] = []
+  const toasts: string[] = []
+  const filled: string[] = []
+  // What a read or a run of a file waits for.
+  const gates: Record<string, Promise<void> | undefined> = {}
+  const at = (p: string) => { const n = disk[p]; if (n === undefined) throw missing(p); return n }
+  disk['/usr/bin/sips'] = 'sips'
+  on('command.register', () => ({ value: { command: 'view' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.close', () => ({ value: undefined }))
+  on('ui.focus', () => ({}))
+  on('ui.toast', (_, e) => { if (e.place !== 'bar') toasts.push(String(e.text)); return { value: undefined } })
+  on('ui.copy', (_, e: Any) => { copied.push(e.text); return { value: { isCopied: true } } as Any })
+  on('prompt.fill', (_, e) => { filled.push(String(e.text)); return { isFilled: true } })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.cwd', () => ({ value: '/w' }))
+  on('session.info', () => ({ value: { transcriptPath: '', scratchpadDir: '/scratch' } }) as never)
+  mock.env(on, { HOME: '/home/u', ...env })
+  mock.store(on)
+  on('fs.exists', (_, e) => ({ value: disk[e.path] !== undefined }))
+  on('fs.rename', (_, e: Any) => { disk[e.to] = at(e.from); delete disk[e.from]; return { value: undefined } as Any })
+  on('fs.remove', (_, e) => { at(e.path); delete disk[e.path]; return { value: undefined } as Any })
+  on('fs.list', () => ({ value: [] }))
+  on('fs.stat', async (_, e) => {
+    stats.push(e.path)
+    return { value: { kind: 'file', size: at(e.path).length, mtimeMs: times[e.path] ?? 1, isLink: false } }
+  })
+  on('fs.read', async (_, e) => {
+    reads.push(e.path)
+    await gates[e.path]
+    const part = bytesOf(at(e.path)).slice(e.offset ?? 0, (e.offset ?? 0) + (e.length ?? Infinity))
+    return { value: e.as === 'bytes' ? { base64: toBase64(part) } : part.reduce((s, b) => s + String.fromCharCode(b), '') } as Any
+  })
+  on('process.run', async (_, e) => {
+    const argv = [...e.argv]
+    const done = (exitCode: number, stdout = '') => ({ value: { exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
+    if (argv[0] === '/usr/bin/osascript') return done(1)
+    runs.push(argv)
+    if (argv[0] === '/bin/mkdir') return done(0)
+    const isAsking = argv.includes('-g')
+    const from = argv.at(isAsking ? -1 : -3)!
+    await gates[from]
+    if (disk[from] === 'no picture') return done(13)
+    if (isAsking) return done(0, '  pixelWidth: 80\n  pixelHeight: 40\n')
+    disk[argv.at(-1)!] = png(80, 40)
+    return done(0)
+  })
+  const clock = mock.clock(on)
+  return { disk, times, stats, reads, runs, copied, toasts, filled, gates, clock }
+}
+type Seat = ReturnType<typeof seat>
+
+const view = ($: Any, args: string) => $.command.run({ command: 'view', args, ...typed })
+const open = async ($: Any, path: string, props: Any = {}, surface = 'terminal') => {
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await view($, path)
+  return $.ui.mount({ ...PANE, surface, props: { ...PROPS, ...props } })
+}
+// What a tree shows, a line for each leaf: an Image as its size in cells.
+const shows = (node: Any): string[] => {
+  if (typeof node === 'string') return [node]
+  if (!node) return []
+  if (Array.isArray(node)) return node.flatMap(shows)
+  if (node.type === 'Image') return [`[${node.props.columns} × ${node.props.rows}]`]
+  if (node.type === 'Markdown') return [node.props.text]
+  if (node.type === 'Text') return [(node.children ?? []).flatMap(shows).join('')]
+  const inside = (node.children ?? []).flatMap(shows)
+  return inside.length ? inside : node.props?.label ? [node.props.label] : []
+}
+const doc = async (ui: Any): Promise<string[]> => shows(await ui.find({ key: 'doc' }))
+const at = async (ui: Any, key: string): Promise<string[] | undefined> => { const n = await ui.find({ key }); return n && shows(n) }
+const images = async (ui: Any): Promise<Any[]> => (await ui.findAll({ type: 'Image' })).map((n: Any) => n.props)
+const captions = async (ui: Any): Promise<string[]> =>
+  (await ui.findAll({ type: 'Button' })).filter((b: Any) => String(b.key).startsWith('open-picture:')).map((b: Any) => b.props.label)
+const pathOn = async (ui: Any) => (await ui.find({ key: 'copy-path' }))?.props.label
+const look = async (s: Seat) => { await s.clock.advance(1500); await s.clock.settle() }
+// The kit refuses a scroll, so the mod waits and tries again: let the time it waits go by.
+const meanwhile = async <T,>(s: Seat, work: Promise<T>): Promise<T> => {
+  let isDone = false
+  const done = work.finally(() => { isDone = true })
+  while (!isDone) await s.clock.advance(80)
+  return done
+}
+const hold = () => { let go = () => {}; const gate = new Promise<void>(done => { go = done }); return { gate, go } }
+const LOADING = 'loading picture…'
+const because = (reason: string) => `Couldn't show this picture: ${reason}`
+const OVER_SSH = "Pictures don't show over ssh"
+// The lines a document's pictures are on, by what `pictureParts` finds.
+const found = (md: string) => [...pictureParts(segments(md), '/w', '/home/u').values()].flat().flatMap(p => (p.picture ? [p.start] : []))
+
+// ---- what is drawn ----
+
+test('a picture between two paragraphs is drawn in its place, its caption under it', async ($, on) => {
+  const s = seat(on, { '/a1/n.md': 'Text before.\n\n![hero image](media/my%20hero.png)\n\nText after.', '/a1/media/my hero.png': png(1748, 496) })
+  const ui = await open($, '/a1/n.md')
+  // The drawing itself reads nothing of it.
+  expect(await doc(ui)).toEqual(['Text before.', LOADING, 'hero image', 'Text after.'])
+  expect(s.reads.filter(p => p !== '/a1/n.md')).toEqual([])
+  await s.clock.settle()
+  expect(await doc(ui)).toEqual(['Text before.', '[56 × 8]', 'hero image · 1748 × 496', 'Text after.'])
+  const [picture] = await images(ui)
+  expect(picture.source).toEqual({ file: '/a1/media/my hero.png', format: 'png', generation: expect.any(Number) })
+  expect(picture.alt).toBe("hero image · this terminal can't show pictures")
+  expect(s.runs).toEqual([])
+  // At the left, with the text.
+  expect((await ui.find({ key: 'p1:0' })).props.alignItems).toBe('flex-start')
+  await ui.unmount()
+})
+
+test('a picture without alt text has its file name under it, and one that needs it is converted', async ($, on) => {
+  const s = seat(on, { '/a2/n.md': '# Head\n![](shot%201.jpg)\n\n<p align="center"><img src="b.png" alt="B &amp; C" width="400"></p>', '/a2/shot 1.jpg': 'x', '/a2/b.png': png(16, 16) })
+  const ui = await open($, '/a2/n.md')
+  await s.clock.settle()
+  expect(await captions(ui)).toEqual(['shot 1.jpg · 80 × 40', 'B & C · 16 × 16'])
+  expect((await images(ui)).map(i => [isCopy(i.source.file), i.columns, i.rows])).toEqual([[true, 10, 3], [false, 2, 1]])
+  await ui.unmount()
+})
+
+test('a picture takes half the rows of the pane at most, three at least, and the width of the text', async ($, on) => {
+  const s = seat(on, { '/a3/n.md': '![tall](tall.png)\n\n![wide](wide.png)', '/a3/tall.png': png(800, 4000), '/a3/wide.png': png(4000, 160) })
+  const ui = await open($, '/a3/n.md')
+  await s.clock.settle()
+  const boxes = async () => (await images(ui)).map(i => [i.columns, i.rows])
+  expect(await boxes()).toEqual([[6, 15], [56, 1]])
+  await ui.redraw({ ...PROPS, scroll: { offset: 0, bodyRows: 4 } })
+  expect((await boxes())[0]).toEqual([1, 3])
+  await ui.redraw({ ...PROPS, bodyColumns: 104, scroll: { offset: 0, bodyRows: 41 } })
+  expect(await boxes()).toEqual([[8, 20], [100, 2]])
+  await ui.unmount()
+})
+
+test('a caption opens the picture as a page, and one that is gone says so', async ($, on) => {
+  const s = seat(on, { '/a4/n.md': 'Text.\n\n![one](a.png)\n\n![two](b.png)', '/a4/a.png': png(30, 20), '/a4/b.png': png(30, 20) })
+  const ui = await open($, '/a4/n.md')
+  await s.clock.settle()
+  await meanwhile(s, ui.press({ key: 'open-picture:p2:0' }))
+  await s.clock.settle()
+  expect([await pathOn(ui), !!(await ui.find({ key: 'picture-box' }))]).toEqual(['/a4/b.png', true])
+  await ui.press({ key: 'back' })
+  expect([await pathOn(ui), await captions(ui)]).toEqual(['/a4/n.md', ['one · 30 × 20', 'two · 30 × 20']])
+  delete s.disk['/a4/a.png']
+  await ui.press({ key: 'open-picture:p1:0' })
+  expect([await pathOn(ui), s.toasts]).toEqual(['/a4/n.md', ['File not found: /a4/a.png']])
+  await ui.unmount()
+})
+
+test('a missing picture and one that is no picture say so under their captions', async ($, on) => {
+  const s = seat(on, { '/a5/n.md': 'Text.\n\n![gone](gone.png)\n\n![bad](bad.jpg)\n\nMore.', '/a5/bad.jpg': 'no picture' })
+  const ui = await open($, '/a5/n.md')
+  await s.clock.settle()
+  expect(await doc(ui)).toEqual(['Text.', 'gone', because('file not found'), 'bad', because("the file can't be read as a picture"), 'More.'])
+  await ui.unmount()
+})
+
+test('the first twenty are prepared; a later one shows its caption alone, and opens', async ($, on) => {
+  const disk: Disk = { '/a6/n.md': Array.from({ length: 22 }, (_, k) => `![shot ${k + 1}](${k + 1}.png)`).join('\n\n') }
+  for (let k = 1; k <= 22; k++) disk[`/a6/${k}.png`] = png(30, 20)
+  const s = seat(on, disk)
+  const ui = await open($, '/a6/n.md')
+  await s.clock.settle()
+  expect((await images(ui)).length).toBe(20)
+  expect((await captions(ui)).slice(19)).toEqual(['shot 20 · 30 × 20', 'shot 21', 'shot 22'])
+  expect(await at(ui, 'b20')).toEqual(['shot 21'])
+  expect([...s.stats, ...s.reads].filter(p => /\/2[12]\.png/.test(p))).toEqual([])
+  await meanwhile(s, ui.press({ key: 'open-picture:p20:0' }))
+  expect(await pathOn(ui)).toBe('/a6/21.png')
+  await ui.unmount()
+})
+
+test('the one at the top is prepared first', async ($, on) => {
+  const s = seat(on, { '/a7/n.md': '![a](a.png)\n\n![b](b.png)\n\n![c](c.png)', '/a7/a.png': png(1, 1), '/a7/b.png': png(1, 1), '/a7/c.png': png(1, 1) })
+  const ui = await open($, '/a7/n.md')
+  await s.clock.settle()
+  expect([...new Set(s.reads.filter(p => p.endsWith('.png')))]).toEqual(['/a7/a.png', '/a7/b.png', '/a7/c.png'])
+  await ui.unmount()
+})
+
+test('the same picture twice is prepared once and drawn twice', async ($, on) => {
+  const s = seat(on, { '/a8/n.md': '![one](a.jpg)\n![two](./a.jpg)\n\nText.\n\n![three](../a8/a.jpg)', '/a8/a.jpg': 'x' })
+  const ui = await open($, '/a8/n.md')
+  await s.clock.settle()
+  expect(await captions(ui)).toEqual(['one · 80 × 40', 'two · 80 × 40', 'three · 80 × 40'])
+  expect(new Set((await images(ui)).map(i => i.source.file)).size).toBe(1)
+  expect(s.runs.filter(r => r.includes('-s')).length).toBe(1)
+  await ui.unmount()
+})
+
+// ---- which lines count ----
+
+test('a line counts where it is a paragraph of its own, or in a row of such lines', () => {
+  const P = '![a](a.png)'
+  for (const [md, lines] of [
+    [P, [0]], [`text\n\n${P}`, [2]], [`# h\n${P}\n## i`, [1]], [`Title\n=====\n${P}`, [2]], [`---\nk: v\n---\n${P}`, [3]],
+    [`${P}\n${P}\n${P}`, [0, 1, 2]], [`text\n\n   ${P}\n\n   text`, [2]], [`${P}\n\n    code`, [0]],
+    [`[${P}](https://a.b)\n<img src="b.svg">`, [0, 1]], [`- item\n\n${P}`, [2]],
+    // In a row with one from the web, the local one counts.
+    [`![w](https://a.b/c.png)\n${P}`, [1]],
+  ] as const) expect([md, found(md)]).toEqual([md, [...lines]])
+})
+
+test('fences, tables, quotes, callouts, lists, front matter, indented code and sentences are left alone', () => {
+  const P = '![a](a.png)'
+  for (const md of [
+    `\`\`\`\n${P}\n\n${P}\n\`\`\``, `~~~md\n${P}\n~~~`, `| a |\n|---|\n| ${P} |`, `| a |\n|---|\n${P}`, `> ${P}`, `> quote\n${P}`, `> [!NOTE]\n> ${P}`,
+    `- ${P}`, `- item\n${P}`, `- item\n\n  ${P}`, `1. item\n\n   ${P}\n\n   text`, `---\nk: v\n${P}\n---\ntext`,
+    `    ${P}`, `\t${P}`, `text\n\n    ${P}`, `text\n${P}`, `${P}\ntext`, `see ${P} here`, `${P}\n===`, `${P}\n- item`, `\`\`\`\nx\n\`\`\`\n${P}`,
+    `***\n${P}`, '![a](https://a.b/a.png)', '![a](//a.b/a.png)', '![a](data:image/png;base64,AAAA)', '![a](notes.md)', '[a](a.png)',
+  ]) expect([md, found(md)]).toEqual([md, []])
+})
+
+test('a picture from the web is drawn as today, with nothing read, run or looked up', async ($, on) => {
+  const md = 'Text.\n\n![web](https://a.b/c.png)\n\n![inline](//a.b/c.png)'
+  const s = seat(on, { '/b1/n.md': md })
+  const ui = await open($, '/b1/n.md')
+  await look(s)
+  expect(await doc(ui)).toEqual(['Text.', 'web', 'inline'])
+  expect([await captions(ui), s.runs, new Set([...s.stats, ...s.reads])]).toEqual([[], [], new Set(['/b1/n.md'])])
+  await ui.unmount()
+})
+
+test('a hundred badges cost nothing: from the web, or past the twentieth', async ($, on) => {
+  const row = (target: (k: number) => string) => Array.from({ length: 100 }, (_, k) => `[![b${k}](${target(k)})](https://a.b/${k})`).join('\n')
+  const s = seat(on, { '/b2/web.md': row(k => `https://a.b/${k}.svg`), '/b2/local.md': row(k => `b/${k}.svg`) })
+  const ui = await open($, '/b2/web.md')
+  await look(s)
+  expect([s.runs, s.stats.filter(p => p.endsWith('.svg'))]).toEqual([[], []])
+  await view($, '/b2/local.md')
+  await ui.drawn()
+  await s.clock.settle()
+  expect((await captions(ui)).length).toBe(100)
+  expect(new Set(s.stats.filter(p => p.endsWith('.svg'))).size).toBe(20)
+  s.stats.length = 0
+  await look(s)
+  expect(s.stats.filter(p => p.endsWith('.svg')).length).toBeLessThanOrEqual(20)
+  await ui.unmount()
+})
+
+test("Claude's replies keep their picture lines as text", async ($, on) => {
+  on('session.messages', () => ({ value: [{ role: 'user', text: 'hi', uuid: '1' }, { role: 'assistant', text: 'Look:\n\n![a](/b3/a.png)', uuid: '2' }] }) as never)
+  const s = seat(on, { '/b3/a.png': png(30, 20) })
+  const ui = await open($, '--reply')
+  await look(s)
+  expect([await doc(ui), await captions(ui), s.stats.filter(p => p.endsWith('.png'))]).toEqual([['Look:', 'a'], [], []])
+  await ui.unmount()
+})
+
+test('outside the terminal a picture line is the text it was', async ($, on) => {
+  const s = seat(on, { '/b4/n.md': 'Text.\n\n![one](a.png)\n![two](b.png)\n\nAfter.', '/b4/a.png': png(30, 20), '/b4/b.png': png(30, 20) })
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  await view($, '/b4/n.md')
+  for (const surface of ['desktop', 'vscode', 'mobile'] as const) {
+    const ui: Any = await $.ui.mount({ ...PANE, surface } as Any)
+    await look(s)
+    expect([surface, await doc(ui)]).toEqual([surface, ['Text.', surface === 'desktop' ? 'one\ntwo' : '![one](a.png)\n![two](b.png)', 'After.']])
+    expect([await images(ui), await captions(ui), await ui.find({ key: 'p1:0' })]).toEqual([[], [], undefined])
+    await ui.unmount()
+  }
+  expect(s.stats.filter(p => p.endsWith('.png'))).toEqual([])
+})
+
+test('raw shows a picture line as it is written, and formatted the picture again', async ($, on) => {
+  const s = seat(on, { '/b5/n.md': '![one](a.png)\n![two](a.png)', '/b5/a.png': png(30, 20) })
+  const ui = await open($, '/b5/n.md')
+  await s.clock.settle()
+  expect((await images(ui)).length).toBe(2)
+  await ui.press({ key: 'raw' })
+  expect([await images(ui), (await ui.find({ type: 'Code' })).props.source]).toEqual([[], '![one](a.png)\n![two](a.png)'])
+  await ui.press({ key: 'raw' })
+  expect((await images(ui)).length).toBe(2)
+  await ui.unmount()
+})
+
+// ---- the text around it ----
+
+test('a line jump and a find hit mark the right lines below a picture and in a row of them', async ($, on) => {
+  const md = '# One\n\n![a](a.png)\n![needle b](b.png)\n\nText with a needle.\n\n## Two\n\nLast.'
+  const s = seat(on, { '/c1/n.md': md, '/c1/a.png': png(30, 20), '/c1/b.png': png(30, 20) })
+  const ui = await open($, '/c1/n.md')
+  await s.clock.settle()
+  await meanwhile(s, view($, '/c1/n.md:6'))
+  expect((await at(ui, 'b2'))![0]).toBe('▶ line 6')
+  await meanwhile(s, view($, '/c1/n.md:4'))
+  // With the picture it is the line of, not at the top of the row.
+  expect([await at(ui, 'p1:0'), await at(ui, 'p1:1')]).toEqual([['[3 × 1]', 'a · 30 × 20'], ['▶ line 4', '[3 × 1]', 'needle b · 30 × 20']])
+  expect((await at(ui, 'b1'))!.filter(l => l.startsWith('▶'))).toEqual(['▶ line 4'])
+  await ui.press({ key: 'find' })
+  await $.ui.input({ plugin: 'file-viewer', key: 'find-input', text: 'needle', kind: 'change' })
+  await meanwhile(s, ui.press({ key: 'find-next' }))
+  expect((await at(ui, 'p1:1'))!.slice(1, 3)).toEqual(['▶ line 4  ', '![' ])
+  await meanwhile(s, ui.press({ key: 'find-next' }))
+  expect((await at(ui, 'b2'))!.slice(0, 2)).toEqual(['▶ line 6  ', '…xt with a '])
+  await ui.unmount()
+})
+
+test('outline, section copy, ask and click to copy work around a picture', async ($, on) => {
+  const md = '# One\n\nText *before*.\n\n![a](a.png)\n\nText after.\n\n# Two\n\nEnd.'
+  const s = seat(on, { '/c2/n.md': md, '/c2/a.png': png(30, 20) })
+  const ui = await open($, '/c2/n.md')
+  await s.clock.settle()
+  await ui.press({ key: 'sec-copy:0' })
+  await ui.press({ key: 'blk:1:0' })
+  await ui.press({ key: 'blk:3:0' })
+  expect(s.copied).toEqual(['# One\n\nText *before*.\n\n![a](a.png)\n\nText after.', 'Text before.', 'Text after.'])
+  await ui.press({ key: 'sec-ask:4' })
+  expect(s.filled).toEqual(['/c2/n.md:9-11 (section "Two") '])
+  await ui.press({ key: 'outline' })
+  expect((await ui.find({ key: 'ol:4' })).props.label).toBe('Two')
+  await ui.unmount()
+})
+
+test('text that shares a block with a picture stays text, one part each', async ($, on) => {
+  const s = seat(on, { '/c3/n.md': 'See [b](b.md).\n\n  [![a](a.svg)](https://a.b)\n\n  Indented *text*.', '/c3/a.svg': 'x', '/c3/b.md': 'b' })
+  const ui = await open($, '/c3/n.md')
+  await s.clock.settle()
+  expect([await at(ui, 'p0:0'), await at(ui, 'p0:1'), await at(ui, 'p0:2')]).toEqual([['See b.'], ['[10 × 3]', 'a · 80 × 40'], ['Indented text.']])
+  // Its links, and none to the picture.
+  expect(await at(ui, 'links:0')).toEqual(['↗ b'])
+  await ui.press({ key: 'blk:p0:2:0' })
+  expect(s.copied).toEqual(['Indented text.'])
+  await ui.unmount()
+})
+
+test('the green bar marks a picture line that is new, and leaves room for itself', async ($, on) => {
+  const s = seat(on, { '/c4/n.md': 'Text.\n\nEnd.', '/c4/a.png': png(4000, 400) })
+  const ui = await open($, '/c4/n.md')
+  s.disk['/c4/n.md'] = 'Text.\n\n![a](a.png)\n\nEnd.'
+  s.times['/c4/n.md'] = 2
+  await look(s)
+  expect((await images(ui))[0].columns).toBe(54)
+  expect(shows(await ui.find({ key: 'changes' }))[0]).toBe('▌ 1 changed since you looked')
+  await ui.unmount()
+})
+
+// ---- files that change ----
+
+test('a picture that changes, comes or goes while its document does not is drawn again', async ($, on) => {
+  const s = seat(on, { '/d1/n.md': '![a](a.png)\n\n![b](b.png)', '/d1/a.png': png(30, 20) })
+  const ui = await open($, '/d1/n.md')
+  await s.clock.settle()
+  expect(await doc(ui)).toEqual(['[3 × 1]', 'a · 30 × 20', 'b', because('file not found')])
+  s.disk['/d1/a.png'] = png(60, 40)
+  s.times['/d1/a.png'] = 2
+  s.disk['/d1/b.png'] = png(90, 20)
+  await look(s)
+  expect(await captions(ui)).toEqual(['a · 60 × 40', 'b · 90 × 20'])
+  delete s.disk['/d1/a.png']
+  await look(s)
+  expect(await captions(ui)).toEqual(['a', 'b · 90 × 20'])
+  expect(await at(ui, 'b0')).toEqual(['a', because('file not found')])
+  await ui.unmount()
+})
+
+test("a picture's own page notices by itself that its file went, and came back", async ($, on) => {
+  const s = seat(on, { '/d5/a.png': png(30, 20) })
+  const ui = await open($, '/d5/a.png')
+  await s.clock.settle()
+  const file = s.disk['/d5/a.png']!
+  delete s.disk['/d5/a.png']
+  await look(s)
+  expect(await doc(ui)).toEqual([because('file not found')])
+  s.disk['/d5/a.png'] = file
+  await look(s)
+  expect((await images(ui)).length).toBe(1)
+  await ui.unmount()
+})
+
+test('a look asks for each picture on screen once, and for none the document has dropped', async ($, on) => {
+  const s = seat(on, { '/d2/n.md': '![a](a.png)\n\n![b](b.png)\n\n![c](gone.png)', '/d2/a.png': png(30, 20), '/d2/b.png': png(30, 20) })
+  const ui = await open($, '/d2/n.md')
+  await s.clock.settle()
+  const looked = async () => { s.stats.length = 0; await look(s); return s.stats.filter(p => p.endsWith('.png')).sort() }
+  expect(await looked()).toEqual(['/d2/a.png', '/d2/b.png', '/d2/gone.png'])
+  s.disk['/d2/n.md'] = 'Only text.'
+  s.times['/d2/n.md'] = 2
+  await look(s)
+  expect(await doc(ui)).toEqual(['Only text.'])
+  expect(await looked()).toEqual([])
+  await ui.unmount()
+})
+
+test('a document that changes while its pictures are prepared ends with those it has then', async ($, on) => {
+  const s = seat(on, { '/d3/n.md': '![a](a.jpg)\n\n![b](b.jpg)', '/d3/a.jpg': 'x', '/d3/b.jpg': 'x', '/d3/c.jpg': 'x' })
+  const { gate, go } = hold()
+  s.gates['/d3/a.jpg'] = gate
+  const ui = await open($, '/d3/n.md')
+  await s.clock.settle()
+  s.disk['/d3/n.md'] = 'New.\n\n![c](c.jpg)\n\n![a](a.jpg)'
+  s.times['/d3/n.md'] = 2
+  await look(s)
+  expect(await doc(ui)).toEqual(['New.', LOADING, 'c', LOADING, 'a'])
+  go()
+  await s.clock.settle()
+  expect(await captions(ui)).toEqual(['c · 80 × 40', 'a · 80 × 40'])
+  await ui.unmount()
+})
+
+// ---- where no picture can be drawn ----
+
+for (const [env, says] of [
+  [{ SSH_TTY: 'x' }, OVER_SSH], [{ TERM_PROGRAM: 'Apple_Terminal' }, "This terminal can't show pictures"],
+] as [Record<string, string>, string][]) test(`a caption and one line where pictures can't be drawn: ${Object.keys(env)}`, async ($, on) => {
+  const s = seat(on, { '/e1/n.md': 'Text.\n\n![a](a.jpg)', '/e1/a.jpg': 'x' }, env)
+  const ui = await open($, '/e1/n.md')
+  await look(s)
+  expect([await doc(ui), s.runs, s.stats.filter(p => p.endsWith('.jpg'))]).toEqual([['Text.', 'a', says], [], []])
+  await ui.unmount()
+})
+
+test('kitty started from there does draw them', async ($, on) => {
+  const s = seat(on, { '/e2/n.md': '![a](a.png)', '/e2/a.png': png(30, 20) }, { TERM_PROGRAM: 'Apple_Terminal', TERM: 'xterm-kitty' })
+  const ui = await open($, '/e2/n.md')
+  await s.clock.settle()
+  expect((await images(ui)).length).toBe(1)
+  await ui.unmount()
+})
+
+// ---- the limits of a drawing ----
+
+test('thousands of picture lines, and alt text without end, stay inside one drawing', async ($, on) => {
+  const count = (node: Any): { nodes: number; chars: number } => {
+    if (typeof node === 'string') return { nodes: 1, chars: node.length }
+    if (!node) return { nodes: 0, chars: 0 }
+    const own = { nodes: 1, chars: [node.key, node.props?.label, node.props?.alt, node.props?.text].reduce((a, t) => a + (typeof t === 'string' ? t.length : 0), 0) }
+    return (node.children ?? []).map(count).reduce((a: Any, b: Any) => ({ nodes: a.nodes + b.nodes, chars: a.chars + b.chars }), own)
+  }
+  const s = seat(on, {
+    '/f1/row.md': Array.from({ length: 8000 }, () => '![](a.png)').join('\n'), '/f1/apart.md': Array.from({ length: 2000 }, () => '![](a.png)').join('\n\n'),
+    '/f1/alt.md': `![${'long alt '.repeat(9000)}](a.png)`, '/f1/a.png': png(30, 20),
+  })
+  const ui = await open($, '/f1/row.md')
+  for (const name of ['row', 'apart', 'alt']) {
+    await view($, `/f1/${name}.md`)
+    await ui.drawn()
+    await s.clock.settle()
+    const { nodes, chars } = count(await ui.find({ key: 'doc' }))
+    expect([name, (await images(ui)).length > 0, nodes < 45_000, chars < 99_000]).toEqual([name, true, true, true])
+  }
+  expect((await captions(ui))[0]!.length).toBeLessThanOrEqual(3 * 56 + 1)
+  await ui.unmount()
+})
+
+test('a hostile line is worked out in little time, and text without pictures in less', () => {
+  for (const md of ['![a]('.repeat(19_000), `![a](${'%ff'.repeat(16_000)}.png)`, '<p>'.repeat(30_000), Array.from({ length: 9000 }, () => '![a](b').join('\n'), 'word '.repeat(19_000)]) {
+    const segs = segments(md)
+    const from = Date.now()
+    pictureParts(segs, '/w', '/home/u')
+    expect(Date.now() - from).toBeLessThan(200)
+  }
+})
+
+// ---- where the window is ----
+
+// The viewer's hooks, called as the engine does, with its scrolls heard: the kit refuses them.
+const desk = (disk: Disk) => {
+  const state = new Map<string, { value: unknown; version: number }>()
+  const asked: string[] = []
+  const gates: Record<string, Promise<void> | undefined> = {}
+  let tick = async () => {}
+  const $ = {
+    state: {
+      get: async (ref: Any) => state.get(ref.key) ?? { value: undefined, version: 0 },
+      set: async (ref: Any, value: unknown) => { const version = (state.get(ref.key)?.version ?? 0) + 1; state.set(ref.key, { value, version }); return { isSet: true, version } },
+    },
+    clock: { sleep: (ms: number) => (ms <= 80 ? later(ms / 20) : new Promise(() => {})), after: () => {}, every: (_: number, fn: () => Promise<void>) => { tick = fn } },
+    env: { get: async () => undefined },
+    store: { get: async () => undefined, set: async () => {} },
+    command: { register: async () => ({}) },
+    session: { info: async () => ({ scratchpadDir: '/scratch' }), cwd: async () => '/w' },
+    process: { run: async () => { throw new Error('no process here') } },
+    ui: {
+      resolve: () => Object.fromEntries(['Box', 'Text', 'Markdown', 'Button', 'Input', 'Code', 'Image'].map(n => [n, n])),
+      open: async () => ({ isPlaced: true }),
+      scroll: async (e: Any) => { asked.push(`${e.to.key ?? e.to} ${e.block}`); return {} },
+      toast: () => {},
+    },
+    fs: {
+      stat: async (p: string) => { if (!(p in disk)) throw missing(p); return { kind: 'file', size: disk[p]!.length, mtimeMs: 1, isLink: false } },
+      read: async (p: string, init?: Any) => {
+        await gates[p]
+        return init?.as === 'bytes' ? { base64: toBase64(bytesOf(disk[p]!).slice(init.offset, init.offset + init.length)) } : disk[p]
+      },
+      exists: async (p: string) => p in disk,
+    },
+  } as Any
+  const got = new Map<string, Any>()
+  register(((name: string, ...rest: Any[]) => { got.set(`${name} ${rest.length > 1 ? rest[0].component ?? '' : ''}`.trim(), rest.at(-1)) }) as Any, {} as Any)
+  const draw = (surface = 'terminal'): Promise<Any> => got.get('ui.render Pane')($, { surface, component: 'Pane', requestId: 'file-viewer', props: PROPS })
+  return {
+    asked, gates, draw,
+    start: async () => { await got.get('session.start')($, { cwd: '/w', isInteractive: false }, async () => ({})); await later(10) },
+    run: (args: string) => got.get('command.run')($, { command: 'view', args, ...typed }),
+    move: (by: number) => got.get('ui.scroll')($, { component: 'Pane', requestId: 'file-viewer', by, offset: 5, bodyRows: 20, contentRows: 80, origin: { kind: 'person' } }, async () => ({})),
+    look: async () => { await tick(); await later(20) },
+    press: async (key: string) => { await pressIn(await draw(), key); await later(20) },
+  }
+}
+const later = (ms: number) => new Promise(r => (globalThis as Any).setTimeout(() => r(undefined), ms))
+const pressIn = (tree: Any, key: string): Any => {
+  const find = (n: Any): Any => {
+    if (!n || typeof n !== 'object') return undefined
+    if (Array.isArray(n)) { for (const c of n) { const hit = find(c); if (hit) return hit } return undefined }
+    return (n.key ?? n.props?.key) === key ? n : find(n.children ?? n.props?.children)
+  }
+  const button = find(tree)
+  if (!button) throw new Error(`no ${key}`)
+  return button.onPress({ surface: 'terminal' })
+}
+
+test('a line jump goes to its block by key, and on to its picture in a row of them', async () => {
+  const d = desk({ '/g1/n.md': 'Text.\n\n![a](a.png)\n![b](b.png)\n\nBelow.' })
+  await d.start()
+  for (const [line, keys] of [[1, ['b0 center']], [3, ['b1 center']], [4, ['b1 center', 'p1:1 center']], [6, ['b2 center']]] as const) {
+    d.asked.length = 0
+    await d.run(`/g1/n.md:${line}`)
+    expect([line, d.asked]).toEqual([line, [...keys]])
+  }
+})
+
+test('a picture that lands above the line jumped to brings the window there again, until the person moves it', async () => {
+  const d = desk({ '/g2/n.md': '![a](a.png)\n\n![b](b.png)\n\nText.\n\nFar below.', '/g2/a.png': png(400, 400), '/g2/b.png': png(400, 400) })
+  const a = hold(), b = hold()
+  d.gates['/g2/a.png'] = a.gate
+  d.gates['/g2/b.png'] = b.gate
+  await d.start()
+  await d.run('/g2/n.md:7')
+  await d.draw()
+  await d.look()
+  expect(d.asked.every(k => k === 'b3 center')).toBe(true)
+  // Nothing has landed since: the window is left alone.
+  d.asked.length = 0
+  await d.look()
+  expect(d.asked).toEqual([])
+  a.go()
+  await later(5)
+  await d.draw()
+  await later(30)
+  expect(d.asked).toEqual(['b3 center'])
+  await d.look()
+  expect(d.asked).toEqual(['b3 center'])
+  // Scrolled by hand: the next one that lands moves nothing.
+  await d.move(1)
+  b.go()
+  await later(5)
+  await d.draw()
+  await later(30)
+  await d.look()
+  expect(d.asked).toEqual(['b3 center'])
+})
+
+test('[ from a picture leads back to its place in the document; another way there starts at the top', async () => {
+  const d = desk({ '/g3/n.md': '![a](a.png)\n\nText.\n\n![b](b.png)', '/g3/a.png': png(30, 20), '/g3/b.png': png(30, 20), '/g3/o.md': 'o' })
+  await d.start()
+  await d.run('/g3/n.md')
+  await d.draw()
+  d.asked.length = 0
+  await d.press('open-picture:p2:0')
+  await d.press('back')
+  expect(d.asked).toEqual(['start start', 'p2:0 center'])
+  await d.run('/g3/o.md')
+  d.asked.length = 0
+  await d.press('back')
+  expect(d.asked).toEqual(['start start'])
+})
