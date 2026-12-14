@@ -48,6 +48,7 @@ declare module 'claude-code' {
       histTick: Shaped<number>
       trees: Shaped<Trees>
       treeTick: Shaped<number>
+      pictureTick: Shaped<number>
       tableAt: Shaped<TableAt>
     }
   }

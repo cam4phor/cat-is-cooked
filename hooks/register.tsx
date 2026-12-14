@@ -6,6 +6,7 @@ import { SESSIONS, isSessionId, metaFrom, sessionRows, sessionsBanner, DEFAULT_P
 import { CACHE_CHARS, drawMermaid, isCached, setCacheLimit, kindOf, mermaidKey, isMermaidPath, type Drawn } from './mermaid'
 import { buildTree, firstMatch, isUnder, joinPath, moreText, nameOnDisk, parentOf, prepare, reachable, REFUSED, sizeText, SLOW, stepFile, treeIndent, type Entry, type Listing, type Row, type TreeState } from './tree'
 import { clean, cutCells, oneLine } from './text'
+import { fitCells, formatName, isPicturePath, pngInfo, sipsSize, turned, type Size } from './pictures'
 import { cellText, columnsOf, delimiterOf, findCells, lastFirst, layout, padCell, parseTable, rowAtLine, type Column, type Hit, type Parsed, type Slot, type Table } from './csv'
 import { parseLines, walkBack, historyMarkdown, compactHeading, dayOf, hhmm, type Turn, type Lineage } from './transcript'
 
@@ -839,6 +840,8 @@ const TREES_KEPT = 20
 const NEW_TREE: TreeState = { open: [], more: {}, at: '' }
 // Bumped when a folder's listing lands, so the tree draws again.
 const treeTick = atom({ plugin: 'file-viewer', key: 'treeTick' } as const, 0, { shape: 'treeTick-1' })
+// Bumped when a picture is ready, or can't be shown, so what asked for it draws again.
+const pictureTick = atom({ plugin: 'file-viewer', key: 'pictureTick' } as const, 0, { shape: 'pictureTick-1' })
 
 // Where the table on screen stands: set back to its start whenever a page lands.
 const TABLE_ROWS = 200
@@ -1099,6 +1102,161 @@ async function headingLine($: EngineInterface, path: string, table: Table, ancho
   return anchorLine(lines.map(clean).join('\n'), anchor)
 }
 
+// ---- pictures ----
+
+// An SVG is a picture and a text: the raw switch shows its code. The others have no text at all.
+const isSvgPath = (p: string) => /\.svg$/i.test(p)
+const hasNoText = (p: string) => isPicturePath(p) && !isSvgPath(p)
+
+// macOS's own converter, and how long one run of it may take.
+const SIPS = '/usr/bin/sips'
+const SIPS_MS = 15_000
+// The largest file that is looked at; the largest PNG the terminal gets as it is, in bytes and
+// pixels a side; and the longer side of a converted copy, at most.
+const PICTURE_BYTES = 50 * 1024 * 1024
+const PNG_BYTES = 20 * 1024 * 1024
+const PNG_SIDE = 4096
+const COPY_SIDE = 1600
+// What is read of a PNG for its size and turn. Where a colour profile longer than this comes before
+// the turn, the turn isn't found, and the picture shows as it is.
+const PNG_HEAD = 256 * 1024
+const PICTURES_KEPT = 100
+
+const UNREADABLE = "the file can't be read as a picture"
+const PNG_ONLY = 'only PNG pictures can be shown on this system'
+
+// `file`: the PNG to show, the original or a converted copy. `size`: the original's, put upright.
+// `generation`: another number for each picture prepared, so that the terminal reads a path again.
+type Shown = { state: 'ready'; file: string; generation: number; size: Size } | { state: 'failed'; reason: string }
+export type Picture = Shown | { state: 'pending' }
+// A picture file as it was at one size and time.
+type Version = { path: string; size: number; mtimeMs: number }
+// The pictures used last, oldest first, by path.
+const pictures = new Map<string, Version & { picture: Shown }>()
+// Those still to be prepared, the newest request last, each with the page that asked for it. One is
+// prepared at a time, `preparing`; the queue is the session's, so a drawing only adds to it.
+let wantedPictures: (Version & { page: string })[] = []
+let preparing: Version | undefined
+let isQueueRunning = false
+let generations = 0
+
+const isSameVersion = (a: Version | undefined, b: Version) => a?.path === b.path && a.size === b.size && a.mtimeMs === b.mtimeMs
+const cantShow = (reason: string): Shown => ({ state: 'failed', reason })
+
+// A picture, for a drawing: from memory after one stat. What isn't there is asked for and lands in a
+// later drawing; a file that has changed shows its old picture until then. `page`: the path of the
+// page being drawn, else the one on screen; once that page is left, its requests are dropped.
+export const pictureOf = async ($: EngineInterface, path: string, page?: string): Promise<Picture> => (await lookAtPicture($, path, page)).picture
+
+// The same, with the size and time of the file that the picture was made from; none when it is gone.
+async function lookAtPicture($: EngineInterface, path: string, page?: string): Promise<{ picture: Picture; from?: Version }> {
+  await read($, pictureTick)
+  const asker = page ?? (await read($, viewed)).path
+  const st = await $.fs.stat(path).catch(() => undefined)
+  if (st?.kind !== 'file') return { picture: cantShow('file not found') }
+  const now: Version = { path, size: st.size, mtimeMs: st.mtimeMs }
+  if (now.size === 0) return { picture: cantShow(UNREADABLE), from: now }
+  if (now.size > PICTURE_BYTES) return { picture: cantShow('it is larger than 50 MB'), from: now }
+  const held = pictures.get(path)
+  if (held) {
+    pictures.delete(path)
+    pictures.set(path, held)
+    if (isSameVersion(held, now)) return { picture: held.picture, from: held }
+  }
+  wantedPictures = wantedPictures.filter(w => w.path !== path)
+  if (!isSameVersion(preparing, now)) {
+    wantedPictures.push({ ...now, page: asker })
+    if (!isQueueRunning) $.clock.after(0, () => { void preparePictures($) })
+  }
+  return held?.picture.state === 'ready' ? { picture: held.picture, from: held } : { picture: { state: 'pending' }, from: now }
+}
+
+// Prepare what is wanted, the newest first, until nothing is. Never throws.
+async function preparePictures($: EngineInterface): Promise<void> {
+  if (isQueueRunning) return
+  isQueueRunning = true
+  try {
+    for (let next = wantedPictures.pop(); next; next = wantedPictures.pop()) {
+      const { page, ...version } = next
+      if (!(await isOnScreen($, page)) || isSameVersion(pictures.get(version.path), version)) continue
+      preparing = version
+      const picture = await makePicture($, version).catch(() => cantShow(UNREADABLE))
+      pictures.delete(version.path)
+      pictures.set(version.path, { ...version, picture })
+      for (const old of pictures.keys()) if (pictures.size > PICTURES_KEPT) pictures.delete(old)
+      preparing = undefined
+      await update($, pictureTick, n => n + 1)
+    }
+  } catch { /* the session is going: nothing to draw */ } finally {
+    preparing = undefined
+    isQueueRunning = false
+  }
+}
+
+const readPng = async ($: EngineInterface, path: string) =>
+  pngInfo(fromBase64((await $.fs.read(path, { as: 'bytes', offset: 0, length: PNG_HEAD })).base64))
+// Whether a PNG has its last chunk: the terminal draws nothing of one that was cut short.
+const IEND = [0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]
+async function isWholePng($: EngineInterface, { path, size }: Version): Promise<boolean> {
+  const end = fromBase64((await $.fs.read(path, { as: 'bytes', offset: Math.max(0, size - IEND.length), length: IEND.length })).base64)
+  return IEND.every((v, k) => end[k] === v)
+}
+
+// The folder for the copies, or undefined where the session has no place for one.
+async function copiesFolder($: EngineInterface): Promise<string | undefined> {
+  const base = (await $.session.info().catch(() => undefined))?.scratchpadDir ?? (await $.env.get('TMPDIR'))
+  return base?.startsWith('/') ? `${base.replace(/\/+$/, '')}/file-viewer-pictures` : undefined
+}
+
+// A picture as a PNG that the terminal can read: the file itself, or a copy that is converted, made
+// smaller and turned upright. Throws, or says why, when there is none.
+async function makePicture($: EngineInterface, version: Version): Promise<Shown> {
+  const { path, size } = version
+  const isPng = formatName(path) === 'PNG'
+  const own = isPng ? await readPng($, path) : null
+  const isWhole = own !== null && (await isWholePng($, version))
+  const ready = (file: string, of: Size): Shown => ({ state: 'ready', file, generation: ++generations, size: { width: of.width, height: of.height } })
+  if (own && isWhole && size <= PNG_BYTES && Math.max(own.width, own.height) <= PNG_SIDE && !own.turn.degrees && !own.turn.mirror) return ready(path, own)
+
+  // Why not, where there is no sips: a .png that is no whole PNG shows nowhere.
+  const without = cantShow(isPng && !isWhole ? UNREADABLE : PNG_ONLY)
+  const folder = await copiesFolder($)
+  if (!folder) return without
+  const run = async (...argv: string[]) => {
+    const ran = await $.process.run(argv, { timeoutMs: SIPS_MS })
+    if (ran.exitCode !== 0) throw new Error(`${argv[0]} exited with ${ran.exitCode}`)
+    return ran.stdout
+  }
+  // Each step writes a new name, made from the path, size and time, and is the next one's source.
+  const name = `${folder}/${fingerprint(`${path}\n${size}\n${version.mtimeMs}`)}-${Date.now().toString(36)}`
+  let file = path
+  let steps = 0
+  const step = async (...args: string[]) => {
+    const out = `${name}-${++steps}.png`
+    await run(SIPS, ...args, file, '--out', out)
+    // sips can end with 0 and have written nothing.
+    await $.fs.stat(out)
+    file = out
+  }
+  try {
+    const was = own ?? sipsSize(await run(SIPS, '-g', 'pixelWidth', '-g', 'pixelHeight', path))
+    if (!was) return cantShow(UNREADABLE)
+    // Without its folder, sips would write a file by the folder's name.
+    if (!(await $.fs.stat(folder).then(() => true, () => false))) await run('/bin/mkdir', '-p', '-m', '700', folder)
+    // -Z makes a small picture larger, too.
+    await step('-s', 'format', 'png', ...(Math.max(was.width, was.height) > COPY_SIDE ? ['-Z', String(COPY_SIDE)] : []))
+    // sips leaves the turn to whoever draws the copy, as a tag. It stays in the turned copy as well, so
+    // it is read once, here. Two runs: in one, sips doesn't mirror and turn in the order given.
+    const copy = await readPng($, file)
+    if (!copy) return cantShow(UNREADABLE)
+    if (copy.turn.mirror) await step('-f', 'horizontal')
+    if (copy.turn.degrees) await step('-r', String(copy.turn.degrees))
+    return ready(file, turned(was, copy.turn))
+  } catch {
+    return (await $.fs.stat(SIPS).then(() => true, () => false)) ? cantShow(UNREADABLE) : without
+  }
+}
+
 const fingerprints = (body: string) => segments(body).map(s => fingerprint(s.raw))
 
 // Note what a Markdown file holds now, as what the person has seen. `always` for "seen";
@@ -1286,7 +1444,7 @@ export const stepInFolder = ($: EngineInterface, way: 1 | -1, seat: Seat = {}): 
   if (status !== 'ok') return say(status === 'slow' ? SLOW : REFUSED)
   const { showHidden } = await read($, trees)
   let name: string | undefined = nameOnDisk(entries, nameOf(path))
-  while ((name = stepFile(entries, name, way, { showHidden, skip: n => BINARY_EXT.test(n) })) !== undefined) {
+  while ((name = stepFile(entries, name, way, { showHidden, skip: n => BINARY_EXT.test(n) && !isPicturePath(n) })) !== undefined) {
     const target = joinPath(dir, name)
     const st = await inTime($, $.fs.stat(target).catch(() => null))
     if (st === undefined) return say(`couldn't open ${titleOf(target)} (took too long)`)
@@ -1659,7 +1817,9 @@ export async function openAt($: EngineInterface, path: string, where: { line?: n
     treeToTop($, request)
     return undefined
   }
-  if (fromTop && where.line === undefined && !where.anchor) toTop($, request)
+  if (fromTop && (hasNoText(path) || (where.line === undefined && !where.anchor))) toTop($, request)
+  // Neither has a picture without text.
+  if (hasNoText(path)) return undefined
   const bodyOf = () => (isHistoryPage(path) ? Promise.resolve(pageBody(path)) : readBody($, path).then(r => r.body, () => ''))
   const { raw } = await read($, overlays)
   // A table has rows, not lines, and moves them itself. One that can't be read as a table shows
@@ -1679,8 +1839,8 @@ export async function openAt($: EngineInterface, path: string, where: { line?: n
   }
   await update($, goto, (): Goto => ({ path, line: line ?? -1 }))
   if (line === undefined) return undefined
-  // A diagram has no lines to land on: the code opens, where the mark and the scroll work.
-  if (isMermaidPath(path)) await update($, overlays, o => ({ ...o, rawFor: path }))
+  // A diagram or an SVG has no lines to land on: the code opens, where the mark and the scroll work.
+  if (isMermaidPath(path) || isSvgPath(path)) await update($, overlays, o => ({ ...o, rawFor: path }))
   // Empty, binary or gone: no line is drawn.
   if (isTablePath(path) && !raw && loaded?.parsed.kind !== 'unclosed') return undefined
   const body = await bodyOf()
@@ -2294,6 +2454,8 @@ export const register: Register = (on, options) => {
       await loadBookmarks($)   // another session may have changed them
       const now = await read($, viewed)
       if (!now.path) return
+      // Should a drawing's timer never have come back.
+      if (wantedPictures.length > 0) void preparePictures($)
       // A tree: every second tick, its expanded folders. Only that lists; the look below
       // at the root's own time redraws at most.
       folderTicks = now.kind === 'dir' ? folderTicks + 1 : 0
@@ -2393,9 +2555,9 @@ export const register: Register = (on, options) => {
     const failed = await show($, path, request)
     if (failed) return { text: failed }
     if (!(await isOnScreen($, path))) return { text: `Something else was opened before ${showPath(path)} could be shown.` }
-    // A folder has no lines or headings.
+    // A folder has no lines or headings, nor has a picture without text.
     const isFolder = (await read($, viewed)).kind === 'dir'
-    if (isFolder) { where.line = undefined; where.anchor = undefined }
+    if (isFolder || hasNoText(path)) { where.line = undefined; where.anchor = undefined }
     const opened = await $.ui.open({ id: PANE, title: titleOf(path) })
     // Its tree starts at its top. With no path typed it is the one on screen, and stays put.
     if (isFolder && asked) treeToTop($, request)
@@ -2438,7 +2600,7 @@ export const register: Register = (on, options) => {
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text, Markdown, Button, Input, Code } = $.ui.resolve(e)
+    const { Box, Text, Markdown, Button, Input, Code, Image } = $.ui.resolve(e)
     const { path, kind } = await read($, viewed)
     const isDir = kind === 'dir'
     if (!path) return <Text dimColor>Nothing to show. Type /view path/to/file</Text>
@@ -2465,6 +2627,8 @@ export const register: Register = (on, options) => {
     const isDiagramFile = !isDir && !isPage(path) && isMermaidPath(path)
     const showsDiagram = isDiagramFile && !isRaw
     const isTableFile = !isDir && !isPage(path) && isTablePath(path)
+    const isSvgFile = !isDir && !isPage(path) && isSvgPath(path)
+    const showsPicture = !isDir && !isPage(path) && isPicturePath(path) && !(isSvgFile && isRaw)
     // VS Code and the phone draw a Button card as its label alone, which would hide the text:
     // there prose stays Markdown, and the ⧉ text buttons stay.
     const isClickCopy = isClickToCopy && (e.surface === 'terminal' || e.surface === 'desktop')
@@ -2528,8 +2692,8 @@ export const register: Register = (on, options) => {
           <Text> </Text>
           {isFormatted && chip('outline', '≡', toggleOutline)}
           {isFormatted && <Text> </Text>}
-          {chip('find', '⌕', toggleFind)}
-          <Text> </Text>
+          {!showsPicture && chip('find', '⌕', toggleFind)}
+          {!showsPicture && <Text> </Text>}
           {chip('reply', '❝', toggleReply)}
         </Box>
         <Box flexDirection="row">
@@ -2570,7 +2734,7 @@ export const register: Register = (on, options) => {
         {!isDir && (
           <Box flexDirection="row" columnGap={2}>
             <Button key="ask-file" plain dimColor label="@ ask" onPress={() => ask(`${path} `)} />
-            {(isMarkdown || isDiagramFile || isTableFile) && <Button key="raw" plain dimColor label={isRaw ? 'formatted' : 'raw'} onPress={toggleRaw} />}
+            {(isMarkdown || isDiagramFile || isTableFile || isSvgFile) && <Button key="raw" plain dimColor label={isRaw ? 'formatted' : 'raw'} onPress={toggleRaw} />}
           </Box>
         )}
       </Box>
@@ -2672,7 +2836,7 @@ export const register: Register = (on, options) => {
       <Button key="key-bookmarks" plain hotkey="l" label="bookmarks" onPress={toggleList} />,
       <Button key="key-help" plain hotkey="?" label="keys" onPress={toggleHelp} />,
       <Button key="key-copy-path" plain hotkey="c" label="copy path" onPress={press => copyPath(press.surface)} />,
-      <Button key="key-find" plain hotkey="/" label="find" onPress={openFind} />,
+      !showsPicture && <Button key="key-find" plain hotkey="/" label="find" onPress={openFind} />,
       <Button key="key-full" plain hotkey="f" label="full window" onPress={toggleFull} />,
       ...moveKeys,
     ]
@@ -2776,6 +2940,43 @@ export const register: Register = (on, options) => {
       )
     }
     if (isDir) return treePage()
+
+    // A picture file, fitted to the rows and columns there are. It is prepared outside the drawing.
+    const picturePage = async () => {
+      const { picture, from } = await lookAtPicture($, path, path)
+      const isTerminal = e.surface === 'terminal'
+      const dims = picture.state === 'ready' ? `${picture.size.width} × ${picture.size.height} · ` : ''
+      const facts = from && <Text dimColor wrap="truncate-end">{`${dims}${formatName(path)} · ${formatSize(from.size)} · modified ${await modifiedAt($, from.mtimeMs)}`}</Text>
+      const drawPicture = async ({ file, generation, size }: Extract<Picture, { state: 'ready' }>) => {
+        // Each time: it changes with the terminal's font.
+        const { value: cell } = await $.state.get({ plugin: 'engine', key: 'cellPixels' })
+        // The lines that aren't the picture's: the top row and the path, a blank line, the footer.
+        const { bodyRows = 0 } = (e.props as { scroll?: { bodyRows?: number } }).scroll ?? {}
+        const box = fitCells(size, { columns: columns - 4, rows: (bodyRows || 24) - 4 }, cell ?? { width: 8, height: 16 })
+        return (
+          <Box key="picture-box" flexDirection="column" flexGrow={1} alignItems="center" justifyContent="center">
+            <Image key="picture" source={{ file, format: 'png', generation }} columns={box.columns} rows={box.rows}
+              alt={`${baseName(path)} · ${size.width} × ${size.height} · this terminal can't show pictures`} />
+          </Box>
+        )
+      }
+      const content = picture.state === 'pending' ? <Text dimColor>loading picture…</Text>
+        : picture.state === 'failed' ? <Text color="warning">{`Couldn't show this picture: ${picture.reason}`}</Text>
+        : isTerminal ? await drawPicture(picture)
+        : <Text dimColor>Pictures show only in the terminal</Text>
+      return (
+        <Box flexDirection="column">
+          {header}
+          <Box key="doc" overflowY="scroll" flexDirection="column" flexGrow={1} paddingX={1} marginTop={1}>
+            {help ?? (isTerminal ? content : [facts, content])}
+          </Box>
+          {isTerminal && facts && <Box key="footer" flexDirection="column">{facts}</Box>}
+          <Box display="none">{sharedKeys}{isSvgFile && rawKey}</Box>
+          {list}
+        </Box>
+      )
+    }
+    if (showsPicture) return picturePage()
 
     const binary = <Text dimColor>{showPath(path)}: a binary file (an image, archive or the like); the pane shows text only.</Text>
     const bare = (content: RenderChildren) => (

@@ -110,7 +110,7 @@ test('an unknown --option is named, not looked for as a file', async ($, on) => 
   expect(statted.filter(p => p.endsWith('--histroy'))).toEqual([])
 })
 
-test('an image or binary file shows a message, not its bytes', async ($, on) => {
+test('a binary file shows a message, not its bytes', async ($, on) => {
   const reads: string[] = []
   on('command.register', () => ({ value: { command: 'view' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
@@ -118,7 +118,7 @@ test('an image or binary file shows a message, not its bytes', async ($, on) => 
   on('fs.stat', () => ({ value: { kind: 'file', size: 10, mtimeMs: 1, isLink: false } }))
   on('fs.read', (_, e) => { reads.push(e.path); return { value: 'ELF\u0000\u0001\u0002' } })
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  for (const path of ['/x/shot.png', '/x/tool']) {
+  for (const path of ['/x/app.zip', '/x/tool']) {
     await $.command.run({ command: 'view', args: path, ...typed })
     const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
     expect((await ui.find({ type: 'Text', text: /binary file/ }))?.text).toContain(path)
