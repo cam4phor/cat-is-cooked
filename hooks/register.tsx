@@ -430,16 +430,31 @@ export const proseBlocks = (text: string): Block[] => {
 type DocPicture = { path: string; alt: string; isLate: boolean }
 export type DocPart = { start: number; end: number; text: string; picture?: DocPicture }
 const PICTURES_DRAWN = 20
+// How often a document's pictures were worked out; only tests read it.
+export const pictureLooks = { times: 0 }
+const COMMENT = /^ {0,3}<!--/
 // By segment, those that hold a picture alone. A picture's line counts where the paragraph it is in
 // holds nothing but such lines, with a blank line, a heading or an end of the text on both sides.
-// A paragraph without one costs a look at the start of each of its lines.
+// It starts in the first column: an indented one belongs to a list item, or is code. What an HTML
+// comment holds is left alone. A paragraph without one costs a look at the start of each of its lines.
 export const pictureParts = (segs: Segment[], dir: string, home: string): Map<number, DocPart[]> => {
+  pictureLooks.times++
   const out = new Map<number, DocPart[]>()
   let count = 0
+  let isInComment = false
   segs.forEach((seg, n) => {
+    if (seg.kind === 'meta') return
+    if (seg.kind === 'code') {
+      if (seg.raw.includes('-->')) isInComment = false
+      return
+    }
+    const lines = seg.raw.split('\n')
+    const refs = lines.map(l => {
+      if (!isInComment && !COMMENT.test(l)) return seg.kind === 'md' && /^\S/.test(l) ? pictureLine(l) : null
+      isInComment = !l.includes('-->')
+      return null
+    })
     if (seg.kind !== 'md') return
-    const lines = seg.text.split('\n')
-    const refs = lines.map(l => (indentOf(l) < 4 ? pictureLine(l) : null))
     const paths = refs.map(ref => {
       const path = ref && localTarget(ref.target, dir, home)
       return path && isPicturePath(path) ? path : undefined
@@ -455,11 +470,12 @@ export const pictureParts = (segs: Segment[], dir: string, home: string): Map<nu
         && (below ? below.start > b.end : !after || after.start > seg.end || after.kind === 'heading')
     }
     const parts: DocPart[] = []
+    const text = seg.text.split('\n')
     let from = 0
     const addText = (to: number) => {
       while (from < to && !lineAt(lines, from).trim()) from++
       while (to > from && !lineAt(lines, to - 1).trim()) to--
-      if (to > from) parts.push({ start: seg.start + from, end: seg.start + to, text: lines.slice(from, to).join('\n') })
+      if (to > from) parts.push({ start: seg.start + from, end: seg.start + to, text: text.slice(from, to).join('\n') })
     }
     blocks.forEach((b, k) => {
       if (b.kind !== 'para' || !isFree(b, k) || refs.slice(b.start, b.end).includes(null)) return
@@ -1600,6 +1616,8 @@ async function show($: EngineInterface, path: string, request = ++requests, isLi
   }
   if (isDir && !isListed) forgetFailed(path)
   await land($, request, path, mtimeMs, isDir, async (before, isMine) => {
+    // The document is left, or opened, in another way than through its picture's caption.
+    if (cameFrom && (cameFrom.path === before || cameFrom.path === path)) cameFrom = undefined
     await addToTrail($, before, path, isMine)
     await forgetLine($, isMine)
   })
@@ -1628,7 +1646,6 @@ async function land($: EngineInterface, request: number, path: string, mtimeMs: 
     const before = await read($, viewed)
     if (!isMine()) return false
     opened++
-    if (cameFrom?.path === path) cameFrom = undefined
     await moveTrail(before.path, isMine)
     // Find looks through a file's text, or filters one tree's names: only from file to file
     // does it stay.
@@ -1707,7 +1724,7 @@ export const step = ($: EngineInterface, way: 'back' | 'forward', seat: Seat = {
     }
     const request = claim()
     if (request === undefined) return
-    const key = way === 'back' && cameFrom?.path === target ? cameFrom.key : undefined
+    const caption = way === 'back' && cameFrom?.path === target ? cameFrom : undefined
     const kept = current ? [...now[other], current] : now[other]
     if (isDir) forgetFailed(target)
     const isLanded = await land($, request, target, mtimeMs, isDir, async (before, isMine) => {
@@ -1718,8 +1735,7 @@ export const step = ($: EngineInterface, way: 'back' | 'forward', seat: Seat = {
     if (!isLanded || landingFor !== request) return
     await openPane($, target, seat)
     if (!fromTop || isPage(target)) return
-    // Back from a picture: to where its caption is.
-    if (key) { scrollTo($, { key }, 'center', request).catch(() => {}); return }
+    if (caption) { backToCaption($, caption, request).catch(() => {}); return }
     if (!isDir) return toTop($, request)
     const row = rowAt(target, (await read($, trees)).roots[target])
     if (row) scrollTo($, { key: `t:${row}` }, 'center', request).catch(() => {})
@@ -2059,23 +2075,34 @@ const titleOf = (path: string) => (path === REPLY ? "Claude's reply" : path === 
   : path === homeDir ? '~'
   : baseName(path))
 
-// Where the window was last brought to, until the person moves it or another page lands: a picture
-// above it that lands later pushes it down, and it is brought there again. `body`: the document it
-// was in, and `rows`: how tall that one's pictures were then, if it had been drawn.
-type Place = { key: string; block: 'start' | 'center'; request: number; body?: string; rows?: string }
+// Where a jump brought the window while pictures of its document were still to come: one above it
+// that lands pushes it down, and it is brought there again. It ends once they are all there, or when
+// the person moves or another page lands. `awaited`: those that were still to come; `rows`: how tall
+// the document's pictures were drawn then, if it had been drawn.
+type Place = { key: string; block: 'start' | 'center'; request: number; body: string; awaited: string[]; rows?: string }
 let place: Place | undefined
-// How tall the pictures of the document drawn last are.
-let drawnRows = { body: '', rows: '' }
+// The document with pictures that the terminal drew last: for which landing, how tall its pictures
+// are, whether any is still to come, and the keys of its parts.
+type DrawnDoc = { body: string; request: number; rows: string; isPending: boolean; keys: Set<string> }
+let drawnDoc: DrawnDoc | undefined
+const isKnown = (path: string) => pictures.has(path) || unseen.has(path)
+const placeOf = (key: string, block: Place['block'], request: number): Place | undefined => {
+  if (!pictured || isOverSsh || isPlainTerminal) return undefined
+  const { body, parts } = pictured
+  const drawn = drawnDoc?.body === body ? drawnDoc : undefined
+  const awaited = shownPictures(parts).map(p => p.path).filter(path => !isKnown(path))
+  return awaited.length > 0 || drawn?.isPending ? { key, block, request, body, awaited, ...(drawn ? { rows: drawn.rows } : {}) } : undefined
+}
 
 // Bring an element of the pane, or its top, into view. It may only appear with the redraw an
 // update just asked for, so a refusal is tried again a few times. `request`: the landing this is
 // for; once another has started, that page's scroll is not this one's to move.
 async function scrollTo($: EngineInterface, to: 'start' | { key: string }, block: 'start' | 'center', request = landingFor, most = 8): Promise<void> {
   for (let tries = 0; tries < most && landingFor === request; tries++) {
+    const next = to === 'start' ? undefined : placeOf(to.key, block, request)
     const moved = await $.ui.scroll({ to, in: PANE, block }).catch(() => ({ deny: 'failed' }))
     if (!('deny' in moved) || moved.deny === undefined) {
-      const body = pictured?.body
-      place = to === 'start' ? undefined : { key: to.key, block, request, body, ...(drawnRows.body === body ? { rows: drawnRows.rows } : {}) }
+      place = next
       return
     }
     await $.clock.sleep(80).catch(() => undefined)
@@ -2095,18 +2122,43 @@ async function keepPlace($: EngineInterface, looks = 1): Promise<void> {
     if (k > 0) await pause()
     const was = place
     if (!was || was.request !== landingFor) return
-    const { body, rows } = drawnRows
-    if (body !== was.body || rows === was.rows) continue
-    // Until that drawing is on screen.
-    await pause()
-    if (place !== was || was.request !== landingFor) return
-    const moved = await $.ui.scroll({ to: { key: was.key }, in: PANE, block: was.block }).catch(() => ({ deny: 'failed' }))
-    if (!('deny' in moved) || moved.deny === undefined) was.rows = rows
-    return
+    if (drawnDoc?.body !== was.body) continue
+    const { rows, isPending } = drawnDoc
+    const isLast = !isPending && was.awaited.every(isKnown)
+    const isMoved = rows !== was.rows
+    if (isMoved) {
+      // Until that drawing is on screen.
+      await pause()
+      if (place !== was || was.request !== landingFor) return
+      const moved = await $.ui.scroll({ to: { key: was.key }, in: PANE, block: was.block }).catch(() => ({ deny: 'failed' }))
+      if ('deny' in moved && moved.deny !== undefined) return
+      was.rows = rows
+    }
+    if (isLast && place === was) place = undefined
+    if (isLast || isMoved) return
   }
 }
-// The picture in a document that was opened as a page from its caption: [ leads back to it there.
-let cameFrom: { path: string; key: string } | undefined
+
+// The caption that a picture was opened from as a page, and its document's text then: [ leads back
+// to it, until the document is left or opened in another way.
+type Caption = { path: string; body: string; key: string }
+let cameFrom: Caption | undefined
+// To the document's top where the caption isn't drawn: its text is another one, or shown raw, or the
+// drawing had no room for it. A scroll to a key that isn't there would wait for it to appear.
+async function backToCaption($: EngineInterface, { path, body, key }: Caption, request: number): Promise<void> {
+  const isRaw = (await read($, overlays)).raw
+  if (isRaw || (await readBody($, path).then(r => r.body, () => undefined)) !== body) return toTop($, request)
+  await scrollTo($, { key }, 'center', request)
+  // About five seconds: a drawing can wait for the Mac's date.
+  for (let tries = 0; tries < 60 && landingFor === request; tries++) {
+    if (drawnDoc?.request === request) {
+      if (!drawnDoc.keys.has(key)) toTop($, request)
+      return
+    }
+    await $.clock.sleep(80).catch(() => undefined)
+  }
+  toTop($, request)
+}
 // The pane keeps its scroll position from one file to the next: a file just opened starts at
 // its top. Not waited for, so that the next press is not held up.
 const toTop = ($: EngineInterface, request: number): void => { scrollTo($, 'start', 'start', request).catch(() => {}) }
@@ -2917,6 +2969,12 @@ export const register: Register = (on, options) => {
     return { text: `Showing ${showPath(path)}${at} ${place}${why}` }
   })
 
+  // The ring that the person moves takes the window along.
+  on('ui.focus', { requestId: PANE }, ($, e, next) => {
+    if (e.origin.kind === 'person') place = undefined
+    return next(e)
+  })
+
   // A table draws only the rows on screen: a scroll moves which ones those are, and the engine's
   // own window stays at its top. Every other page's scroll is the engine's, as it came.
   on('ui.scroll', { requestId: PANE }, async ($, e, next) => {
@@ -2947,6 +3005,7 @@ export const register: Register = (on, options) => {
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Markdown, Button, Input, Code, Image } = $.ui.resolve(e)
+    const drawnFor = landingFor
     const { path, kind } = await read($, viewed)
     const isDir = kind === 'dir'
     if (!path) return <Text dimColor>Nothing to show. Type /view path/to/file</Text>
@@ -4198,12 +4257,15 @@ export const register: Register = (on, options) => {
     // From the part there is no room for, the rest of the paragraph is text, as it is without pictures.
     const inParts = new Set<number>()
     const heights: number[] = []
+    const keys = new Set<string>()
+    let isPending = false
     const documentPictures = async () => {
       const first = shownPictures(parts)
       const without = isOverSsh ? OVER_SSH : isPlainTerminal ? NO_PICTURES : undefined
       const { value: cell } = await $.state.get({ plugin: 'engine', key: 'cellPixels' })
       // Last, so that nothing is waited for between this look and the drawing.
       const looks = without ? [] : await lookAtPictures($, first.map(p => p.path), path)
+      isPending = looks.some(l => l.picture.state === 'pending')
       const lookOf = new Map(first.map((p, k) => [p, looks[k]?.picture]))
       const { bodyRows = 0 } = (e.props as { scroll?: { bodyRows?: number } }).scroll ?? {}
       const most = Math.max(3, Math.floor((bodyRows || 24) / 2))
@@ -4218,11 +4280,9 @@ export const register: Register = (on, options) => {
         const note = p.isLate ? '' : without ?? (picture?.state === 'failed' ? `Couldn't show this picture: ${picture.reason}` : '')
         const isLoading = !p.isLate && !without && (!picture || picture.state === 'pending')
         const openPicture = async () => {
-          const from = cameFrom = { path, key: id }
           const failed = await openAt($, p.path, {}, seat, true)
-          if (!failed) return
-          $.ui.toast(failed)
-          if (cameFrom === from) cameFrom = undefined
+          if (failed) $.ui.toast(failed)
+          else cameFrom = { path, body, key: id }
         }
         return {
           height: box?.rows ?? (note || isLoading ? 1 : 0),
@@ -4239,6 +4299,7 @@ export const register: Register = (on, options) => {
         const drawn: RenderChildren[] = []
         const add = (k: number, isLast: boolean, content: RenderChildren, isPicture = false) => {
           const isHere = (line: number) => (isLast ? partAt(own, line) >= k : partAt(own, line) === k)
+          keys.add(partKey(n, k))
           drawn.push(
             <Box key={partKey(n, k)} flexDirection="column" marginTop={k === 0 ? 0 : 1} {...(isPicture ? { alignItems: 'flex-start' as const } : {})}>
               {n === landBlock && landing !== undefined && isHere(landing) && landMark(landing)}
@@ -4281,7 +4342,7 @@ export const register: Register = (on, options) => {
       if (drawn) inParts.add(n)
       prose.set(n, drawn ?? drawProse(seg.text, n))
     }
-    if (draw) drawnRows = { body, rows: heights.join() }
+    if (draw) drawnDoc = { body, request: drawnFor, rows: heights.join(), isPending, keys: pinned.outline ? new Set() : keys }
     // A diagram file is one diagram, charged like a block of a page: what it draws must fit
     // the engine's limits (MAX_BYTES characters, CARD_NODES nodes), or it says the pane is full.
     let fileDrawing: RenderChildren = null
