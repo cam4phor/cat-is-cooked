@@ -12,6 +12,7 @@ What each version of `file-viewer` added. After an update, the first session sho
 - An SVG has `raw` (or `r`) for its code. Where pictures can't be drawn (outside the terminal, over ssh, in macOS's own Terminal, or without `sips`), it opens as its code, as before.
 - A link to a picture file in a Markdown file gets its `↗` button.
 - `.` and `,` stop at pictures.
+- Fixed: the bookmark list wouldn't close. A second click on its icon left it open while the pointer stayed there, and Esc or a click elsewhere did nothing. It now opens and closes with a click on the icon (or `l`), and a click on any other button or text in the pane closes it too (the star leaves it open, so you see the change). Esc and clicks on a picture or an empty spot can't: Claude Code doesn't pass those to the viewer. Hovering the icon no longer opens it.
 
 ## 0.13.0 (2026-12-13)
 - `.csv` and `.tsv` files open as a table, where they used to open as plain text. Scroll the rows with the wheel, the arrows, PageUp/PageDown and Home/End: the header stays put, and the footer says which rows you see and how many there are. `r` shows the plain file.

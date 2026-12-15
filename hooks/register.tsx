@@ -861,7 +861,7 @@ const bookmarks = atom({ plugin: 'file-viewer', key: 'bookmarks' } as const, [] 
   shape: 'bookmarks-1',
 })
 // Which overlays are pinned open: the bookmark list (a click on its icon, or l) and the
-// key list (?). Hovering the icon shows the bookmark list without pinning it. `rawFor` is the
+// key list (?). A move to anything else in the pane closes the bookmark list. `rawFor` is the
 // diagram file a line jump or find opened at its code: that file only, until another opens.
 const overlays = atom({ plugin: 'file-viewer', key: 'overlays' } as const, { list: false, help: false, raw: false, outline: false, rawFor: '' }, {
   shape: 'overlays-4',
@@ -919,7 +919,15 @@ const recent = atom({ plugin: 'file-viewer', key: 'recent' } as const, [] as Tou
 const RECENT_LENGTH = 8
 const OPEN_BUTTONS = 4
 const GROUP_BUTTONS = 6
-const HOVER_SCOPE = 'file-viewer-bookmarks'
+
+// The bookmark list's own elements: its button and its key (l), its rows, and the star and its key (b),
+// whose change the open list shows at once. Another top-row button, a copy, or a move by Tab closes it.
+const LIST_OWN = new Set(['bookmarks', 'key-bookmarks', 'bookmark', 'key-bookmark'])
+export const isInBookmarkList = (element: string | undefined) =>
+  !!element && (LIST_OWN.has(element) || element.startsWith('bm:') || element.startsWith('recent:'))
+const closeList = async ($: EngineInterface) => {
+  if ((await read($, overlays)).list) await update($, overlays, o => ({ ...o, list: false }))
+}
 
 // The files opened in this session, either side of the one on screen, as a browser keeps them.
 const trail = atom({ plugin: 'file-viewer', key: 'trail' } as const, { back: [] as string[], forward: [] as string[] }, {
@@ -2047,7 +2055,10 @@ async function note($: EngineInterface, path: string, isWrite: boolean): Promise
   })
 }
 
+// A copy is the person's press elsewhere in the pane: a click on text is one, and moves no focus, so it
+// closes the bookmark list here. (A hook on every press would make presses wait on one another.)
 async function copyText($: EngineInterface, text: string, surface: RenderSurface, said: string): Promise<void> {
+  await closeList($)
   const done = await $.ui.copy({ text, surface })
   $.ui.toast(done.isCopied ? said : `Could not copy (${done.reason})`)
 }
@@ -3051,8 +3062,12 @@ export const register: Register = (on, options) => {
   })
 
   // The ring that the person moves takes the window along.
-  on('ui.focus', { requestId: PANE }, ($, e, next) => {
-    if (e.origin.kind === 'person') personMoved('ring')
+  on('ui.focus', { requestId: PANE }, async ($, e, next) => {
+    if (e.origin.kind === 'person') {
+      personMoved('ring')
+      // The person moved on from the bookmark list: it closes, as a menu does.
+      if (!isInBookmarkList(e.element)) await closeList($)
+    }
     return next(e)
   })
 
@@ -3157,12 +3172,15 @@ export const register: Register = (on, options) => {
       const filled = await $.prompt.fill({ text, mode: 'insert' }).catch(() => ({ isFilled: false }))
       $.ui.toast(filled.isFilled ? 'Added to your prompt. Esc goes back to it.' : 'Could not reach the prompt box')
     }
-    // Top row: the bookmark icon (hover shows the list, a click pins it), back and forward,
+    // Top row: the bookmark icon (a click opens the list, another closes it), back and forward,
     // outline and find, then star, key hint and close at the right. Symbols are one cell
     // tall in a terminal, so each button is padded and shaded to give the pointer something to hit.
+    // Any other button of the top row closes the bookmark list as it does its own work: a click gives
+    // the pane no focus, so the focus hook never hears it.
     const chip = (key: string, symbol: string, onPress: () => unknown, isOff = false) => (
       <Box key={`chip-${key}`} backgroundColor="userMessageBackground">
-        <Button key={key} plain dimColor={isOff} label={`  ${symbol}  `} onPress={onPress} />
+        <Button key={key} plain dimColor={isOff} label={`  ${symbol}  `}
+          onPress={isInBookmarkList(key) || !pinned.list ? onPress : () => Promise.all([closeList($), onPress()])} />
       </Box>
     )
     // In the reply view: every reply, which one shows, and its text.
@@ -3180,7 +3198,7 @@ export const register: Register = (on, options) => {
       <Box flexDirection="column">
       <Box key="toolbar" flexDirection="row" justifyContent="space-between">
         <Box flexDirection="row">
-          <Box key="bm-icon" hover={{ scope: HOVER_SCOPE }}>{chip('bookmarks', '🔖', toggleList)}</Box>
+          <Box key="bm-icon">{chip('bookmarks', '🔖', toggleList)}</Box>
           <Text> </Text>
           {chip('back', '←', goBack, steps.back.length === 0)}
           <Text> </Text>
@@ -3254,7 +3272,7 @@ export const register: Register = (on, options) => {
     const list = (
       <Box key="bm-list" position="absolute" top={1} left={0} flexDirection="column"
         borderStyle="round" borderDimColor
-        {...(pinned.list ? { display: 'flex' } : { display: 'none', hover: { scope: HOVER_SCOPE, display: 'flex' } })}>
+        display={pinned.list ? 'flex' : 'none'}>
         {marks.length === 0 && <Text dimColor>{` ${EMPTY.padEnd(inner - 2)} `}</Text>}
         {marks.map((p, k) => (
           <Box key={`bmrow:${p}`} flexDirection="row">
