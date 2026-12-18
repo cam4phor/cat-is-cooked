@@ -132,7 +132,7 @@ test('a picture between two paragraphs is drawn in its place, its caption under 
   expect(await doc(ui)).toEqual(['Text before.', '[56 × 8]', 'hero image · 1748 × 496', 'Text after.'])
   const [picture] = await images(ui)
   expect(picture.source).toEqual({ file: '/a1/media/my hero.png', format: 'png', generation: expect.any(Number) })
-  expect(picture.alt).toBe("hero image · this terminal can't show pictures")
+  expect(picture.alt).toBe("hero image · pictures can't show here")
   expect(s.runs).toEqual([])
   // At the left, with the text.
   expect((await ui.find({ key: 'p1:0' })).props.alignItems).toBe('flex-start')
@@ -467,7 +467,7 @@ test('a document that changes while its pictures are prepared ends with those it
 // ---- where no picture can be drawn ----
 
 for (const [env, says] of [
-  [{ SSH_TTY: 'x' }, OVER_SSH], [{ TERM_PROGRAM: 'Apple_Terminal' }, "This terminal can't show pictures"],
+  [{ SSH_TTY: 'x' }, OVER_SSH], [{ TERM_PROGRAM: 'Apple_Terminal' }, "Pictures can't show here"],
 ] as [Record<string, string>, string][]) test(`a caption and one line where pictures can't be drawn: ${Object.keys(env)}`, async ($, on) => {
   const s = seat(on, { '/e1/n.md': 'Text.\n\n![a](a.jpg)', '/e1/a.jpg': 'x' }, env)
   const ui = await open($, '/e1/n.md')

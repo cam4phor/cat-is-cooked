@@ -192,7 +192,7 @@ test('a small PNG is shown from its own path, fitted and centred, with nothing r
   expect(source).toEqual({ file: '/p1/hero.png', format: 'png', generation: expect.any(Number) })
   // 56 columns of 8 pixels hold it at a quarter of its size: 448 by 127 pixels.
   expect([columns, rows]).toEqual([56, 8])
-  expect(alt).toBe("hero.png · 1748 × 496 · this terminal can't show pictures")
+  expect(alt).toBe("hero.png · 1748 × 496 · pictures can't show here")
   expect((await ui.find({ key: 'picture-box' })).props).toMatchObject({ alignItems: 'center', justifyContent: 'center', flexGrow: 1 })
   expect(await foot(ui)).toEqual([`1748 × 496 · PNG · ${png(1, 1).length} B · modified …`])
   expect(s.runs).toEqual([])
@@ -686,7 +686,7 @@ test("in macOS's own Terminal a photo has its message, and nothing is read or ru
     await view($, `/t9/${name}`)
     await ui.drawn()
     await look(s)
-    expect([await doc(ui), await image(ui)]).toEqual(["This terminal can't show pictures", undefined])
+    expect([await doc(ui), await image(ui)]).toEqual(["Pictures can't show here", undefined])
     expect((await foot(ui))[0]).toMatch(new RegExp(`^${format} · .* · modified …$`))
   }
   expect([s.reads, s.runs]).toEqual([[], []])

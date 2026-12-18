@@ -1242,7 +1242,7 @@ const OVER_SSH = "Pictures don't show over ssh"
 // The terminal is on another machine then, and can't read this one's files. Read once a session.
 let isOverSsh = false
 // macOS's own Terminal draws no pictures. Of the others that don't, none says so for sure.
-const NO_PICTURES = "This terminal can't show pictures"
+const NO_PICTURES = "Pictures can't show here"
 let isPlainTerminal = false
 // Why this session's terminal shows no picture at all, if it doesn't: nothing is read or run for one.
 const noPictures = () => (isOverSsh ? OVER_SSH : isPlainTerminal ? NO_PICTURES : undefined)
@@ -3479,7 +3479,7 @@ export const register: Register = (on, options) => {
         return (
           <Box key="picture-box" flexDirection="column" flexGrow={1} alignItems="center" justifyContent="center">
             <Image key="picture" source={{ file, format: 'png', generation }} columns={box.columns} rows={box.rows}
-              alt={`${baseName(path)} · ${size.width} × ${size.height} · this terminal can't show pictures`} />
+              alt={`${baseName(path)} · ${size.width} × ${size.height} · pictures can't show here`} />
           </Box>
         )
       }
@@ -4387,7 +4387,7 @@ export const register: Register = (on, options) => {
         const dims = ready ? ` · ${ready.size.width} × ${ready.size.height}` : ''
         // At most three lines: alt text has no limit of its own.
         const name = cutCells(oneLine(p.alt).trim() || oneLine(baseName(p.path)), Math.max(8, 3 * room - dims.length))
-        const alt = `${name} · this terminal can't show pictures`
+        const alt = `${name} · pictures can't show here`
         if (ready) hasImages = true
         const box = ready && fitCells(ready.size, { columns: room, rows: most }, cell ?? { width: 8, height: 16 })
         const note = p.isLate ? '' : without ?? (picture?.state === 'failed' ? `Couldn't show this picture: ${picture.reason}` : '')
