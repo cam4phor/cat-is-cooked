@@ -961,7 +961,7 @@ test('from a binary file and from a deleted one, the keys still lead on', async 
   const disk = ABC()
   const s = seat(on, disk)
   const ui = await open($, s, '/w/b.zip')
-  expect((await hotkeys(ui)).sort()).toEqual([',', '-', '.', '[', ']', 'q'])
+  expect((await hotkeys(ui)).sort()).toEqual([',', '-', '.', '[', ']', 'q', 's'])
   await key(ui, '.')
   expect(await pathOn(ui)).toBe('/w/c.md')
   await key(ui, ',')

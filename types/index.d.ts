@@ -29,6 +29,16 @@ export type TableAt = {
   isCentred?: boolean; isAwaited?: boolean
 }
 
+// The status page. A question Claude waits on; `isAuto`: the viewer took it from the end of a reply.
+export type Need = { text: string; isSticky?: true; isAuto?: true }
+export type Place = { label: string; target: string }
+// `dropped`: the lines that the person took down, which don't come back. `written` and `dirs`: the
+// files Claude wrote and the folders it works in, newest first. Kept with the conversation.
+// `progress`: the steps done of the work under way, and when it began.
+export type Progress = { done: number; total: number; since: number }
+export type StatusPage = { sticky: string[]; needs: Need[]; places: Place[]; now: string; progress: Progress | null; dropped: string[]; written: string[]; dirs: string[] }
+export type Repo = { root: string; branch: string; changed: number }
+
 declare module 'claude-code' {
   interface PluginState {
     'file-viewer': {
@@ -51,6 +61,11 @@ declare module 'claude-code' {
       pictureTick: Shaped<number>
       pictureWorker: Shaped<number>
       tableAt: Shaped<TableAt>
+      status: Shaped<StatusPage>
+      statusRepos: Shaped<Repo[]>
+      statusOpen: Shaped<string[]>
+      isWorking: Shaped<boolean>
+      statusMinute: Shaped<number>
     }
   }
 }

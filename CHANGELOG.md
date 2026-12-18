@@ -2,6 +2,17 @@
 
 What each version of `file-viewer` added. After an update, the first session shows a one-line note of what is new; `/view --help` lists everything.
 
+## 0.15.0 (2026-12-19)
+- `/view --status`, or `s` in the pane, shows what Claude needs from you, and where things are. Claude fills it in with a small tool of its own, so you don't have to look for its questions in the chat.
+- **Needs you**: each question is one line. `answer` puts it in your prompt, `✓` takes it down. If a reply ends with a question and Claude listed none in that turn, the viewer lists it word for word, and takes it away when you send your next message.
+- **Sticky lines**: up to 3 lines that Claude picks (the goal, a rule you set, a deadline, a question) stay in view while the rest scrolls. `✕` takes one down. A line you took down isn't put back.
+- **A progress bar**, on the page and under the prompt: the steps done of all there are, with a clock. Claude updates it as each step lands. It counts steps, so it doesn't say how long the rest takes.
+- **Where things are**: the repositories Claude works in with their branch and how much is not committed, the files it wrote, and the links it adds. Click a file or folder to open it, a web address to copy it. The viewer doesn't go online for any of it.
+- The line under the prompt also says how many things wait on you. A report is one dim line in the chat; `ctrl+o` shows it whole.
+- The page belongs to one conversation. It survives a restart and compaction; `/clear` starts an empty one.
+- The tool's description goes along with every request (about 350 tokens). Turn **Status page** off in the plugin's settings to take the tool away.
+- Fixed: a table opened at a line could move when rows were added to its file.
+
 ## 0.14.0 (2026-12-14)
 - `/view photo.jpg` shows the picture, fitted to the pane and never larger than its real size, where it used to show a message about a binary file. The footer gives its size in pixels, format, file size and modified time. Files: `.png .jpg .jpeg .gif .webp .heic .svg .bmp .tif .tiff .ico`.
 - In a Markdown file, a picture on a line of its own, starting in the first column, with a local path, shows in place with its caption under it (at most half the pane's height, at most 20 per document). The caption is the alt text, or the file's name where there is none. Click it to open the picture. `←` comes back, or `[` after a click in the pane. An HTML `<img>` works on one line, alone or inside a `<p>`, `<a>`, `<div>` or `<picture>`; one spread over several lines stays text. Pictures in lists, quotes, tables, code and comments stay text.

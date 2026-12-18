@@ -540,6 +540,7 @@ const desk = (disk: Disk) => {
     env: { get: async () => undefined },
     store: { get: async () => undefined, set: async () => {} },
     command: { register: async () => ({}) },
+    tool: { register: async () => ({}) },
     session: { info: async () => ({ scratchpadDir: '/scratch' }), cwd: async () => '/w' },
     process: { run: async () => { throw new Error('no process here') } },
     ui: {
