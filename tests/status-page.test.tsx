@@ -1,4 +1,4 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 type Any = any
@@ -9,7 +9,7 @@ const PANE = {
 const typed = { origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 } } as const
 
 const seat = (on: On) => {
-  const s = { hints: [] as (string | undefined)[], filled: [] as string[], copied: [] as string[], tools: [] as Any[], kept: [] as Any[], git: [] as Any[], holdGit: undefined as Promise<void> | undefined, filters: '' }
+  const s = { hints: [] as (string | undefined)[], filled: [] as string[], copied: [] as string[], tools: [] as Any[], kept: [] as Any[], git: [] as Any[], filters: '', clock: undefined as Any }
   on('command.register', () => ({ value: { command: 'view' } }))
   on('tool.register', (_, e: Any) => { s.tools.push(e); return { value: { tool: 'mcp__file-viewer__status' } } } )
   on('ui.open', () => ({ value: { isPlaced: true } }))
@@ -28,15 +28,16 @@ const seat = (on: On) => {
   on('turn.start', (_, e: Any) => ({ turnId: e.turnId }))
   on('turn.complete', (_, e: Any) => ({ text: e.answer }))
   on('state.set', (_, e: Any, next: Any) => { if (e.key === 'status') s.kept.push(e.lasts); return next(e) })
-  on('process.run', async (_, e: Any) => {
+  on('process.run', (_, e: Any) => {
     s.git.push(e)
-    await s.holdGit
     const dir = e.argv[e.argv.indexOf('-C') + 1]
     if (dir.startsWith('/tmp')) return { value: { exitCode: 128, stdout: '', stderr: '' } } as Any
-    if (e.argv.includes('config')) return { value: { exitCode: s.filters ? 0 : 1, stdout: s.filters, stderr: '' } } as Any
-    const out = e.argv.includes('rev-parse') ? `${dir.split('/').slice(0, 3).join('/')}\n` : '## feat/x...origin/feat/x\n M a.ts\n'
-    return { value: { exitCode: 0, stdout: out, stderr: '' } } as Any
+    const out = e.argv.includes('config') ? `local\0core.bare\0${s.filters}`
+      : e.argv.includes('rev-parse') ? `${dir.split('/').slice(0, 3).join('/')}\n`
+      : e.argv.includes('symbolic-ref') ? 'feat/x\n' : ' M a.ts\n'
+    return { value: { exitCode: 0, stdout: out, stderr: '', isStdoutTruncated: false } } as Any
   })
+  s.clock = mock.clock(on)
   return s
 }
 const start = async ($: Any) => {
@@ -54,7 +55,7 @@ test('the page draws what Claude reported: sticky lines above the part that scro
   expect(s.tools.map(t => [t.name, t.isDeferred])).toEqual([['status', false]])
   await report($, { sticky: ['Goal: ship it'], needs: ['Pick A or B?', { text: 'Merge it?', sticky: true }], where: [{ label: 'PR', target: 'https://x.test/17' }], progress: { done: 1, total: 4 } })
   await $.command.run({ command: 'view', args: '--status', ...typed })
-  await settle()
+  await s.clock.advance(1500)
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface } as Any)
     const sticky = await ui.find({ key: 'sticky' }), doc = await ui.find({ key: 'doc' })
@@ -143,14 +144,12 @@ test('a helper of Claude\'s cannot write the page', async ($, on) => {
   expect(s.hints.at(-1)).toBeUndefined()
 })
 
-const settle = () => new Promise(r => (globalThis as Any).setTimeout(() => r(undefined), 30))
-
 test('git is run so that a repository cannot name a program for it', async ($, on) => {
   const s = seat(on)
-  s.filters = 'filter.a=b.clean\0filter.a=b.required\0filter.lfs.process\0'
+  s.filters = 'global\0filter.a=b.clean\0global\0filter.a=b.required\0system\0filter.lfs.process\0'
   await start($)
   await $.command.run({ command: 'view', args: '--status', ...typed })
-  await settle()
+  await s.clock.advance(1500)
   for (const { argv, init } of s.git.map((e: Any) => ({ argv: e.argv, init: e.init ?? e }) as Any)) {
     expect(argv.slice(0, 6)).toEqual(['git', '--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null'])
     expect([init.env.GIT_ALLOW_PROTOCOL, init.env.GIT_NO_LAZY_FETCH]).toEqual(['none', '1'])
@@ -161,20 +160,39 @@ test('git is run so that a repository cannot name a program for it', async ($, o
   for (const f of ['filter.a=b', 'filter.lfs']) for (const [k, v] of [['clean', ''], ['process', ''], ['required', 'false']]) expect(set).toContainEqual([`${f}.${k}`, v])
 })
 
+test('a repository that brings a filter along is shown without a count', async ($, on) => {
+  const s = seat(on)
+  s.filters = 'local\0filter.x.clean\0'
+  await start($)
+  await $.command.run({ command: 'view', args: '--status', ...typed })
+  await s.clock.advance(1500)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' } as Any)
+  expect((await ui.find({ key: 'repo0:open' }))?.props.label).toBe('app · feat/x')
+  expect(s.git.some((e: Any) => e.argv.includes('status'))).toBe(false)
+  await ui.unmount()
+})
+
+test('a place: a path from where Claude is, and no other address', async ($, on) => {
+  const s = seat(on)
+  await start($)
+  const said = await report($, { where: [{ label: 'A', target: 'docs/a.md:4' }, { label: 'B', target: 'localhost:3000' }] })
+  expect(JSON.stringify(said)).toContain('A /w/app/docs/a.md:4')
+  expect(JSON.stringify(said)).toContain('left out: localhost:3000')
+  expect(s.hints.at(-1)).toBeUndefined()
+})
+
 test('the page opens before git answers, and the session\'s own repository stays on it', async ($, on) => {
   const s = seat(on)
-  let go = () => {}
-  s.holdGit = new Promise(r => { go = () => r(undefined) })
   await start($)
   await $.tool.call({ tool: 'Bash', command: 'cd /tmp && ls' } as Any)
   for (const d of ['/w/b', '/w/c', '/w/d', '/w/e']) await $.tool.call({ tool: 'Bash', command: `cd ${d} && ls` } as Any)
   await $.command.run({ command: 'view', args: '--status', ...typed })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' } as Any)
   expect((await ui.find({ key: 'doc' }))?.text).toContain('NEEDS YOU (0)')
-  go()
-  await settle()
-  const labels = []
-  for (let k = 0; k < 5; k++) labels.push((await ui.find({ key: `repo${k}:open` }))?.props.label.split(' ')[0])
+  expect(s.git).toEqual([])
+  await s.clock.advance(1500)
+  const labels: Any[] = []
+  for (let k = 0; k < 5; k++) labels.push(((await ui.find({ key: `repo${k}:open` })) as Any)?.props.label.split(' ')[0])
   expect(labels).toEqual(['e', 'd', 'c', 'app', undefined])
   await ui.unmount()
 })
@@ -190,6 +208,22 @@ test('✕ ends a bar, and what was under way goes with the next message', async 
   await ui.press({ key: 'progress:done' })
   expect(s.hints.at(-1)).toBeUndefined()
   expect(await ui.find({ key: 'sticky' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a message typed while Claude works leaves what is under way', async ($, on) => {
+  seat(on)
+  await start($)
+  const end = await turn($, 'Done.')
+  await report($, { now: 'Running the tests' })
+  await $.prompt.submit({ text: 'also this', origin: { kind: 'composer' } } as Any)
+  await $.command.run({ command: 'view', args: '--status', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' } as Any)
+  expect((await ui.find({ key: 'footer' }))?.text).toContain('Running the tests')
+  await end()
+  await $.prompt.submit({ text: 'next', origin: { kind: 'composer' } } as Any)
+  await $.turn.start({ text: 'next', turnId: 't2' })
+  expect((await ui.find({ key: 'footer' }))?.text).toContain('now: working')
   await ui.unmount()
 })
 

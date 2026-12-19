@@ -28,7 +28,7 @@ Chat scrolls away, so Claude writes long files to hold the state. This page hold
 - Open it with `/view --status`, or press `s` in the pane.
 - A line under the prompt says `● 2 need you`, so you know without opening it.
 - `answer` puts the question in your prompt. You type the reply.
-- `✓` clears an item. Claude can list it again only after leaving it out once, so a new question in the same words still shows.
+- `✓` clears an item. If Claude lists it once more, it is left out and Claude is told; a new question in the same words still shows after that.
 - Click a file or folder to open it here. Click a web link to copy it.
 
 ## Sticky lines
@@ -66,7 +66,7 @@ Chat scrolls away, so Claude writes long files to hold the state. This page hold
 - Claude clears an item once your answer has settled it.
 - Only the main Claude can add items, not its helpers.
 - The viewer never goes online for this page.
-- Git runs with a repository's own filters, hooks and monitors turned off: a folder Claude visits may not be one you trust.
+- Git runs with a repository's own filters, hooks and monitors turned off: a folder Claude visits may not be one you trust. If it brings filters along, only its branch shows.
 - The tool never asks you for permission. It can only change this page.
 - Cost: the tool's description, about 350 tokens, plus a short call when something changes.
 

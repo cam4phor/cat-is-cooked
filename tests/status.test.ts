@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { EMPTY_STATUS, addAsked, applyReport, askedIn, clearBar, clearDone, foldersIn, isAsked, noteWork, progressText, repoFrom, reportLine, reportText, settleAsked, splitStatus, statusHint, takeDown } from '../hooks/status'
+import { EMPTY_STATUS, addAsked, applyReport, askedIn, clearBar, clearDone, foldersIn, isAsked, noteWork, ownFilters, progressText, reportLine, reportText, settleAsked, splitStatus, statusHint, takeDown } from '../hooks/status'
 
 const report = (input: unknown, page = EMPTY_STATUS) => applyReport(page, input)
 
@@ -41,8 +41,8 @@ test('a line the person took down does not come back', () => {
   expect(again.page.sticky).toEqual(['New'])
   expect(again.page.needs).toEqual([{ text: 'Push?' }])
   expect(again.notes.join(' ')).toContain('took down')
-  // A question that Claude left out, as it was told to, may be asked again; a sticky line may not.
-  const later = report({ sticky: ['Goal: ship it'], needs: [{ text: 'Merge?' }] }, report({ needs: ['Push?'] }, again.page).page)
+  // A question is left out once, and Claude is told how to ask it anew; a sticky line for good.
+  const later = report({ sticky: ['Goal: ship it'], needs: [{ text: 'Merge?' }] }, again.page)
   expect([later.page.needs, later.page.sticky]).toEqual([[{ text: 'Merge?' }], []])
 })
 
@@ -79,6 +79,10 @@ test('the question a reply ends with', () => {
     ['Which one?\n- A\n- B', 'Which one?'],
     ['Why did it fail? The cache was stale. Fixed now.', undefined],
     ['You asked "does it retry?" It does.', undefined],
+    ['Why did I change this? The old name was wrong.', undefined],
+    ['Merge it now? CI is green.', 'Merge it now?'],
+    ['OK to publish 0.15.0? The tag is ready.', 'OK to publish 0.15.0?'],
+    ['What should I do next? Both are ready.', 'What should I do next?'],
     ['All pass.\n\n| check | ok? |\n| - | - |\n| a | yes |', undefined],
     ['- fixed a\n- fixed b', undefined],
   ]
@@ -94,9 +98,9 @@ test('a closing list of questions is several', () => {
 })
 
 test('other questions are not taken for one on the list', () => {
-  for (const [listed, ask] of [['Should I merge PR 12?', 'Should I merge PR 17?'], ['Do you want me to push the branch?', 'Do you want me to delete the old backups?'], ['Do you want dark mode?', 'Do you want me to commit this?'], ['Approve the plan?', 'Commit this?']])
+  for (const [listed, ask] of [['Should I merge PR 12?', 'Should I merge PR 17?'], ['Do you want me to push the branch?', 'Do you want me to delete the old backups?'], ['Do you want dark mode?', 'Do you want me to commit this?'], ['Approve the plan?', 'Commit this?'], ['Should I push the docs branch?', 'Should I delete the docs branch?'], ['Merge PR 17?', 'Close PR 17?'], ['Delete the old backup files?', 'Keep the old backup files?']])
     expect([ask, isAsked(ask!, [{ text: listed! }])]).toEqual([ask, false])
-  for (const [listed, ask] of [['Merge PR #17?', 'Want me to merge PR 17?'], ['Commit this', 'Should I commit it?']])
+  for (const [listed, ask] of [['Merge PR #17?', 'Want me to merge PR 17?'], ['Commit this', 'Should I commit it?'], ['Merge PR 17 once the tests pass', 'Merge PR 17?']])
     expect([ask, isAsked(ask!, [{ text: listed! }])]).toEqual([ask, true])
 })
 
@@ -130,10 +134,12 @@ test('files and folders Claude works in: newest first, once each, and bounded', 
   expect(noteWork(page, { dirs: ['/d59'] })).toBe(page)
 })
 
-test('a repository, read from git status', () => {
-  expect(repoFrom('/x/app', '## feat/a...origin/feat/a [ahead 1]\n M a.ts\n?? b.ts\n')).toEqual({ root: '/x/app', branch: 'feat/a', changed: 2 })
-  expect(repoFrom('/x/app', '## No commits yet on main\n')).toEqual({ root: '/x/app', branch: 'main', changed: 0 })
-  expect(repoFrom('/x/app', '## HEAD (no branch)\n')).toEqual({ root: '/x/app', branch: 'no branch', changed: 0 })
+test('filters: the person\'s own by name, and none when a repository may bring one', () => {
+  const list = (...parts: string[]) => parts.map(t => `${t}\0`).join('')
+  expect(ownFilters(list('system', 'core.x', 'global', 'filter.lfs.clean', 'global', 'filter.lfs.process', 'local', 'core.bare'))).toEqual(['filter.lfs'])
+  expect(ownFilters('')).toEqual([])
+  for (const odd of [list('local', 'filter.x.clean'), list('worktree', 'Filter.x.process'), list('command', 'filter..clean'), list('global', 'filter.x\uFFFDy.clean'), list('global', 'a.b', 'local'), 'local\0core.bare\0local\0filt'])
+    expect([odd, ownFilters(odd)]).toEqual([odd, undefined])
 })
 
 test('the line under the prompt, and what Claude reads back', () => {

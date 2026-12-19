@@ -1,6 +1,6 @@
 // The status page: what Claude needs from the person, what must stay in view, and where things are.
 // What it holds and the rules for changing it; nothing here reads, writes or draws.
-import type { Need, Place, Progress, Repo, StatusPage } from '../types'
+import type { Need, Place, Progress, StatusPage } from '../types'
 import { clean, oneLine } from './text'
 
 export const STATUS = 'claude:status'
@@ -75,15 +75,15 @@ export function applyReport(page: StatusPage, input: unknown, time = 0): { page:
       const text = statusLine(isRecord(n) ? n.text : n)
       return isRecord(n) && n.sticky === true ? { text, isSticky: true } : { text }
     }), page.settled).slice(0, NEEDS)
-    // One that Claude leaves out is settled for it too: listed again later, it is asked anew.
-    next.settled = page.settled.filter(t => isIn(t, takenDown))
+    // Left out once, and Claude is told: from then on, the same words are a new question.
+    next.settled = []
+    if (takenDown.length) notes.push(`The person took down, so left out: ${takenDown.splice(0).join(' | ')}. List it again only if you ask it anew`)
   }
   if (Array.isArray(input.where)) {
     const odd: string[] = []
     next.places = input.where.flatMap((p): Place[] => {
       const target = isRecord(p) && typeof p.target === 'string' ? oneLine(clean(p.target)).trim().slice(0, 500) : ''
-      // "a.md:40" is a file at a line, "javascript:…" an address of another kind.
-      if (!target || (/^[a-z][a-z0-9+.-]*:/i.test(target) && !isWeb(target) && !/^[^:/]*\.[^:/]*:\d+$/.test(target))) {
+      if (!target || (!isWeb(target) && !isPath(target))) {
         if (target) odd.push(target)
         return []
       }
@@ -137,6 +137,8 @@ export function progressText(p: Progress, width: number, time: number): string {
 }
 
 export const isWeb = (target: string) => /^https?:\/\//i.test(target)
+// "a.md:40" is a file at a line; "javascript:…" and "localhost:3000" are addresses of another kind.
+export const isPath = (target: string) => !/^[a-z][a-z0-9+.-]*:/i.test(target) || /^[^:/]*\.[^:/]*:\d+$/.test(target)
 
 // The lines that stay in view, questions first, and the questions that scroll.
 export const splitStatus = (page: StatusPage): { top: { text: string; isNeed: boolean }[]; rest: Need[] } => ({
@@ -144,8 +146,8 @@ export const splitStatus = (page: StatusPage): { top: { text: string; isNeed: bo
   rest: page.needs.filter(n => !n.isSticky),
 })
 
-// The person is done with a line. A sticky line is not put back. A question is out until Claude has
-// left it out of a report as well: the same words later are a new question.
+// The person is done with a line. A sticky line is not put back. A question is kept out of the next
+// list only, which Claude may still send from memory: the same words later are a new question.
 export const takeDown = (page: StatusPage, text: string, isNeed: boolean): StatusPage => {
   const gone = (list: readonly string[]) => [text, ...list.filter(t => t !== text)].slice(0, DROPPED)
   return isNeed
@@ -181,9 +183,11 @@ export function askedIn(reply: string): string[] {
   }
   // A sentence ends at a mark with a space after it: "0.15.0" and "a.md" go on.
   const sentences = plain(last).replace(/^needs input:\s*/i, '').split(/(?<=[.!?]["')\]]?)\s+/)
-  // With more said after it, it is one for the person only if it speaks of them or of Claude:
-  // "Why did it fail? The cache was stale." asks nobody. One within quotes is somebody else's.
-  const ask = sentences.filter((s, k) => (k === sentences.length - 1 ? /\?["')\]]?$/.test(s) : /\?[)\]]?$/.test(s) && /\b(you|your|I|me|we|us)\b/i.test(s))).pop()
+  // With more said after it, it may be Claude's own: "Why did it fail? The cache was stale." asks
+  // nobody, nor does one within quotes. One of that kind counts if it speaks to the person.
+  const isOwn = (s: string) => /^(why|how|what|who|where|when|is|are|was|were|does|did|has|have)\b/i.test(s)
+    && !/\b(you|your)\b|\b(should|shall|can|may) (I|we)\b/i.test(s)
+  const ask = sentences.filter((s, k) => (k === sentences.length - 1 ? /\?["')\]]?$/.test(s) : /\?[)\]]?$/.test(s) && !isOwn(s))).pop()
   const line = ask ? statusLine(ask) : ''
   return line ? [line] : []
 }
@@ -202,8 +206,9 @@ export function isAsked(ask: string, needs: readonly Need[]): boolean {
     if (sameAs(n.text) === sameAs(ask)) return true
     const listed = words(n.text)
     const shared = [...listed].filter(w => asked.has(w)).length
+    // One says all that the other says: "push the docs branch" and "delete the docs branch" are two.
     const least = Math.min(listed.size, asked.size)
-    return least > 0 && numbers(listed) === numbers(asked) && shared * 3 >= least * 2 && (shared >= 2 || listed.size === asked.size)
+    return least > 0 && shared === least && numbers(listed) === numbers(asked) && (least >= 2 || listed.size === asked.size)
   })
 }
 
@@ -232,13 +237,19 @@ export function noteWork(page: StatusPage, work: { file?: string; dirs?: readonl
   return next.written === page.written && next.dirs === page.dirs ? page : next
 }
 
-// `git status --porcelain --branch`, as one line of the page.
-export function repoFrom(root: string, status: string): Repo {
-  const lines = status.split('\n').filter(Boolean)
-  const head = lines.find(l => l.startsWith('## '))?.slice(3) ?? ''
-  const branch = head.startsWith('HEAD (no branch)') ? 'no branch'
-    : head.replace(/^(No commits yet on|Initial commit on) /, '').replace(/\.\.\..*$/, '').replace(/ \[.*\]$/, '')
-  return { root, branch, changed: lines.filter(l => !l.startsWith('## ')).length }
+// The filters in `git config --list --show-scope --name-only -z`: those the person set for all
+// their repositories, by name, or undefined when there may be one that a repository brought along.
+export function ownFilters(list: string): string[] | undefined {
+  const parts = list.split('\0')
+  if (parts.pop() !== '' || parts.length % 2) return undefined
+  const names = new Set<string>()
+  for (let k = 0; k < parts.length; k += 2) {
+    const key = parts[k + 1] ?? ''
+    if (!/^filter\./i.test(key)) continue
+    if (!/^(system|global)$/.test(parts[k] ?? '') || key.includes('\uFFFD')) return undefined
+    names.add(key.replace(/\.[^.]*$/, ''))
+  }
+  return [...names]
 }
 
 // A report's row in the chat: one line of what it changed.

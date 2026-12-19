@@ -6,7 +6,7 @@ import { SESSIONS, isSessionId, metaFrom, sessionRows, sessionsBanner, DEFAULT_P
 import { CACHE_CHARS, drawMermaid, isCached, setCacheLimit, kindOf, mermaidKey, isMermaidPath, type Drawn } from './mermaid'
 import { buildTree, firstMatch, isUnder, joinPath, moreText, nameOnDisk, parentOf, prepare, reachable, REFUSED, sizeText, SLOW, stepFile, treeIndent, type Entry, type Listing, type Row, type TreeState } from './tree'
 import { clean, cutCells, oneLine } from './text'
-import { EMPTY_STATUS, STATUS, STATUS_SPEC, addAsked, applyReport, clearBar, clearDone, foldersIn, isWeb, noteWork, progressText, repoFrom, reportLine, reportText, settleAsked, splitStatus, statusHint, takeDown } from './status'
+import { EMPTY_STATUS, STATUS, STATUS_SPEC, addAsked, applyReport, clearBar, clearDone, foldersIn, isPath, isWeb, noteWork, ownFilters, progressText, reportLine, reportText, settleAsked, splitStatus, statusHint, takeDown } from './status'
 import { fitCells, formatName, isPicturePath, localTarget, pictureLine, pngInfo, sipsSize, turned, type Size } from './pictures'
 import { cellText, columnsOf, delimiterOf, findCells, lastFirst, layout, padCell, parseTable, rowAtLine, type Column, type Hit, type Parsed, type Slot, type Table } from './csv'
 import { parseLines, walkBack, historyMarkdown, compactHeading, dayOf, hhmm, type Turn, type Lineage } from './transcript'
@@ -978,49 +978,52 @@ const showHint = ($: EngineInterface, page: StatusPage) => {
 
 // The repositories Claude works in, newest first, the session's own always among them.
 // A repository's own settings can name programs for git to run, and the folder may be one that
-// nobody vouched for. So: no lock, no monitor, no hooks, nothing fetched, no look inside submodules,
-// and its filters (`filter.<name>.clean` and `.process`) are blanked by name.
+// nobody vouched for. So: no lock, no monitor, no hooks, nothing fetched, no look inside submodules.
+// Where the repository brings a filter along, or may, git isn't asked what changed; the person's own
+// filters are blanked, as a repository can set what those run in turn.
 const REPOS = 4
-const FILTERS = 50
-const GIT_ENV = { GIT_ALLOW_PROTOCOL: 'none', GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0' }
+const GIT_ENV = { GIT_ALLOW_PROTOCOL: 'none', GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' }
 const GIT = ['git', '--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null']
 const gitRoots = new Map<string, string>()
-// Set where a look is wanted but nobody should wait for it; the session's tick sees to it.
+// Set where a look is wanted. The session's tick does it: what a drawing starts, a newer one may cut off.
 let isLookDue = false
 let lookingSince = 0
 async function lookAtRepos($: EngineInterface): Promise<void> {
-  // One at a time, so that an older answer can't land last. One that a replaced drawing lost times out.
+  // One at a time, so that an older answer can't land last.
   if (Date.now() - lookingSince < 15000) return
   const started = lookingSince = Date.now()
   isLookDue = false
   try {
     const { dirs } = await read($, status)
     const cwd = await $.session.cwd()
+    // What git says, or undefined when it fails, is too slow, or says too much to be whole.
     const git = async (dir: string, args: string[], env: Record<string, string> = {}) => {
-      const ran = await $.process.run([...GIT, '-C', dir, ...args], { timeoutMs: 3000, env: { ...GIT_ENV, ...env } })
-      if (ran.exitCode !== 0) throw new Error('git said no')
-      return ran.stdout
+      const ran = await $.process.run([...GIT, '-C', dir, ...args], { timeoutMs: 3000, env: { ...GIT_ENV, ...env } }).catch(() => undefined)
+      return ran && ran.exitCode === 0 && !ran.isStdoutTruncated ? ran.stdout : undefined
     }
     const rootOf = async (dir: string) => {
       const known = gitRoots.get(dir)
       if (known !== undefined) return known
-      const root = await git(dir.replace(/^~(?=\/)/, homeDir ?? '~'), ['rev-parse', '--show-toplevel']).then(out => out.replace(/\n$/, ''), () => '')
+      const root = (await git(dir.replace(/^~(?=\/)/, homeDir ?? '~'), ['rev-parse', '--show-toplevel']))?.replace(/\n$/, '') ?? ''
       if (root) gitRoots.set(dir, root)
       return root
     }
     const look = async (root: string): Promise<Repo | undefined> => {
-      try {
-        const names = (await git(root, ['config', '--null', '--name-only', '--get-regexp', '^filter\\.']).catch(() => '')).split('\0').filter(Boolean)
-        const filters = [...new Set(names.map(n => n.replace(/\.[^.]*$/, '')))]
-        if (filters.length > FILTERS) return undefined
-        // By the environment, which takes a name as it is; `-c` would cut one that holds a "=".
-        const blanks = filters.flatMap(f => [[`${f}.clean`, ''], [`${f}.process`, ''], [`${f}.required`, 'false']] as const)
-        const env: Record<string, string> = { GIT_CONFIG_COUNT: String(blanks.length) }
-        blanks.forEach(([key, value], k) => { env[`GIT_CONFIG_KEY_${k}`] = key; env[`GIT_CONFIG_VALUE_${k}`] = value })
-        return repoFrom(root, await git(root, ['status', '--porcelain', '--branch', '--ignore-submodules=dirty', '--no-renames'], env))
-      } catch {
+      if (await git(root, ['rev-parse', '--git-dir']) === undefined) {
+        // Gone, or too slow just now: the next look asks for it anew.
+        for (const [dir, known] of gitRoots) if (known === root) gitRoots.delete(dir)
         return undefined
       }
+      const branch = (await git(root, ['symbolic-ref', '--short', '-q', 'HEAD']))?.trim() || 'no branch'
+      const list = await git(root, ['config', '--list', '--show-scope', '--name-only', '-z'])
+      const filters = list === undefined ? undefined : ownFilters(list)
+      if (filters === undefined) return { root, branch }
+      const blanks = filters.flatMap(f => [[`${f}.clean`, ''], [`${f}.process`, ''], [`${f}.required`, 'false']] as const)
+      // By the environment, which takes a name as it is; `-c` would cut one that holds a "=".
+      const env: Record<string, string> = { GIT_CONFIG_COUNT: String(blanks.length) }
+      blanks.forEach(([key, value], k) => { env[`GIT_CONFIG_KEY_${k}`] = key; env[`GIT_CONFIG_VALUE_${k}`] = value })
+      const changes = await git(root, ['status', '--porcelain', '--ignore-submodules=dirty', '--no-renames'], env)
+      return changes === undefined ? { root, branch } : { root, branch, changed: changes.split('\n').filter(Boolean).length }
     }
     const [own = '', ...roots] = await Promise.all([cwd, ...dirs].map(rootOf))
     const all = [...new Set([...roots, own].filter(Boolean))]
@@ -1032,11 +1035,9 @@ async function lookAtRepos($: EngineInterface): Promise<void> {
     if (lookingSince === started) lookingSince = 0
   }
 }
-// The page first, then the look at its repositories: git may take its time.
 const openStatus = async ($: EngineInterface): Promise<void> => {
   isLookDue = true
   await openPage($, STATUS)
-  void lookAtRepos($).catch(() => { isLookDue = true })
 }
 
 // Where the table on screen stands: set back to its start whenever a page lands.
@@ -2894,7 +2895,7 @@ export const register: Register = (on, options) => {
     // A path is meant from where Claude is now, not from where it is at a later click.
     const cwd = await $.session.cwd().catch(() => undefined)
     const sent = cwd === undefined || !Array.isArray(input.where) ? input : { ...input, where: input.where.map(p =>
-      (p && typeof p.target === 'string' && p.target.trim() && !/^[a-z][a-z0-9+.-]*:(?!\d+$)/i.test(p.target.trim()) ? { ...p, target: resolvePath(p.target, cwd, homeDir) } : p)) }
+      (p && typeof p.target === 'string' && p.target.trim() && isPath(p.target.trim()) ? { ...p, target: resolvePath(p.target, cwd, homeDir) } : p)) }
     let notes: string[] = []
     const page = await editStatus($, was => { const done = applyReport(was, sent, Date.now()); notes = done.notes; return done.page })
     return { result: reportText(page, notes) }
@@ -2928,7 +2929,11 @@ export const register: Register = (on, options) => {
   on('prompt.submit', async ($, e, next) => {
     const done = await next(e)
     const isPerson = !e.isMeta && (e.origin === undefined || ['composer', 'bridge', 'sdk', 'unclassified'].includes(e.origin.kind))
-    if (isPerson && done.drop === undefined) await editStatus($, was => { const page = settleAsked(was); return page.progress ? page : clearBar(page) }).catch(() => {})
+    if (isPerson && done.drop === undefined) {
+      // Typed while Claude works, it waits its turn, and what is under way goes on.
+      const isBusy = await read($, isWorking).catch(() => false)
+      await editStatus($, was => { const page = settleAsked(was); return page.progress || isBusy ? page : clearBar(page) }).catch(() => {})
+    }
     return done
   })
 
@@ -3726,7 +3731,7 @@ export const register: Register = (on, options) => {
             <Text bold color="suggestion">WHERE THINGS ARE</Text>
             {!hasWhere && <Text dimColor> Nothing yet.</Text>}
             {repos.map((r, k) => row(`repo${k}`, k ? '' : 'Code', `${oneLine(clean(baseName(r.root)))} · ${oneLine(clean(r.branch))}${r.changed ? ` · ${r.changed} not committed` : ''}`, () => open(r.root)))}
-            {page.places.map((p, k) => row(`place${k}`, p.label, isWeb(p.target) ? p.target.replace(/^https?:\/\//i, '') : showPath(p.target), press => goPlace(p.target, press.surface)))}
+            {page.places.map((p, k) => row(`place${k}`, p.label, isWeb(p.target) ? p.target.replace(/^https?:\/\//i, '') : cutLeft(oneLine(showPath(p.target)), Math.max(8, width - LABEL - 2)), press => goPlace(p.target, press.surface)))}
             {files('docs', 'Docs', page.written.filter(isMarkdownPath))}
             {files('changed', 'Files', page.written.filter(p => !isMarkdownPath(p)))}
           </Box>
