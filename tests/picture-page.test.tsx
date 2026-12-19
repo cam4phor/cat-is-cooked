@@ -835,6 +835,7 @@ const host = (disk: Record<string, Photo | number[]>) => {
     env: { get: async () => undefined },
     store: { get: async () => undefined, set: async () => {} },
     command: { register: async () => ({}) },
+    tool: { register: async () => ({}) },
     session: { info: async () => ({ scratchpadDir: '/scratch' }) },
     fs: {
       stat: async (p: string) => { if (!(p in disk) && !files.has(p)) throw new Error('ENOENT'); return { kind: 'file', size: 9, mtimeMs: 1, isLink: false } },

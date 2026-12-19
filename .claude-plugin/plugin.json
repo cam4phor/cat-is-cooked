@@ -1,6 +1,6 @@
 {
   "name": "file-viewer",
-  "version": "0.14.0",
+  "version": "0.15.0",
   "description": "/view <path> shows a file in a side pane beside the chat, and /view <folder> shows a folder as a tree to browse. Files refresh as they change: rendered Markdown, highlighted code, CSV and TSV tables, pictures, outline, find, links, bookmarks, Claude's replies and the files it writes, with Mermaid diagrams drawn in the pane. /view --history and /view --sessions show the session as it was, compaction included. /view --help lists everything.",
   "license": "MIT",
   "keywords": [
@@ -19,6 +19,12 @@
       "type": "boolean",
       "title": "Click to copy",
       "description": "Click a paragraph, list item or quote to copy it as plain text. Off brings back the ⧉ text buttons.",
+      "default": true
+    },
+    "statusTool": {
+      "type": "boolean",
+      "title": "Status page",
+      "description": "Give Claude a small tool to say what it needs from you, shown by /view --status. Its description goes along with every request. Off takes the tool away.",
       "default": true
     }
   }

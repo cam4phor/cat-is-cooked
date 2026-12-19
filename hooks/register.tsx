@@ -1,11 +1,12 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren, RenderSurface } from 'claude-code'
 
-import type { Viewed, Touched, Finder, Seen, ReplyAt, Goto, Instruction, Trees, TableAt } from '../types'
+import type { Viewed, Touched, Finder, Seen, ReplyAt, Goto, Instruction, Trees, TableAt, Repo, StatusPage } from '../types'
 import { SESSIONS, isSessionId, metaFrom, sessionRows, sessionsBanner, DEFAULT_PERIOD, type SessionMeta } from './sessions'
 import { CACHE_CHARS, drawMermaid, isCached, setCacheLimit, kindOf, mermaidKey, isMermaidPath, type Drawn } from './mermaid'
 import { buildTree, firstMatch, isUnder, joinPath, moreText, nameOnDisk, parentOf, prepare, reachable, REFUSED, sizeText, SLOW, stepFile, treeIndent, type Entry, type Listing, type Row, type TreeState } from './tree'
 import { clean, cutCells, oneLine } from './text'
+import { EMPTY_STATUS, STATUS, STATUS_SPEC, addAsked, applyReport, clearBar, clearDone, foldersIn, isPath, isWeb, noteWork, ownFilters, progressText, reportLine, reportText, settleAsked, splitStatus, statusHint, takeDown } from './status'
 import { fitCells, formatName, isPicturePath, localTarget, pictureLine, pngInfo, sipsSize, turned, type Size } from './pictures'
 import { cellText, columnsOf, delimiterOf, findCells, lastFirst, layout, padCell, parseTable, rowAtLine, type Column, type Hit, type Parsed, type Slot, type Table } from './csv'
 import { parseLines, walkBack, historyMarkdown, compactHeading, dayOf, hhmm, type Turn, type Lineage } from './transcript'
@@ -249,7 +250,7 @@ export const SESSION_PREFIX = 'claude:session:'
 export { SESSIONS }
 const isHistoryPage = (p: string) => p === HISTORY || p.startsWith(SESSION_PREFIX)
 const sessionIdOf = (p: string) => (p.startsWith(SESSION_PREFIX) ? p.slice(SESSION_PREFIX.length) : undefined)
-const isPage = (p: string) => p === REPLY || p === MEMORY || p === SESSIONS || isHistoryPage(p)
+const isPage = (p: string) => p === REPLY || p === MEMORY || p === SESSIONS || p === STATUS || isHistoryPage(p)
 
 type Message = { role: 'user' | 'assistant'; text: string; uuid?: string; toolResults?: unknown[] }
 
@@ -946,6 +947,99 @@ const pictureTick = atom({ plugin: 'file-viewer', key: 'pictureTick' } as const,
 // When the worker that prepares the pictures started: one from before a reload sees a later time here.
 const pictureWorker = atom({ plugin: 'file-viewer', key: 'pictureWorker' } as const, 0, { shape: 'pictureWorker-1' })
 
+// The status page, kept with the conversation; the repositories it names, as git last told; which of
+// its file lists are open; and whether Claude is in a turn.
+const status = atom({ plugin: 'file-viewer', key: 'status' } as const, EMPTY_STATUS, { shape: 'status-2' })
+const statusRepos = atom({ plugin: 'file-viewer', key: 'statusRepos' } as const, [] as Repo[], { shape: 'statusRepos-1' })
+const statusOpen = atom({ plugin: 'file-viewer', key: 'statusOpen' } as const, [] as string[], { shape: 'statusOpen-1' })
+const isWorking = atom({ plugin: 'file-viewer', key: 'isWorking' } as const, false, { shape: 'isWorking-1' })
+// The minute it is, while a bar's clock runs: a change draws the page again.
+const statusMinute = atom({ plugin: 'file-viewer', key: 'statusMinute' } as const, 0, { shape: 'statusMinute-1' })
+const STATUS_TOOL = 'mcp__file-viewer__status'
+// Whether Claude listed a question itself in the turn under way.
+let didListNeeds = false
+
+// Change the status page, and the line under the prompt with it. A change that is none writes nothing.
+async function editStatus($: EngineInterface, change: (page: StatusPage) => StatusPage): Promise<StatusPage> {
+  const before = await read($, status)
+  if (change(before) === before) return before
+  const page = await update($, status, change, { lasts: 'transcript' })
+  showHint($, page)
+  return page
+}
+let lastHint: string | undefined
+// Without the tool (off in the plugin's settings) nothing would ever end the line.
+let hasHint = true
+const hintOf = (page: StatusPage) => (hasHint ? statusHint(page, Date.now()) : undefined)
+const showHint = ($: EngineInterface, page: StatusPage) => {
+  lastHint = hintOf(page)
+  try { $.ui.status(lastHint) } catch { /* a surface without one */ }
+}
+
+// The repositories Claude works in, newest first, the session's own always among them.
+// A repository's own settings can name programs for git to run, and the folder may be one that
+// nobody vouched for. So: no lock, no monitor, no hooks, nothing fetched, no look inside submodules.
+// Where the repository brings a filter along, or may, git isn't asked what changed; the person's own
+// filters are blanked, as a repository can set what those run in turn.
+const REPOS = 4
+const GIT_ENV = { GIT_ALLOW_PROTOCOL: 'none', GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' }
+const GIT = ['git', '--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null']
+const gitRoots = new Map<string, string>()
+// Set where a look is wanted. The session's tick does it: what a drawing starts, a newer one may cut off.
+let isLookDue = false
+let lookingSince = 0
+async function lookAtRepos($: EngineInterface): Promise<void> {
+  // One at a time, so that an older answer can't land last.
+  if (Date.now() - lookingSince < 15000) return
+  const started = lookingSince = Date.now()
+  isLookDue = false
+  try {
+    const { dirs } = await read($, status)
+    const cwd = await $.session.cwd()
+    // What git says, or undefined when it fails, is too slow, or says too much to be whole.
+    const git = async (dir: string, args: string[], env: Record<string, string> = {}) => {
+      const ran = await $.process.run([...GIT, '-C', dir, ...args], { timeoutMs: 3000, env: { ...GIT_ENV, ...env } }).catch(() => undefined)
+      return ran && ran.exitCode === 0 && !ran.isStdoutTruncated ? ran.stdout : undefined
+    }
+    const rootOf = async (dir: string) => {
+      const known = gitRoots.get(dir)
+      if (known !== undefined) return known
+      const root = (await git(dir.replace(/^~(?=\/)/, homeDir ?? '~'), ['rev-parse', '--show-toplevel']))?.replace(/\n$/, '') ?? ''
+      if (root) gitRoots.set(dir, root)
+      return root
+    }
+    const look = async (root: string): Promise<Repo | undefined> => {
+      if (await git(root, ['rev-parse', '--git-dir']) === undefined) {
+        // Gone, or too slow just now: the next look asks for it anew.
+        for (const [dir, known] of gitRoots) if (known === root) gitRoots.delete(dir)
+        return undefined
+      }
+      const branch = (await git(root, ['symbolic-ref', '-q', 'HEAD']))?.trim().replace(/^refs\/heads\//, '') || 'no branch'
+      const list = await git(root, ['config', '--list', '--show-scope', '--name-only', '-z'])
+      const filters = list === undefined ? undefined : ownFilters(list)
+      if (filters === undefined) return { root, branch }
+      const blanks = filters.flatMap(f => [[`${f}.clean`, ''], [`${f}.process`, ''], [`${f}.required`, 'false']] as const)
+      // By the environment, which takes a name as it is; `-c` would cut one that holds a "=".
+      const env: Record<string, string> = { GIT_CONFIG_COUNT: String(blanks.length) }
+      blanks.forEach(([key, value], k) => { env[`GIT_CONFIG_KEY_${k}`] = key; env[`GIT_CONFIG_VALUE_${k}`] = value })
+      const changes = await git(root, ['status', '--porcelain', '--ignore-submodules=dirty', '--no-renames'], env)
+      return changes === undefined ? { root, branch } : { root, branch, changed: changes.split('\n').filter(Boolean).length }
+    }
+    const [own = '', ...roots] = await Promise.all([cwd, ...dirs].map(rootOf))
+    const all = [...new Set([...roots, own].filter(Boolean))]
+    const shown = all.slice(0, REPOS)
+    if (own && !shown.includes(own)) shown[REPOS - 1] = own
+    const found = (await Promise.all(shown.map(look))).filter((r): r is Repo => r !== undefined)
+    if (JSON.stringify(found) !== JSON.stringify(await read($, statusRepos))) await update($, statusRepos, () => found)
+  } finally {
+    if (lookingSince === started) lookingSince = 0
+  }
+}
+const openStatus = async ($: EngineInterface): Promise<void> => {
+  isLookDue = true
+  await openPage($, STATUS)
+}
+
 // Where the table on screen stands: set back to its start whenever a page lands.
 const TABLE_ROWS = 200
 const tableStart = (path: string): TableAt => ({ path, row: 0, col: 1, shown: TABLE_ROWS, mark: null })
@@ -957,8 +1051,8 @@ export const cutLeft = (text: string, width: number) =>
 
 // This build's version (bump it with .claude-plugin/plugin.json's; checked at release), and
 // the one-line note the first session after an update shows.
-export const VERSION = '0.14.0'
-export const WHATS_NEW = 'pictures show in the pane: open a picture file, or a Markdown file with local pictures'
+export const VERSION = '0.15.0'
+export const WHATS_NEW = '/view --status shows what Claude needs from you, and where things are'
 const SEEN_VERSION_KEY = 'seenVersion'
 
 // Everything the viewer does, for /view --help: the pane's own list, without its emphasis.
@@ -968,6 +1062,7 @@ const helpText = () => [
   '/view <path>[:line|#heading]  open a file (at a line or heading)',
   '/view <folder>                browse a folder as a tree',
   '/view                         reopen the last file',
+  '/view --status                what Claude needs from you, and where things are',
   '/view --reply                 Claude\'s latest reply in the pane',
   '/view --memory                the instruction files this session loaded',
   '/view --history               this whole session, what compaction hid included',
@@ -983,6 +1078,7 @@ const helpText = () => [
 ].join('\n')
 
 const KEYS = [
+  '- **s** (or `/view --status`) the status page: what Claude needs from you, the lines it keeps in view, and where things are; **answer** puts a question in your prompt, **✓** and **✕** take a line down; **s** again goes back',
   '- folders: `/view <folder>` shows a tree (click or Enter opens); **.** next file, **,** previous, **-** up to the tree, **h** hidden files, **/** filter by name',
   '- pictures: `/view photo.jpg` shows it fitted to the pane; local pictures in a Markdown file show in place, with the alt text or the file\'s name under them; click that to open one (**←** comes back, or **[** after a click in the pane)',
   '- an HTML `<img>` on one line shows too, alone or inside a one-line `<p>`, `<a>`, `<div>` or `<picture>`; spread over several lines it stays text',
@@ -2109,6 +2205,7 @@ async function putBack($: EngineInterface, source: string): Promise<void> {
 const titleOf = (path: string) => (path === REPLY ? "Claude's reply" : path === MEMORY ? 'Instructions'
   : path === HISTORY ? 'This session'
   : path === SESSIONS ? 'Sessions'
+  : path === STATUS ? 'Status'
   : path.startsWith(SESSION_PREFIX) ? clean(readers.get(path)?.title ?? path.slice(SESSION_PREFIX.length))
   : path === homeDir ? '~'
   : baseName(path))
@@ -2734,7 +2831,14 @@ async function openPage($: EngineInterface, page: string): Promise<void> {
 
 // Files under Claude's own folder (memory notes, job scratch) never open by themselves;
 // its plans do.
-const isOwnFile = (path: string) => /\/\.claude\//.test(path) && !/\/\.claude\/plans\//.test(path)
+// A worktree in there is a project like any other.
+const isOwnFile = (path: string) => {
+  const within = path.replace(/^.*\/\.claude\/worktrees\/[^/]+(?=\/)/, '')
+  return /\/\.claude\//.test(within) && !/\/\.claude\/plans\//.test(within)
+}
+
+const noteWritten = ($: EngineInterface, file: string) =>
+  (isOwnFile(file) ? Promise.resolve() : editStatus($, page => noteWork(page, { file })).then(() => undefined))
 
 // The files and search patterns a group of tool calls holds. A file is a call's
 // "file_path" or "notebook_path"; "path" is not used, since on Grep and Glob it is a folder.
@@ -2781,6 +2885,59 @@ export const register: Register = (on, options) => {
   // Absent, the default: a module loaded once keeps what an earlier registration set.
   setCacheLimit(typeof options.mermaidCacheChars === 'number' ? options.mermaidCacheChars : CACHE_CHARS)
   // Note what Claude reads and changes. The call itself is passed on untouched.
+  // The status page (off in the plugin's settings): Claude fills it with a tool of its own.
+  const hasStatusTool = options.statusTool !== false
+  hasHint = hasStatusTool
+  on('tool.call', { tool: /^mcp__file-viewer__status$/ }, async ($, e) => {
+    if (e.agentId !== undefined) return { deny: 'Only the main conversation writes the status page. Put it in your report.' }
+    const input = e as unknown as Record<string, unknown>
+    if (Array.isArray(input.needs) && input.needs.length > 0) didListNeeds = true
+    // A path is meant from where Claude is now, not from where it is at a later click.
+    const cwd = await $.session.cwd().catch(() => undefined)
+    const sent = cwd === undefined || !Array.isArray(input.where) ? input : { ...input, where: input.where.map(p =>
+      (p && typeof p.target === 'string' && p.target.trim() && isPath(p.target.trim()) ? { ...p, target: resolvePath(p.target, cwd, homeDir) } : p)) }
+    let notes: string[] = []
+    const page = await editStatus($, was => { const done = applyReport(was, sent, Date.now()); notes = done.notes; return done.page })
+    return { result: reportText(page, notes) }
+  })
+  // A report is for the page: in the chat it is one dim line, and ctrl+o shows it whole. A failed one shows.
+  on('ui.render', { component: 'ToolUse' }, ($, e, next) => {
+    if (e.props.tool !== STATUS_TOOL || e.props.isExpanded || e.props.isErrored) return next(e)
+    const { Text } = $.ui.resolve(e)
+    return <Text dimColor wrap="truncate-end">{`  ◦ ${reportLine(e.props.input)}`}</Text>
+  })
+  on('ui.render', { component: 'ToolResult' }, ($, e, next) => {
+    if (e.props.tool !== STATUS_TOOL || e.props.isExpanded || e.props.isErrored) return next(e)
+    const { Box } = $.ui.resolve(e)
+    return <Box />
+  })
+  // Where its commands go, for the repositories on that page. The call itself is passed on untouched.
+  on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
+    const ran = await next(e)
+    const dirs = typeof e.command === 'string' ? foldersIn(e.command).filter(d => !isOwnFile(`${d}/`)) : []
+    if (dirs.length && ran.deny === undefined) await editStatus($, page => noteWork(page, { dirs })).catch(() => {})
+    return ran
+  })
+  on('turn.start', async ($, e, next) => {
+    if (e.agentId === undefined) {
+      didListNeeds = false
+      await update($, isWorking, () => true).catch(() => {})
+    }
+    return next(e)
+  })
+  // The person wrote back, so a question that the viewer listed by itself is answered.
+  on('prompt.submit', async ($, e, next) => {
+    // Typed while Claude works, it waits its turn, and what is under way goes on. Asked before the
+    // message goes in, as that starts a turn.
+    const isBusy = await read($, isWorking).catch(() => false)
+    const done = await next(e)
+    const isPerson = !e.isMeta && (e.origin === undefined || ['composer', 'bridge', 'sdk', 'unclassified'].includes(e.origin.kind))
+    if (isPerson && done.drop === undefined) {
+      await editStatus($, was => { const page = settleAsked(was); return page.progress || isBusy ? page : clearBar(page) }).catch(() => {})
+    }
+    return done
+  })
+
   on('tool.call', { tool: 'Read' }, async ($, e, next) => {
     const ran = await next(e)
     if (ran.deny === undefined && !ran.isError) await note($, e.file_path, false).catch(() => {})
@@ -2791,6 +2948,7 @@ export const register: Register = (on, options) => {
     const ran = await next(e)
     if (ran.deny === undefined && !ran.isError) {
       await note($, e.file_path, true).catch(() => {})
+      await noteWritten($, e.file_path).catch(() => {})
       // A new Markdown file (a report, a plan) opens in the pane, unless turned off.
       if (isNew && isMarkdownPath(e.file_path) && !isOwnFile(e.file_path)) {
         const follow = await $.store.get(FOLLOW_WRITES_KEY).catch(() => undefined)
@@ -2813,7 +2971,10 @@ export const register: Register = (on, options) => {
   })
   on('tool.call', { tool: 'Edit' }, async ($, e, next) => {
     const ran = await next(e)
-    if (ran.deny === undefined && !ran.isError) await note($, e.file_path, true).catch(() => {})
+    if (ran.deny === undefined && !ran.isError) {
+      await note($, e.file_path, true).catch(() => {})
+      await noteWritten($, e.file_path).catch(() => {})
+    }
     return ran
   })
 
@@ -2891,7 +3052,14 @@ export const register: Register = (on, options) => {
   // A finished turn may hold a new reply: the reply view reads the transcript again.
   on('turn.complete', async ($, e, next) => {
     const done = await next(e)
-    if (e.agentId === undefined) await update($, replyTick, n => n + 1).catch(() => {})
+    if (e.agentId === undefined) {
+      await update($, replyTick, n => n + 1).catch(() => {})
+      await update($, isWorking, () => false).catch(() => {})
+      if (hasStatusTool && e.reason === 'answer') await editStatus($, page => addAsked(page, e.answer, didListNeeds)).catch(() => {})
+      if (e.reason === 'answer') await editStatus($, clearDone).catch(() => {})
+      // Not waited for: the session's next tick looks, if the page is on screen.
+      isLookDue = true
+    }
     return done
   })
 
@@ -2919,8 +3087,12 @@ export const register: Register = (on, options) => {
     await $.command.register({
       name: 'view',
       description: 'Show a file or a folder in the side pane: /view path/to/file.md or /view . (relative, ~ or absolute)',
-      argumentHint: '<path|folder>[:line|#heading] | --help | --reply | --history | --sessions | --memory | --full | --follow | --questions | --bookmark | --close',
+      argumentHint: '<path|folder>[:line|#heading] | --help | --status | --reply | --history | --sessions | --memory | --full | --follow | --questions | --bookmark | --close',
     })
+    // In the prompt's tool list from the start: behind a search, Claude would not think of it.
+    // Not where nobody looks at a page (`claude -p`), which would pay for it all the same.
+    if (hasStatusTool && e.isInteractive) await $.tool.register({ ...STATUS_SPEC, isDeferred: false }).then(() => {}, () => {})
+    showHint($, await read($, status))
     // Once per new version: a line on what it added (or, on a first install, how to start).
     if (e.isInteractive) {
       const seen = await $.store.get(SEEN_VERSION_KEY).catch(() => VERSION)
@@ -2939,10 +3111,21 @@ export const register: Register = (on, options) => {
     await loadBookmarks($)
     // Refresh the pane when the viewed file changes on disk.
     let folderTicks = 0
+    let statusTicks = 0
     $.clock.every(1500, async () => {
       await loadBookmarks($)   // another session may have changed them
       const now = await read($, viewed)
+      // The bar's clock, and a page that the engine changed: /clear starts an empty one, a rewind an older.
+      const page = await read($, status)
+      if (hintOf(page) !== lastHint) {
+        showHint($, page)
+        if (page.progress) await update($, statusMinute, () => Math.floor(Date.now() / 60000))
+      }
       if (!now.path) return
+      if (now.path === STATUS) {
+        if (!isPaneClosed && (++statusTicks % 6 === 0 || isLookDue)) void lookAtRepos($).catch(() => {})
+        return
+      }
       void refreshPictures($, now.path).catch(() => {})
       void keepPlace($)
       // A tree: every second tick, its expanded folders. Only that lists; the look below
@@ -2958,6 +3141,9 @@ export const register: Register = (on, options) => {
         }
         return
       }
+      // A drawing that a newer one replaced may have lost its word on which row comes first (see
+      // `isCentred`): said here, before the file's new rows could move the table.
+      if (tableBox?.path === now.path && tableBox.rows !== undefined && (await read($, tableAt)).isCentred) await editTable($, now.path, tableBox, () => ({})).catch(() => {})
       try {
         const { mtimeMs } = await $.fs.stat(now.path)
         if (mtimeMs !== now.mtimeMs) await update($, viewed, v => ({ ...v, mtimeMs }))
@@ -2979,6 +3165,10 @@ export const register: Register = (on, options) => {
     if (typed === '--reply') {
       await openReply($, '')
       return { text: "Showing Claude's latest reply in the pane. ‹ and › step through the earlier ones." }
+    }
+    if (typed === '--status') {
+      await openStatus($)
+      return { text: 'Showing what Claude needs from you, and where things are.' }
     }
     if (typed === '--help' || typed === '-h') return { text: helpText() }
     if (typed === '--memory') {
@@ -3122,10 +3312,11 @@ export const register: Register = (on, options) => {
     const isReply = path === REPLY
     const isMemory = path === MEMORY
     const isSessions = path === SESSIONS
+    const isStatus = path === STATUS
     const isHistory = isHistoryPage(path)
     const reader = isHistory ? readers.get(path) : undefined
     if (isHistory) await read($, histTick)
-    const isMarkdown = !isDir && (isPage(path) || isMarkdownPath(path))
+    const isMarkdown = !isDir && !isStatus && (isPage(path) || isMarkdownPath(path))
     // Raw: the switch, or this diagram file opened at its code by a line jump or find.
     const isRaw = pinned.raw || pinned.rawFor === path
     const isFormatted = isMarkdown && !isRaw
@@ -3206,8 +3397,8 @@ export const register: Register = (on, options) => {
           <Text> </Text>
           {isFormatted && chip('outline', '≡', toggleOutline)}
           {isFormatted && <Text> </Text>}
-          {!showsPicture && chip('find', '⌕', toggleFind)}
-          {!showsPicture && <Text> </Text>}
+          {!showsPicture && !isStatus && chip('find', '⌕', toggleFind)}
+          {!showsPicture && !isStatus && <Text> </Text>}
           {chip('reply', '❝', toggleReply)}
         </Box>
         <Box flexDirection="row">
@@ -3225,6 +3416,10 @@ export const register: Register = (on, options) => {
       ) : isSessions ? (
         <Box key="path" flexDirection="row" paddingX={1}>
           <Text dimColor>Sessions of this project, and the days each has left before cleanup</Text>
+        </Box>
+      ) : isStatus ? (
+        <Box key="path" flexDirection="row" paddingX={1}>
+          <Text dimColor>What Claude needs from you, and where things are</Text>
         </Box>
       ) : isHistory ? (
         <Box key="path" flexDirection="row" paddingX={1}>
@@ -3343,6 +3538,7 @@ export const register: Register = (on, options) => {
       !isPage(path) && <Button key="key-up" plain hotkey="-" label="up to the folder" onPress={() => goUp($, seat)} />,
       !isPage(path) && !isDir && <Button key="key-next-file" plain hotkey="." label="next file" onPress={() => stepInFolder($, 1, seat)} />,
       !isPage(path) && !isDir && <Button key="key-prev-file" plain hotkey="," label="previous file" onPress={() => stepInFolder($, -1, seat)} />,
+      <Button key="key-status" plain hotkey="s" label="status page" onPress={() => (isStatus ? step($, 'back', seat, false) : openStatus($))} />,
       <Button key="close" plain hotkey="q" label="close" onPress={() => closePane($)} />,
     ]
     const sharedKeys = [
@@ -3350,7 +3546,7 @@ export const register: Register = (on, options) => {
       <Button key="key-bookmarks" plain hotkey="l" label="bookmarks" onPress={toggleList} />,
       <Button key="key-help" plain hotkey="?" label="keys" onPress={toggleHelp} />,
       <Button key="key-copy-path" plain hotkey="c" label="copy path" onPress={press => copyPath(press.surface)} />,
-      !showsPicture && <Button key="key-find" plain hotkey="/" label="find" onPress={openFind} />,
+      !showsPicture && !isStatus && <Button key="key-find" plain hotkey="/" label="find" onPress={openFind} />,
       <Button key="key-full" plain hotkey="f" label="full window" onPress={toggleFull} />,
       ...moveKeys,
     ]
@@ -3454,6 +3650,99 @@ export const register: Register = (on, options) => {
       )
     }
     if (isDir) return treePage()
+
+    // What Claude needs, under the lines that stay in view: those are above the part that scrolls.
+    const statusPage = async () => {
+      const page = await read($, status)
+      const repos = await read($, statusRepos)
+      const unfolded = await read($, statusOpen)
+      const works = await read($, isWorking)
+      await read($, statusMinute)
+      const { top, rest } = splitStatus(page)
+      const width = Math.max(20, columns - 2)
+      const down = (text: string, isNeed: boolean) => editStatus($, was => takeDown(was, text, isNeed))
+      // A long line wraps beside its buttons, which keep their place at the right.
+      const drawLine = (id: string, mark: string, text: string, isNeed: boolean) => (
+        <Box key={id} flexDirection="row" columnGap={2}>
+          <Box flexDirection="row" flexGrow={1} flexShrink={1}>
+            <Text color={isNeed ? 'warning' : undefined}>{mark}</Text>
+            <Box flexShrink={1}><Text bold={isNeed} wrap="wrap">{text}</Text></Box>
+          </Box>
+          {isNeed && <Box flexShrink={0}><Button key={`${id}:answer`} plain dimColor hover={{ bold: true }} label="answer" onPress={() => ask(`About "${text}": `)} /></Box>}
+          <Box flexShrink={0}><Button key={`${id}:done`} plain dimColor hover={{ bold: true }} label={isNeed ? ' ✓ ' : ' ✕ '} onPress={() => down(text, isNeed)} /></Box>
+        </Box>
+      )
+      const fold = (name: string) => update($, statusOpen, open => (open.includes(name) ? open.filter(n => n !== name) : [...open, name]))
+      const LABEL = 13
+      const name = (label: string) => `${cutCells(label, LABEL - 2)}${' '.repeat(Math.max(2, LABEL - Math.min(LABEL - 2, label.length)))}`
+      const row = (id: string, label: string, text: string, onPress: (press: { surface: RenderSurface }) => unknown) => (
+        <Box key={id} flexDirection="row">
+          <Text dimColor>{` ${name(label)}`}</Text>
+          <Button key={`${id}:open`} plain hover={{ bold: true }} label={cutCells(text, Math.max(8, width - LABEL - 2))} onPress={onPress} />
+        </Box>
+      )
+      const goPlace = async (target: string, surface: RenderSurface) => {
+        if (isWeb(target)) return copyText($, target, surface, 'Copied the link')
+        const cwd = isRelative(target) ? await $.session.cwd() : '/'
+        const whole = resolvePath(target, cwd, homeDir)
+        // A name may end like a line number.
+        if (await $.fs.exists(whole).catch(() => false)) return openInPane($, whole, {}, seat)
+        const { path, ...where } = splitTarget(target)
+        return openInPane($, resolvePath(path, cwd, homeDir), where, seat)
+      }
+      const files = (id: string, label: string, paths: string[]) => {
+        if (!paths.length) return null
+        const isOpen = unfolded.includes(id)
+        const names = bookmarkLabels(paths, Math.max(10, width - 8))
+        return (
+          <Box key={id} flexDirection="column">
+            {row(`${id}-fold`, label, `${paths.length} file${paths.length === 1 ? '' : 's'} ${isOpen ? '▾' : '▸'}`, () => fold(id))}
+            {isOpen && paths.map((p, k) => <Button key={`${id}:${p}`} plain hover={{ bold: true }} label={`     ↗ ${names[k] ?? baseName(p)}`} onPress={() => open(p)} />)}
+          </Box>
+        )
+      }
+      const NEEDS_SHOWN = 7
+      const isAll = unfolded.includes('needs')
+      const shownNeeds = isAll ? rest : rest.slice(0, NEEDS_SHOWN)
+      const hasWhere = repos.length + page.places.length + page.written.length > 0
+      const now = works ? page.now || 'working' : page.needs.length ? 'waiting for you' : 'not working right now'
+      return (
+        <Box flexDirection="column">
+          {header}
+          {help}
+          {(top.length > 0 || page.progress) && (
+            <Box key="sticky" flexDirection="column" paddingX={1} marginTop={1}>
+              {page.progress && (
+                <Box flexDirection="row" columnGap={2}>
+                  <Box flexGrow={1} flexShrink={1}><Text key="progress" color="success" wrap="truncate-end">{progressText(page.progress, Math.max(8, Math.min(40, width - 34)), Date.now())}</Text></Box>
+                  <Box flexShrink={0}><Button key="progress:done" plain dimColor hover={{ bold: true }} label=" ✕ " onPress={() => editStatus($, clearBar)} /></Box>
+                </Box>
+              )}
+              {top.map((l, k) => drawLine(`top${k}`, l.isNeed ? '● ' : '📌 ', l.text, l.isNeed))}
+              <Text dimColor>{'─'.repeat(width)}</Text>
+            </Box>
+          )}
+          <Box key="doc" overflowY="scroll" flexDirection="column" flexGrow={1} paddingX={1} marginTop={top.length || page.progress ? 0 : 1}>
+            <Text bold color="claude">{`NEEDS YOU (${page.needs.length})`}</Text>
+            {page.needs.length === 0 && <Text dimColor> Nothing right now.</Text>}
+            {rest.length === 0 && page.needs.length > 0 && <Text dimColor> Only what is above.</Text>}
+            {shownNeeds.map((n, k) => drawLine(`need${k}`, ' ● ', n.text, true))}
+            {rest.length > NEEDS_SHOWN && <Button key="needs-more" plain dimColor label={isAll ? ' show fewer' : ` … ${rest.length - NEEDS_SHOWN} more`} onPress={() => fold('needs')} />}
+            <Text> </Text>
+            <Text bold color="suggestion">WHERE THINGS ARE</Text>
+            {!hasWhere && <Text dimColor> Nothing yet.</Text>}
+            {repos.map((r, k) => row(`repo${k}`, k ? '' : 'Code', `${oneLine(clean(baseName(r.root)))} · ${oneLine(clean(r.branch))}${r.changed === undefined ? ' · changes not counted' : r.changed ? ` · ${r.changed} not committed` : ''}`, () => open(r.root)))}
+            {page.places.map((p, k) => row(`place${k}`, p.label, isWeb(p.target) ? p.target.replace(/^https?:\/\//i, '') : cutLeft(oneLine(showPath(p.target)), Math.max(8, width - LABEL - 2)), press => goPlace(p.target, press.surface)))}
+            {files('docs', 'Docs', page.written.filter(isMarkdownPath))}
+            {files('changed', 'Files', page.written.filter(p => !isMarkdownPath(p)))}
+          </Box>
+          <Box key="footer"><Text dimColor wrap="truncate-end">{` now: ${now}`}</Text></Box>
+          <Box display="none">{sharedKeys}</Box>
+          {list}
+        </Box>
+      )
+    }
+    if (isStatus) return statusPage()
 
     // A picture file, fitted to the rows and columns there are. It is prepared outside the drawing.
     const picturePage = async () => {
