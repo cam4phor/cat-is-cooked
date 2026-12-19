@@ -1,11 +1,15 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren, RenderSurface } from 'claude-code'
 
-import type { Viewed, Touched, Finder, Seen, ReplyAt, Goto, Instruction, Trees } from '../types'
+import type { Viewed, Touched, Finder, Seen, ReplyAt, Goto, Instruction, Trees, TableAt } from '../types'
 import { SESSIONS, isSessionId, metaFrom, sessionRows, sessionsBanner, DEFAULT_PERIOD, type SessionMeta } from './sessions'
 import { CACHE_CHARS, drawMermaid, isCached, setCacheLimit, kindOf, mermaidKey, isMermaidPath, type Drawn } from './mermaid'
 import { buildTree, firstMatch, isUnder, joinPath, moreText, nameOnDisk, parentOf, prepare, reachable, REFUSED, sizeText, SLOW, stepFile, treeIndent, type Entry, type Listing, type Row, type TreeState } from './tree'
+import { clean, cutCells, oneLine } from './text'
+import { cellText, columnsOf, delimiterOf, findCells, lastFirst, layout, padCell, parseTable, rowAtLine, type Column, type Hit, type Parsed, type Slot, type Table } from './csv'
 import { parseLines, walkBack, historyMarkdown, compactHeading, dayOf, hhmm, type Turn, type Lineage } from './transcript'
+
+export { clean, cutCells }
 
 const PANE = 'file-viewer'
 const viewed = atom({ plugin: 'file-viewer', key: 'viewed' } as const, { path: '', mtimeMs: 0 } as Viewed, {
@@ -18,38 +22,6 @@ const cells = (line: string) =>
 const isSep = (line: string) => line.length < 4000 && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(line)
 const plain = (t: string) => t.replace(/\*\*|`/g, '')
 const lineAt = (lines: string[], i: number) => lines[i] ?? ''
-
-// Text safe to draw: terminal escape sequences (colours in a log, a title change) are
-// taken out, Windows line ends become plain ones, and any other control character shows
-// as U+FFFD. The engine refuses a drawing that holds one, which would blank the pane, and a
-// file's own escapes must never reach the terminal.
-export const clean = (text: string) => text
-  .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '')
-  .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)?/g, '')
-  .replace(/\u001b[@-Z\\-_]?/g, '')
-  .replace(/\r\n?/g, '\n')
-  .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '\ufffd')
-
-// Cleaned text on one line: `clean` keeps line breaks and tabs, which a file name can hold.
-const oneLine = (text: string) => text.replace(/[\n\t\u2028\u2029]/g, ' ')
-
-// The columns a character takes in a terminal, about: none for a combining mark, two for
-// East Asian text and pictures.
-const cellsOf = (ch: string) =>
-  /^[\p{M}\u200b-\u200d]/u.test(ch) ? 0
-  : /^[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6\u{1f000}-\u{3fffd}]/u.test(ch) ? 2 : 1
-
-// A name cut at the end to `width` columns (and characters, which a drawing is limited in).
-export const cutCells = (text: string, width: number): string => {
-  let cells = 0, end = 0, kept = 0
-  for (const ch of text) {
-    cells += cellsOf(ch)
-    end += ch.length
-    if (cells > width || end > width) return `${text.slice(0, kept)}…`
-    if (cells < width && end < width) kept = end
-  }
-  return text
-}
 
 // A path under the home folder written from "~", for showing: shorter, and a screenshot
 // or a stream doesn't carry the user's name. Copying a path still copies it whole.
@@ -66,7 +38,7 @@ export const decoded = (text: string) => {
 
 // A markdown table starting at line i: its header cells, its rows, and the index of
 // the first line after it. Undefined when line i does not start a table.
-const tableAt = (lines: string[], i: number) => {
+const mdTableAt = (lines: string[], i: number) => {
   const first = lineAt(lines, i)
   if (!(first.trim().startsWith('|') && i + 1 < lines.length && isSep(lineAt(lines, i + 1)))) return undefined
   const rows: string[][] = []
@@ -81,7 +53,7 @@ export const fitTables = (md: string, width: number): string => {
   const lines = md.split('\n')
   const out: string[] = []
   for (let i = 0; i < lines.length; i++) {
-    const table = tableAt(lines, i)
+    const table = mdTableAt(lines, i)
     if (!table) { out.push(lineAt(lines, i)); continue }
     const { head, rows, end } = table
     const widths = head.map((h, k) => Math.max(plain(h).length, ...rows.map(r => plain(r[k] ?? '').length)))
@@ -182,7 +154,7 @@ export const segments = (md: string): Segment[] => {
       continue
     }
     const heading = HEADING.exec(line)
-    const table = heading ? undefined : tableAt(lines, i)
+    const table = heading ? undefined : mdTableAt(lines, i)
     if (heading) {
       flush(i)
       out.push({ kind: 'heading', level: heading[1]?.length ?? 1, text: heading[2] ?? '', start: i, end: i + 1, raw: line })
@@ -739,6 +711,21 @@ const SYSTEM_DATE = [
 ]
 const systemDates = new Map<number, string>()
 
+// Asked once for each modified time; year-month-day wherever the system cannot be asked.
+async function modifiedAt($: EngineInterface, mtimeMs: number): Promise<string> {
+  let when = systemDates.get(mtimeMs)
+  if (when === undefined) {
+    try {
+      const ran = await $.process.run([...SYSTEM_DATE, String(Math.floor(mtimeMs / 1000))], { timeoutMs: 3000 })
+      when = (ran.exitCode === 0 && ran.stdout.trim()) || formatTime(mtimeMs)
+    } catch {
+      when = formatTime(mtimeMs)
+    }
+    systemDates.set(mtimeMs, when)
+  }
+  return when
+}
+
 // Characters as a person counts them (code points, not UTF-16 units), with a thousands comma.
 const grouped = (n: number) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
 
@@ -853,14 +840,19 @@ const NEW_TREE: TreeState = { open: [], more: {}, at: '' }
 // Bumped when a folder's listing lands, so the tree draws again.
 const treeTick = atom({ plugin: 'file-viewer', key: 'treeTick' } as const, 0, { shape: 'treeTick-1' })
 
+// Where the table on screen stands: set back to its start whenever a page lands.
+const TABLE_ROWS = 200
+const tableStart = (path: string): TableAt => ({ path, row: 0, col: 1, shown: TABLE_ROWS, mark: null })
+const tableAt = atom({ plugin: 'file-viewer', key: 'tableAt' } as const, tableStart(''), { shape: 'tableAt-1' })
+
 // A path cut from the left to `width`, so the file name stays.
 export const cutLeft = (text: string, width: number) =>
   text.length <= width ? text : `…${text.slice(text.length - width + 1)}`
 
 // This build's version (bump it with .claude-plugin/plugin.json's; checked at release), and
 // the one-line note the first session after an update shows.
-export const VERSION = '0.12.0'
-export const WHATS_NEW = '/view a folder for its tree; . and , step through its files, - goes back up'
+export const VERSION = '0.13.0'
+export const WHATS_NEW = 'CSV and TSV files open as a table: the header stays put, < and > move the columns, click a cell to copy it'
 const SEEN_VERSION_KEY = 'seenVersion'
 
 // Everything the viewer does, for /view --help: the pane's own list, without its emphasis.
@@ -886,6 +878,7 @@ const helpText = () => [
 
 const KEYS = [
   '- folders: `/view <folder>` shows a tree (click or Enter opens); **.** next file, **,** previous, **-** up to the tree, **h** hidden files, **/** filter by name',
+  '- CSV and TSV files open as a table: scroll the rows, **<** and **>** move the columns, click a cell to copy all of it; **r** shows the plain file',
   '- **❝** shows Claude\'s latest reply here (‹ › for earlier ones, ⧉ md copies it as Markdown); it also opens by itself when Claude asks you a question',
   '- a click on a paragraph, list item or quote copies it as plain text (code blocks, tables and headings keep their own buttons); turn **Click to copy** off in the plugin\'s settings and the **⧉ text** buttons come back (a section or a reply as plain text)',
   '- Mermaid: ◇ diagram / ‹› code under each diagram; .mmd files draw, r shows the code',
@@ -946,6 +939,164 @@ async function readBody($: EngineInterface, path: string) {
   // A NUL marks a binary file: keep it for that test; everything else is made safe to draw.
   const body = looksBinary(read) ? read : clean(read)
   return { size, mtimeMs, body }
+}
+
+// ---- tables (.csv and .tsv files) ----
+
+const isTablePath = (p: string) => /\.(csv|tsv)$/i.test(p)
+// The most of a table file that is read, from its start.
+const TABLE_BYTES = 2 * 1024 * 1024
+type Loaded = { size: number; mtimeMs: number; isWhole: boolean; parsed: Parsed | { kind: 'binary' } }
+// The table files used last, oldest first, each as it was at one size and time. Three of at most
+// 2 MB hold less than the 8 MB of source text allowed. `loaded`: what is on screen, so the read
+// before this one until `work` is done.
+type HeldTable = { size: number; mtimeMs: number; work: Promise<Loaded>; loaded?: Loaded }
+const tables = new Map<string, HeldTable>()
+const TABLES_KEPT = 3
+
+async function readTable($: EngineInterface, path: string, size: number, mtimeMs: number): Promise<Loaded> {
+  const text = await $.fs.read(path, { as: 'text', offset: 0, length: TABLE_BYTES })
+  const isWhole = size <= TABLE_BYTES
+  return { size, mtimeMs, isWhole, parsed: looksBinary(text) ? { kind: 'binary' } : parseTable(text, delimiterOf(path, text), isWhole) }
+}
+
+// A table file as it is on disk now, read and parsed only when it changed. Throws when it can't be read.
+async function loadTable($: EngineInterface, path: string): Promise<Loaded> {
+  let entry: HeldTable | undefined
+  try {
+    const { size, mtimeMs } = await $.fs.stat(path)
+    const held = tables.get(path)
+    entry = held && held.size === size && held.mtimeMs === mtimeMs ? held
+      : { size, mtimeMs, work: readTable($, path, size, mtimeMs), ...(held?.loaded ? { loaded: held.loaded } : {}) }
+    tables.delete(path)
+    tables.set(path, entry)
+    for (const old of tables.keys()) if (tables.size > TABLES_KEPT) tables.delete(old)
+    return (entry.loaded = await entry.work)
+  } catch (error) {
+    if (!entry || tables.get(path) === entry) tables.delete(path)
+    throw error
+  }
+}
+
+// The columns of a table in `room`, and the last one that may come first: worked out once per width.
+type Fit = { room: number; columns: Column[]; last: number }
+const fits = new WeakMap<Table, Fit>()
+const fitOf = (table: Table, room: number): Fit => {
+  const known = fits.get(table)
+  if (known?.room === room) return known
+  const columns = columnsOf(table, room)
+  const fit = { room, columns, last: lastFirst(columns, room) }
+  fits.set(table, fit)
+  return fit
+}
+
+// The cells of a table that hold a text: looked for once per text and contents, not per drawing.
+const finds = new WeakMap<Table, { query: string; hits: Hit[] }>()
+// How often that was, for the tests.
+export const searched = { times: 0 }
+const hitsOf = (table: Table, query: string): Hit[] => {
+  const known = finds.get(table)
+  if (known?.query === query) return known.hits
+  searched.times++
+  const hits = findCells(table, query)
+  finds.set(table, { query, hits })
+  return hits
+}
+// Which hit is the current one: the marked cell, or the hit nearest to it when the file has changed
+// since. -1 before the first jump for this text, when no cell is marked for it.
+const hitAt = (hits: Hit[], query: string, mark: TableAt['mark']): number => {
+  if (!mark || mark.col < 0 || mark.query !== query || hits.length === 0) return -1
+  let lo = 0, hi = hits.length
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    const { row, col } = hits[mid]!
+    if (row < mark.row || (row === mark.row && col < mark.col)) lo = mid + 1
+    else hi = mid
+  }
+  // The first at or after the mark, against the last before it.
+  const after = hits[lo], before = hits[lo - 1]
+  if (!after || !before) return after ? lo : lo - 1
+  const rows = (after.row - mark.row) - (mark.row - before.row)
+  return rows < 0 || (rows === 0 && (after.row !== mark.row || after.col - mark.col <= mark.col - before.col)) ? lo : lo - 1
+}
+
+// The first scrolling column that has `col` whole on screen, the nearest to `first` there is.
+const firstFor = ({ columns, last }: Fit, room: number, first: number, col: number): number => {
+  const isWhole = (from: number) => layout(columns, from, room).some(s => s.col === col && !s.isCut)
+  if (col < 1 || isWhole(first)) return first
+  let from = Math.min(col, last)
+  while (from - 1 > first && isWhole(from - 1)) from--
+  return from
+}
+
+// The table as the terminal drew it last: the columns it has for cells, and the rows that show.
+// `guess` is what was left for them after the lines around them, or less than 1. The engine's own
+// number comes with each scroll; how far off the guess was (`rowsOff`) holds for drawings of the
+// same width.
+type TableBox = { path: string; room: number; rows: number; guess: number; width: number }
+let tableBox: TableBox | undefined
+let rowsOff = { width: 0, by: 0 }
+
+// Blank or not, 3 rows are drawn past those that show: with nothing left to scroll, the engine
+// would keep the arrow keys to itself.
+const SPARE_ROWS = 3
+// Under them, a blank Box this tall. Home and End ask for as many rows as the Box holds, and the
+// engine sums presses that come quickly: with few rows there, five Page Downs would read as End.
+const TALL_ROWS = 1000
+// About what the rows may use of a drawing's 100,000 characters.
+const TABLE_CHARS = 80_000
+
+const within = (n: number, least: number, most: number) => Math.max(least, Math.min(n, most))
+// The first row on screen that puts `row` in the middle of `rows`.
+const firstAround = (row: number, rows: number) => row - Math.floor((rows - 1) / 2)
+// A position that the table still has, with `rows` rows on screen. Without `rows` (not known yet, or
+// another surface, which draws all from the first) a row to be centred stays so for the terminal.
+const clampTable = ({ isCentred, ...at }: TableAt, table: Table, room: number, rows?: number): TableAt => ({
+  ...at,
+  ...(isCentred && rows === undefined ? { isCentred } : {}),
+  row: within(isCentred && rows !== undefined ? firstAround(at.row, rows) : at.row, 0, Math.max(0, table.rows.length - (rows ?? 1))),
+  col: within(at.col, 1, fitOf(table, room).last),
+})
+
+// Move the table on screen, from where it stands. `request`: the landing this is for; with another
+// page on its way or on screen, nothing happens. `change` gets the position within bounds, and the
+// table.
+type TableChange = (at: TableAt, table: Table) => Partial<TableAt>
+async function editTable($: EngineInterface, path: string, box: { room: number; rows?: number }, change: TableChange, request = landingFor): Promise<TableAt | undefined> {
+  const parsed = tables.get(path)?.loaded?.parsed
+  if (parsed?.kind !== 'table' || !(await isOnScreen($, path))) return undefined
+  const { table } = parsed
+  const clamped = (at: TableAt) => clampTable(at, table, box.room, box.rows)
+  return update($, tableAt, was => {
+    if (landingFor !== request) return was
+    const now = clamped(was.path === path ? was : tableStart(path))
+    const next: TableAt = { ...now, ...change(now, table) }
+    // Which row comes first is for the terminal's drawing to say: it knows how many show.
+    return next.isCentred ? clampTable(next, table, box.room) : clamped(next)
+  })
+}
+
+// Put a row or a column of the table first, or mark a cell. Not drawn yet, any may be first: the
+// drawing puts it within bounds. `request`: the landing this is for.
+export async function moveTable($: EngineInterface, path: string, to: Partial<Pick<TableAt, 'row' | 'col' | 'mark' | 'isCentred' | 'isAwaited'>>, request = landingFor): Promise<void> {
+  if (!(await isOnScreen($, path)) || !(await loadTable($, path).catch(() => undefined))) return
+  await editTable($, path, tableBox?.path === path ? tableBox : { room: 1 }, () => to, request)
+}
+
+// Mark the row that holds a line of the file, from 1, and put it in the middle of the rows.
+async function jumpToLine($: EngineInterface, path: string, table: Table, isWhole: boolean, line: number, request: number): Promise<void> {
+  const row = rowAtLine(table, line)
+  await moveTable($, path, { row, mark: { row, col: -1 }, isCentred: true, isAwaited: true }, request)
+  const isPast = !isWhole && line > (table.rows.at(-1) ?? table.head).to
+  if (isPast && landingFor === request && (await isOnScreen($, path))) $.ui.toast(`Line ${line} is past the part of this file that was read`)
+}
+
+// The line a heading points at, from 0, in the part of a file its table was made from: the plain text
+// of a long file is its end. Each line is cleaned by itself, so that they count as the parser's do.
+async function headingLine($: EngineInterface, path: string, table: Table, anchor: string): Promise<number | undefined> {
+  const text = await $.fs.read(path, { as: 'text', offset: 0, length: TABLE_BYTES }).catch(() => '')
+  const lines = text.replace(/\r\n?/g, '\n').split('\n').slice(0, (table.rows.at(-1) ?? table.head).to)
+  return anchorLine(lines.map(clean).join('\n'), anchor)
 }
 
 const fingerprints = (body: string) => segments(body).map(s => fingerprint(s.raw))
@@ -1033,7 +1184,11 @@ async function land($: EngineInterface, request: number, path: string, mtimeMs: 
     if (isMine() && isDir) await editTree($, path, t => t, true, isMine)
     await update($, viewed, (v): Viewed => (isMine() ? { path, mtimeMs, ...(isDir ? { kind: 'dir' as const } : {}) } : v))
     if (!isMine()) return false
+    // After the page itself, so that a table on its way out doesn't jump to its first row.
+    await update($, tableAt, t => (isMine() ? tableStart(path) : t))
     await scopeRaw($, path, isDir, isMine)
+    // The engine keeps its scroll position from the page before, and a table moves its own rows.
+    if (!isDir && isTablePath(path) && !(await read($, overlays)).raw) treeToTop($, request)
     return true
   })()
   const ended = turn.then(() => {}, () => {}).then(() => { if (landing === ended) landing = undefined })
@@ -1462,8 +1617,8 @@ async function scrollTo($: EngineInterface, to: 'start' | { key: string }, block
 // The pane keeps its scroll position from one file to the next: a file just opened starts at
 // its top. Not waited for, so that the next press is not held up.
 const toTop = ($: EngineInterface, request: number): void => { scrollTo($, 'start', 'start', request).catch(() => {}) }
-// So does a tree with no row to show. Asked for once: a pane always has a top, unlike a row
-// still to be drawn, so a refusal means the person has scrolled since, or sees no pane.
+// So does a tree with no row to show, and a table. Asked for once: a pane always has a top,
+// unlike a row still to be drawn, so a refusal means the person has scrolled since, or sees no pane.
 const treeToTop = ($: EngineInterface, request: number): void => {
   if (landingFor === request) $.ui.scroll({ to: 'start', in: PANE, block: 'start' }).catch(() => {})
 }
@@ -1506,16 +1661,28 @@ export async function openAt($: EngineInterface, path: string, where: { line?: n
   }
   if (fromTop && where.line === undefined && !where.anchor) toTop($, request)
   const bodyOf = () => (isHistoryPage(path) ? Promise.resolve(pageBody(path)) : readBody($, path).then(r => r.body, () => ''))
+  const { raw } = await read($, overlays)
+  // A table has rows, not lines, and moves them itself. One that can't be read as a table shows
+  // its plain text.
+  const loaded = isTablePath(path) && !raw && (where.line !== undefined || where.anchor) ? await loadTable($, path).catch(() => undefined) : undefined
+  const table = loaded?.parsed.kind === 'table' ? loaded.parsed.table : undefined
   let line = where.line !== undefined ? where.line - 1 : undefined
   if (line === undefined && where.anchor) {
-    line = anchorLine(await bodyOf(), where.anchor)
+    line = table ? await headingLine($, path, table, where.anchor) : anchorLine(await bodyOf(), where.anchor)
     if (line === undefined) return `No heading "${where.anchor}" in ${titleOf(path)}`
+  }
+  if (loaded && table && line !== undefined) {
+    // Shown raw later, a long file is only its end, where this line has another number or none.
+    if (loaded.size <= MAX_BYTES) await update($, goto, (g): Goto => (landingFor === request ? { path, line: line ?? -1 } : g))
+    await jumpToLine($, path, table, loaded.isWhole, line + 1, request)
+    return undefined
   }
   await update($, goto, (): Goto => ({ path, line: line ?? -1 }))
   if (line === undefined) return undefined
   // A diagram has no lines to land on: the code opens, where the mark and the scroll work.
   if (isMermaidPath(path)) await update($, overlays, o => ({ ...o, rawFor: path }))
-  const { raw } = await read($, overlays)
+  // Empty, binary or gone: no line is drawn.
+  if (isTablePath(path) && !raw && loaded?.parsed.kind !== 'unclosed') return undefined
   const body = await bodyOf()
   const formatted = (isPage(path) || isMarkdownPath(path)) && !raw
   await scrollTo($, { key: `${formatted ? 'b' : 'r'}${blockIndex(formatted ? segments(body) : undefined, line)}` }, 'center', request)
@@ -2243,6 +2410,33 @@ export const register: Register = (on, options) => {
     return { text: `Showing ${showPath(path)}${at} ${place}${why}` }
   })
 
+  // A table draws only the rows on screen: a scroll moves which ones those are, and the engine's
+  // own window stays at its top. Every other page's scroll is the engine's, as it came.
+  on('ui.scroll', { requestId: PANE }, async ($, e, next) => {
+    const request = landingFor
+    const { path } = await read($, viewed)
+    const box = tableBox
+    const parsed = tables.get(path)?.loaded?.parsed
+    const { raw, help } = await read($, overlays)
+    if (box?.path !== path || parsed?.kind !== 'table' || raw || help) return next(e)
+    // What is on screen, by its length: the rows with the blank Box under them, or without it,
+    // where the window only has to go back to the top. Anything else isn't the terminal's table:
+    // the page before it, or the same file on another surface.
+    const isTable = e.contentRows > TALL_ROWS
+    if (!isTable && e.contentRows > e.bodyRows + SPARE_ROWS) return next(e)
+    // A plugin's scroll is this one's own, when a table lands. It moves no rows.
+    if (isTable && e.origin.kind === 'person') {
+      const rows = Math.max(1, e.bodyRows)
+      rowsOff = { width: box.width, by: rows - box.guess }
+      box.rows = rows
+      // Wheel ticks say where the pointer is; summed, they could reach as far as Home and End.
+      const isEdge = !e.pointer && Math.abs(e.by) > e.contentRows / 2
+      const by = isEdge ? Math.sign(e.by) * parsed.table.rows.length : e.by
+      await editTable($, path, box, t => ({ row: t.row + by }), request)
+    }
+    return next({ ...e, offset: 0 })
+  })
+
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Markdown, Button, Input, Code } = $.ui.resolve(e)
     const { path, kind } = await read($, viewed)
@@ -2270,6 +2464,7 @@ export const register: Register = (on, options) => {
     // (no outline, no cards, no change marks).
     const isDiagramFile = !isDir && !isPage(path) && isMermaidPath(path)
     const showsDiagram = isDiagramFile && !isRaw
+    const isTableFile = !isDir && !isPage(path) && isTablePath(path)
     // VS Code and the phone draw a Button card as its label alone, which would hide the text:
     // there prose stays Markdown, and the ⧉ text buttons stay.
     const isClickCopy = isClickToCopy && (e.surface === 'terminal' || e.surface === 'desktop')
@@ -2375,7 +2570,7 @@ export const register: Register = (on, options) => {
         {!isDir && (
           <Box flexDirection="row" columnGap={2}>
             <Button key="ask-file" plain dimColor label="@ ask" onPress={() => ask(`${path} `)} />
-            {(isMarkdown || isDiagramFile) && <Button key="raw" plain dimColor label={isRaw ? 'formatted' : 'raw'} onPress={toggleRaw} />}
+            {(isMarkdown || isDiagramFile || isTableFile) && <Button key="raw" plain dimColor label={isRaw ? 'formatted' : 'raw'} onPress={toggleRaw} />}
           </Box>
         )}
       </Box>
@@ -2425,13 +2620,34 @@ export const register: Register = (on, options) => {
       ? <Box borderStyle="round" borderDimColor paddingX={1} marginTop={1}><Markdown key="help-list" text={KEYS} /></Box>
       : null
 
+    // A table's current hit is the cell it has marked: another text has none yet.
+    const forgetHit = async () => {
+      if (((await read($, tableAt)).mark?.col ?? -1) < 0) return
+      await update($, tableAt, t => (t.mark && t.mark.col >= 0 ? { ...t, mark: null } : t))
+    }
+    // Enter empties the field, so the count says what it counts.
+    const countText = (total: number, at: number, unit: string) => !find.query.trim() ? ''
+      : total === 0 ? 'none'
+      : at < 0 ? `${total} ${unit}${total === 1 ? '' : 's'}`
+      : `"${preview(find.query)}" ${at + 1}/${total}`
+    const findArrows = (move: (by: number) => Promise<void>) => [
+      <Button key="find-prev" plain label=" ↑ " onPress={() => move(-1)} />,
+      <Button key="find-next" plain label=" ↓ " onPress={() => move(1)} />,
+    ]
+    const findKeys = (move: (by: number) => Promise<void>) => [
+      <Button key="key-find-next" plain hotkey="n" label="next match" onPress={() => move(1)} />,
+      <Button key="key-find-prev" plain hotkey="p" label="previous match" onPress={() => move(-1)} />,
+    ]
     // The bar for a file's text and for a tree's names. `arrows`: the buttons between matches.
     const drawFind = (placeholder: string, count: string, submitLabel: string, onSubmit: (text: string) => void, arrows: RenderChildren = null) => find.isOpen ? (
       <Box key="findbar" flexDirection="row" marginTop={1} paddingX={1}>
         <Box flexGrow={1}>
           <Input key="find-input" label="find" placeholder={placeholder} value={find.query}
             autoFocus submitLabel={submitLabel}
-            onInput={v => { void update($, finder, f => ({ ...f, query: v, at: -1 })) }}
+            onInput={v => {
+              if (isTableFile) void forgetHit()
+              void update($, finder, f => ({ ...f, query: v, at: -1 }))
+            }}
             onSubmit={onSubmit} />
         </Box>
         <Text dimColor>{` ${count} `}</Text>
@@ -2460,6 +2676,7 @@ export const register: Register = (on, options) => {
       <Button key="key-full" plain hotkey="f" label="full window" onPress={toggleFull} />,
       ...moveKeys,
     ]
+    const rawKey = <Button key="key-raw" plain hotkey="r" label="raw" onPress={toggleRaw} />
 
     // A folder: its tree, drawn from the listings there are. What is missing is asked for
     // and lands in a later drawing.
@@ -2570,7 +2787,254 @@ export const register: Register = (on, options) => {
         {list}
       </Box>
     )
+    const missing = <Text dimColor>File not found: {showPath(path)}</Text>
     if (!isPage(path) && BINARY_EXT.test(path)) return bare(binary)
+
+    // A .csv or .tsv file: its rows in lined-up columns, one line each. The terminal gets the rows
+    // on screen alone, under a header that stays, and `ui.scroll` moves them; elsewhere the whole
+    // page scrolls, so it gets the first rows and a button for more.
+    const tablePage = async ({ size, mtimeMs, isWhole }: Loaded, table: Table | undefined, request: number) => {
+      const facts = `${formatSize(size)} · modified ${await modifiedAt($, mtimeMs)}`
+      if (!table) {
+        const findBar = drawFind('text in this file', countText(0, -1, 'cell'), 'next', () => {}, findArrows(async () => {}))
+        return (
+          <Box flexDirection="column">
+            {header}
+            {findBar}
+            <Box key="doc" overflowY="scroll" flexDirection="column" flexGrow={1} paddingX={1} marginTop={1}>{help ?? <Text dimColor>This file is empty</Text>}</Box>
+            <Box key="footer" flexDirection="column"><Text dimColor>{facts}</Text></Box>
+            <Box display="none">{sharedKeys}{rawKey}</Box>
+            {list}
+          </Box>
+        )
+      }
+      const isTerminal = e.surface === 'terminal'
+      const room = Math.max(1, columns - 4)
+      const saved = await read($, tableAt)
+      const { columns: cols, last } = fitOf(table, room)
+      const total = table.rows.length
+      const stands = saved.path === path ? saved : tableStart(path)
+      const col = within(stands.col, 1, last)
+      const slots = layout(cols, col, room)
+      const widthOfLine = (slots: Slot[]) => slots.reduce((a, s) => a + s.width, 0) + 3 * (slots.length - 1)
+      const lineWidth = widthOfLine(slots)
+
+      // ‹ cols 2–5 of 11 ›, when some column isn't fully on screen. (The first always is.)
+      const a = (slots[1]?.col ?? 0) + 1
+      const b = (slots.at(-1)?.col ?? 0) + 1
+      const colsText = `cols ${a}–${b} of ${cols.length}`
+      const hasMoreCols = slots.length > 1 && (slots.length < cols.length || slots.some(s => s.isCut))
+      const isBeside = lineWidth + 2 + colsText.length + 4 <= room
+      const moveCols = (by: number) => editTable($, path, box, t => ({ col: t.col + by }))
+      const controls = hasMoreCols ? (
+        <Box key="cols" flexDirection="row" flexShrink={0}>
+          <Button key="cols-prev" plain dimColor={col <= 1} label="‹ " onPress={() => moveCols(-1)} />
+          <Text dimColor>{colsText}</Text>
+          <Button key="cols-next" plain dimColor={col >= last} label=" ›" onPress={() => moveCols(1)} />
+        </Box>
+      ) : null
+
+      // The lines that aren't rows: the top row and the path, the find bar, a blank line, the
+      // controls, the header and its rule, and two in the footer.
+      const outside = 7 + (find.isOpen ? 2 : 0) + (controls && !isBeside ? 1 : 0)
+      const { offset = 0, bodyRows = 0 } = (e.props as { scroll?: { offset?: number; bodyRows?: number } }).scroll ?? {}
+      const guess = (bodyRows || 24) - outside
+      const visible = Math.max(1, guess + (rowsOff.width === columns ? rowsOff.by : 0))
+      const box = isTerminal ? { room, rows: visible } : { room }
+      // The engine's window can be further down when a table is drawn: where the page before, the
+      // plain file or the key list left it. The rows would be out of sight, so it is asked back to
+      // its top, and this one drawing has nothing under the spare rows for the window to be in.
+      // A refusal draws nothing, so it asks no more; the person's next scroll brings it back.
+      const isAstray = isTerminal && !help && offset > 0
+      // Loading may have taken a while: another page may be the one on screen by now.
+      if (isTerminal && (await isOnScreen($, path))) {
+        tableBox = { path, room, rows: visible, guess, width: columns }
+        if (isAstray) treeToTop($, request)
+      }
+
+      // What a drawing holds is limited: in nodes, 3 a cell (5 elsewhere, where a Box sets its
+      // width), and in characters, which a cell full of accents has more of than columns.
+      const nodesOf = (slots: Slot[]) => slots.length * (isTerminal ? 3 : 5) + 1
+      const mostRows = (slots: Slot[]) => Math.min(Math.floor(CARD_NODES / nodesOf(slots)), Math.floor(TABLE_CHARS / widthOfLine(slots)))
+      const lineNodes = nodesOf(slots)
+      const drawnRows = isTerminal ? visible + SPARE_ROWS : Math.min(stands.shown, total, mostRows(slots))
+      const isPressable = lineNodes * drawnRows <= CARD_NODES
+      const lineChars = Math.max(lineWidth, Math.floor(TABLE_CHARS / Math.max(1, drawnRows)))
+      // What is marked: the cell find has jumped to, and the row of a line jump. Row -1 is the header.
+      const hits = find.isOpen ? hitsOf(table, find.query) : []
+      const at = hitAt(hits, find.query, stands.mark)
+      const hit = hits[at]
+      const lineRow = stands.mark?.col === -1 ? stands.mark.row : undefined
+      const markedRow = hit ? hit.row : lineRow
+      const cellAt = (row: number, c: number) => (row < 0 ? cols[c]?.name : table.rows[row]?.cells[c]) ?? ''
+      const textsOf = (row: number): string[] => {
+        const texts = slots.map(s => padCell(cellAt(row, s.col), s.width, cols[s.col]?.isNumber ?? false))
+        return texts.reduce((n, t) => n + t.length + 3, 0) - 3 <= lineChars ? texts
+          : texts.map((t, k) => (t.trim() === '' ? t : padCell('…', slots[k]?.width ?? 1, false)))
+      }
+      // Each line of the table leaves the pane's left margin itself: there goes the mark of a line
+      // jump, and the cells stay whole. Off the terminal the page scrolls to a marked row, by its key.
+      const inMargin = (line: RenderChildren, row?: number) => {
+        const key = !isTerminal && row !== undefined && row === markedRow ? { key: `row:${row}` } : {}
+        return row !== undefined && row === lineRow
+          ? <Box {...key} flexDirection="row"><Box width={1} flexShrink={0}><Text color="suggestion">▶</Text></Box>{line}</Box>
+          : <Box {...key} flexDirection="row" paddingLeft={1}>{line}</Box>
+      }
+      // One line: a Button for each cell that says something, Text for what is between them. Each
+      // Button copies the cell it was drawn for, whatever has scrolled since.
+      const drawLine = (row: number) => {
+        const parts: RenderChildren[] = []
+        let gap = ''
+        const endGap = () => { if (gap) parts.push(<Text dimColor>{gap}</Text>); gap = '' }
+        textsOf(row).forEach((text, k) => {
+          const slot = slots[k]!
+          if (k > 0) gap += ' │ '
+          if (text.trim() === '') { gap += text; return }
+          endGap()
+          const raw = cellAt(row, slot.col)
+          const isHit = hit?.row === row && hit.col === slot.col
+          const key = `${row < 0 ? 'head' : `cell:${row}`}:${slot.col}`
+          const copy = (press: { surface: RenderSurface }) => copyText($, clean(raw), press.surface, `Copied: ${preview(cellText(raw))}`)
+          const button = isHit ? <Button key={key} plain label={text} onPress={copy}><Text inverse>{text}</Text></Button>
+            : <Button key={key} plain label={text} onPress={copy} />
+          // Off the terminal a Button has its own measure: a Box keeps the columns lined up.
+          parts.push(isTerminal ? button : <Box width={slot.width} flexShrink={0}>{button}</Box>)
+        })
+        endGap()
+        return inMargin(parts, row)
+      }
+
+      // Off the terminal the rows down to a marked one are drawn, as far as one drawing goes, and the
+      // page scrolls there.
+      const downTo = (t: TableAt, row: number) => Math.max(t.shown, Math.ceil((row + 1) / TABLE_ROWS) * TABLE_ROWS)
+      const reveal = async (row: number, col: number, request: number) => {
+        if (row < mostRows(layout(cols, col, room))) await scrollTo($, { key: `row:${row}` }, 'center', request)
+        else $.ui.toast(`Row ${grouped(row + 1)} is past what this pane can draw; the terminal shows it`)
+      }
+      // Mark the next hit, or the one before, and bring it on screen. It goes from the one that is
+      // current when pressed: quick presses come before the next drawing.
+      const moveHit = async (by: number) => {
+        const { isOpen, query } = await read($, finder)
+        if (!isOpen) return
+        const request = landingFor
+        let hit: Hit | undefined
+        const now = await editTable($, path, box, (t, table) => {
+          const hits = hitsOf(table, query)
+          const k = hitAt(hits, query, t.mark)
+          hit = hits[k < 0 ? (by > 0 ? 0 : hits.length - 1) : (k + by + hits.length) % hits.length]
+          if (!hit) return {}
+          return {
+            mark: { ...hit, query },
+            col: firstFor(fitOf(table, room), room, t.col, hit.col),
+            ...(hit.row < 0 ? {} : isTerminal ? { row: firstAround(hit.row, visible) } : { row: hit.row, isCentred: true }),
+            ...(isTerminal ? {} : { shown: downTo(t, hit.row) }),
+            isAwaited: false,
+          }
+        }, request)
+        if (!isTerminal && now && hit) await reveal(hit.row, now.col, request)
+      }
+      const findBar = drawFind('text in this file', countText(hits.length, at, 'cell'), 'next', () => { void moveHit(1) }, findArrows(moveHit))
+      // A jump only said which row. The terminal, once it knows how many show, puts it in the middle;
+      // another surface draws down to it and scrolls there. Once each, so that the table stays put
+      // when the file or the pane changes.
+      if (isTerminal && stands.isCentred && bodyRows > 0) void editTable($, path, box, () => ({}), request).catch(() => {})
+      if (!isTerminal && stands.isAwaited) void (async () => {
+        let row: number | undefined
+        const now = await editTable($, path, box, t => {
+          row = t.isAwaited ? t.mark?.row : undefined
+          return row === undefined ? {} : { shown: downTo(t, row), isAwaited: false }
+        }, request)
+        if (now && row !== undefined) await reveal(row, now.col, request)
+      })().catch(() => {})
+
+      const head = drawLine(-1)
+      const rule = <Text dimColor>{slots.map(s => '─'.repeat(s.width)).join('─┼─')}</Text>
+      const noRows = total === 0 ? <Text dimColor>no rows</Text> : null
+      const plainLine = (r: number) => inMargin(<Text>{r < total ? textsOf(r).join(' │ ') : ' '}</Text>, r)
+      const countRows = (from: number, to: number) =>
+        `${total ? `rows ${grouped(from + 1)}–${grouped(to)} of ${grouped(total)}` : '0 rows'}${isWhole ? '' : ` loaded · first 2 MB of ${formatSize(size)}`}`
+      // A whole file with no rows has none to count.
+      const hasCount = total > 0 || !isWhole
+      const keys = (
+        <Box display="none">
+          {sharedKeys}
+          {rawKey}
+          {findKeys(moveHit)}
+          <Button key="key-cols-prev" plain hotkey="<" label="columns to the left" onPress={() => moveCols(-1)} />
+          <Button key="key-cols-next" plain hotkey=">" label="columns to the right" onPress={() => moveCols(1)} />
+        </Box>
+      )
+
+      if (!isTerminal) {
+        const left = total - drawnRows
+        const more = `… ${grouped(left)} more rows`
+        return (
+          <Box flexDirection="column">
+            {header}
+            {help}
+            {findBar}
+            <Box key="doc" overflowY="scroll" flexDirection="column" flexGrow={1} paddingRight={1} marginTop={1}>
+              {controls && inMargin(controls)}
+              <Box mono flexDirection="column">
+                {head}
+                {inMargin(rule)}
+                {noRows && inMargin(noRows)}
+                {Array.from({ length: drawnRows }, (_, r) => drawLine(r))}
+              </Box>
+              {left <= 0 ? null : inMargin(
+                drawnRows < stands.shown ? <Text dimColor>{`${more}; the pane is full, the terminal shows them all`}</Text>
+                : <Button key="more-rows" plain dimColor label={more} onPress={() => editTable($, path, box, t => ({ shown: t.shown + TABLE_ROWS }))} />)}
+            </Box>
+            <Box key="footer" flexDirection="column">
+              {hasCount && <Text dimColor>{countRows(0, drawnRows)}</Text>}
+              <Text dimColor>{facts}</Text>
+            </Box>
+            {keys}
+            {list}
+          </Box>
+        )
+      }
+      const { row } = clampTable(stands, table, room, visible)
+      // The key list, longer than most panes, takes the rows' place and scrolls as any page does.
+      const isRows = !help && total > 0
+      const inside = help ?? noRows ?? [
+        ...Array.from({ length: drawnRows }, (_, k) =>
+          k < visible && row + k < total && (isPressable || row + k === markedRow) ? drawLine(row + k) : plainLine(row + k)),
+        !isAstray && <Box height={TALL_ROWS} flexShrink={0} />,
+      ]
+      // The engine counts the rows left in a line under the Box, and here it is wrong: it knows
+      // only of the blank ones. The footer's first line is drawn over it. Its scrollbar, as wrong,
+      // shows in the Box's right padding: the rows' Box has none.
+      return (
+        <Box flexDirection="column">
+          {header}
+          {findBar}
+          <Box key="table-head" flexDirection="column" paddingRight={1} marginTop={1}>
+            {!isBeside && controls && <Box flexDirection="row" justifyContent="flex-end">{controls}</Box>}
+            {isBeside && controls ? <Box flexDirection="row" justifyContent="space-between">{head}{controls}</Box> : head}
+            {inMargin(rule)}
+          </Box>
+          <Box key="doc" overflowY="scroll" flexDirection="column" flexGrow={1} {...(isRows ? {} : { paddingLeft: 1 })} {...(help ? { paddingRight: 1 } : {})}>{inside}</Box>
+          <Box key="footer" flexDirection="column" {...(isRows ? { marginTop: -1 } : {})}>
+            {hasCount && !help && <Text dimColor wrap="truncate-end">{countRows(row, Math.min(row + visible, total)).padEnd(columns)}</Text>}
+            <Text dimColor wrap="truncate-end">{facts}</Text>
+          </Box>
+          {keys}
+          {list}
+        </Box>
+      )
+    }
+    // Why a table file is drawn as its plain text.
+    let unclosed: RenderChildren = null
+    if (isTableFile && !isRaw) {
+      const request = landingFor
+      const loaded = await loadTable($, path).catch(() => undefined)
+      if (!loaded) return bare(missing)
+      const { parsed } = loaded
+      if (parsed.kind === 'binary') return bare(binary)
+      if (parsed.kind !== 'unclosed') return tablePage(loaded, parsed.kind === 'table' ? parsed.table : undefined, request)
+      unclosed = <Text color="warning">{`Couldn't read this as a table: a quote on line ${parsed.line} is never closed`}</Text>
+    }
     if (isSessions) {
       const { list, current, period, isDefault } = await loadSessions($)
       const rows = sessionRows(list, period, current, Date.now())
@@ -2611,7 +3075,7 @@ export const register: Register = (on, options) => {
     } else try {
       ;({ size, mtimeMs, body } = await readBody($, path))
     } catch {
-      return bare(<Text dimColor>File not found: {showPath(path)}</Text>)
+      return bare(missing)
     }
     if (looksBinary(body)) return bare(binary)
     const isCut = !isPage(path) && size > MAX_BYTES
@@ -2639,18 +3103,11 @@ export const register: Register = (on, options) => {
       await update($, finder, f => ({ ...f, at: next }))
       await jump(blockKey(hits[next] ?? 0), 'center')
     }
-    // Enter empties the field, so the count says what it counts.
-    const count = !find.query.trim() ? ''
-      : hits.length === 0 ? 'none'
-      : at < 0 ? `${hits.length} ${hits.length === 1 ? 'line' : 'lines'}`
-      : `"${preview(find.query)}" ${at + 1}/${hits.length}`
+    const count = countText(hits.length, at, 'line')
     // How far back a history page has read, since find sees only that.
     const loadedBack = reader?.loadedAt
       ? `loaded back to ${dayOf(new Date(reader.loadedAt))} ${hhmm(new Date(reader.loadedAt))}` : ''
-    const findBar = drawFind('text in this file', [count, loadedBack].filter(Boolean).join(' · '), 'next', () => { void moveFind(1) }, [
-      <Button key="find-prev" plain label=" ↑ " onPress={() => moveFind(-1)} />,
-      <Button key="find-next" plain label=" ↓ " onPress={() => moveFind(1)} />,
-    ])
+    const findBar = drawFind('text in this file', [count, loadedBack].filter(Boolean).join(' · '), 'next', () => { void moveFind(1) }, findArrows(moveFind))
     const hitMark = (line: number) => {
       const [before, match, after] = around(lineAt(lines, line), find.query, columns - 22)
       return (
@@ -2665,10 +3122,9 @@ export const register: Register = (on, options) => {
     const keyOnly = (
       <Box display="none">
         {sharedKeys}
-        <Button key="key-raw" plain hotkey="r" label="raw" onPress={toggleRaw} />
+        {rawKey}
         <Button key="key-outline" plain hotkey="o" label="outline" onPress={toggleOutline} />
-        <Button key="key-find-next" plain hotkey="n" label="next match" onPress={() => moveFind(1)} />
-        <Button key="key-find-prev" plain hotkey="p" label="previous match" onPress={() => moveFind(-1)} />
+        {findKeys(moveFind)}
       </Box>
     )
 
@@ -2699,17 +3155,7 @@ export const register: Register = (on, options) => {
     const cutNote = isCut ? <Text dimColor>… showing the last {formatSize(MAX_BYTES)} of {formatSize(size)}</Text> : null
     // Changes as the file does, so it doubles as the cue that the pane just redrew.
     const chars = `${formatCount(body)} characters${isCut ? ' shown' : ''}`
-    // Asked once for each modified time; year-month-day wherever the system cannot be asked.
-    let when = isPage(path) ? '' : systemDates.get(mtimeMs)
-    if (when === undefined) {
-      try {
-        const ran = await $.process.run([...SYSTEM_DATE, String(Math.floor(mtimeMs / 1000))], { timeoutMs: 3000 })
-        when = (ran.exitCode === 0 && ran.stdout.trim()) || formatTime(mtimeMs)
-      } catch {
-        when = formatTime(mtimeMs)
-      }
-      systemDates.set(mtimeMs, when)
-    }
+    const when = isPage(path) ? '' : await modifiedAt($, mtimeMs)
     // A long file is only read in part, so its estimate comes from the size of the whole file.
     const tokens = formatTokens(isCut ? size : Array.from(body).length)
     // A history page's file that grew since it was read: ↻ reads it again, at its end.
@@ -2747,6 +3193,7 @@ export const register: Register = (on, options) => {
         {outline}
         {findBar}
         {cutNote}
+        {unclosed}
         <Box key="doc" overflowY="scroll" flexDirection="column" flexGrow={1} paddingX={1} marginTop={1}>{histTop}{content}</Box>
         {footer}
         {keyOnly}

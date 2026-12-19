@@ -28,7 +28,7 @@ I use it to keep a plan, report or design doc open while Claude keeps editing it
 
 | | |
 | --- | --- |
-| 📖 **Read** | Markdown rendered, code with syntax colours and line numbers, wide tables wrapped, front matter and `> [!NOTE]` callouts drawn as boxes, Mermaid diagrams drawn as box-drawing art (flowchart, state, sequence, class, ER, xychart). Redraws when the file changes. |
+| 📖 **Read** | Markdown rendered, code with syntax colours and line numbers, wide tables wrapped, CSV and TSV files as a table you can scroll, front matter and `> [!NOTE]` callouts drawn as boxes, Mermaid diagrams drawn as box-drawing art (flowchart, state, sequence, class, ER, xychart). Redraws when the file changes. |
 | 🧭 **Move around** | Folder trees (`/view <folder>`, then `.` `,` `-` through its files), outline (`o`), find (`/`), open at a line or heading (`/view file.md:40`, `#heading`), follow links, back and forward (`[` `]`), full window (`f`). |
 | 🤖 **Keep up with Claude** | New Markdown files Claude writes open by themselves; a green bar marks what Claude changed; `❝` reads Claude's replies; questions show the reply the dialog hides. |
 | 📋 **Copy and ask** | Click a paragraph, list item or quote to copy it as plain text; copy a code block, a table cell, a section as Markdown or the path; `@ ask` puts a section's lines in your prompt. |
@@ -83,17 +83,33 @@ claude plugin install file-viewer --marketplace cam4phor/cat-is-cooked
   - A folder lists its first 300 entries, then `… N more`, which shows 300 more. The tree draws at most about 2,000 rows; past that it says `… folded to fit; collapse something`.
   - It is for browsing only: you can't create, rename, move or delete from it.
   - It lists only the folders you open, never everything below them. A listing that takes more than 5 seconds says it took too long.
+- **CSV and TSV files**: `/view sales.csv` shows the file as a table.
+  - Scroll the rows with the wheel, the arrows, PageUp/PageDown and Home/End. The header stays put. The footer says which rows you see and how many there are.
+  - `<` and `>` move the columns by one, and so does a click on `‹` or `›` in `‹ cols 2–5 of 11 ›`, which shows when the columns don't all fit. The first column stays put.
+  - Click a cell to copy all of its text, also when it is cut on screen. A cut cell ends in `…`.
+  - Cells are cut at 32 columns on screen. Widths come from the header, the first 200 rows and the last 200, so a longer cell in between can be cut sooner. So can the first column and the one at the right edge.
+  - Find (`/`) counts the matching cells, and `n` and `p` step through them. It also finds text in columns off screen and in the hidden part of a cut cell.
+  - `/view sales.csv:40` opens at the row that holds line 40 of the file and marks it `▶` in the left margin.
+  - `r` shows the plain file (only its last 93 KB if it is longer), and `r` again the table.
+  - The separator is found from the header row: a comma, a semicolon or a tab. A `.tsv` file always uses tabs.
+  - If a quote is never closed, the pane says on which line it opens and shows the plain text.
+  - It is read only: you can't edit, sort or filter. The first row is always taken as the header.
+  - A quote counts only at the very start of a cell, so a cell written with a space before its quote (`1, "a, b"`) is split at the comma inside.
+  - In a very large window with very many columns the cells can't be clicked; make the pane smaller to copy one.
+  - Of a file over 2 MB only the first 2 MB are read. The footer says so, and find looks only there.
+  - Outside the terminal the header scrolls away with the rows, and rows come 200 at a time with a button for more. Only the first few hundred rows can be drawn there (about 570 with 5 columns, 290 with 10); the last line says so, and the terminal shows them all.
+  - Only the terminal has been tried live. VS Code, the desktop app and the phone app have not.
 - Markdown (`.md`, `.markdown`, `.txt`) is rendered; code and other text files are shown with syntax colours and line numbers (Claude Code's own highlighter). Front matter (`---` … `---` at the top) shows as a small box of its keys, and GitHub callouts (`> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`) as coloured boxes.
 - Headings are coloured by level (H1, H2 and H3 each in their own theme colour, H4 and below bold), so they read on light and dark themes. A `#` line inside a code fence stays code.
 - Images and other binary files (known by their name, or by a NUL byte near the start) show a short message instead of their bytes.
 - The pane refreshes about every 1.5 seconds when the file's modified time changes.
-- A dim footer gives the file's size, its number of characters, a rough token estimate (about four characters to a token, not a real tokenizer count) and its last-modified time, so you can see when it last changed. On macOS the date and time use your System Settings format (the mod runs `osascript` to ask for it); elsewhere they show as year-month-day.
+- A dim footer gives the file's size, its number of characters, a rough token estimate (about four characters to a token, not a real tokenizer count) and its last-modified time, so you can see when it last changed (a CSV table shows only the size and the time). On macOS the date and time use your System Settings format (the mod runs `osascript` to ask for it); elsewhere they show as year-month-day.
 - Tables that are too wide for the pane are redrawn as wrapped columns, or as a stacked list if even that does not fit.
 - Click a table cell to copy just that cell's text (a toast confirms it). Selecting with the mouse takes whole screen lines, so it would also take the neighbouring columns of a wrapped cell.
 - **Click to copy**: click a paragraph, a list item or a quote (a callout's text too) to copy it as plain text, Markdown marks taken off and links written as "label (url)"; a toast confirms it. A list item comes without its bullet or number, with its sub-items under it, indented. Code blocks, tables, headings and front matter keep their own buttons. The pane draws these blocks itself (bold, italic, `code`, underlined links, strikethrough, bullets by level, a dim `▎` bar for quotes). It is on by default: turn **Click to copy** off in the plugin's settings (the config menu) to get the Markdown drawing and the `⧉ text` buttons back. VS Code and the mobile apps keep the Markdown drawing and the buttons either way.
 - **Mermaid diagrams**: a ```` ```mermaid ```` fence in Markdown, in the history or in a reply is drawn as a diagram, with a row under it giving the kind and `◇ diagram` / `‹› code` / `⧉ copy`. Flowchart/graph, state, sequence, class, ER and xychart are drawn; a flowchart written left-to-right that is too wide is drawn top-down, and its row says "drawn top-down to fit". When a diagram can't be drawn, its code shows under a dim `Couldn't draw this diagram: <reason>` (a syntax error, the first line doesn't name a diagram kind, a kind not drawn yet such as pie or gantt, too wide for the pane (`f` gives it the whole window), over 20 KB, too big to draw, the pane is full, or drawn before (a file with more diagrams than the cache holds: opening the file again draws it)). Past what the pane can hold, diagrams show as plain code. A file with many diagrams fills them in one at a time (`drawing…`). `.mmd` and `.mermaid` files open as a diagram; `r` (or the `raw` chip) shows the code with line numbers, and `/view file.mmd:40` and find (`/`) open the code of that file only. An ER diagram of about 150 or more linked entities with attributes is "too big to draw" on purpose, so every draw stays under about half a second; most other very large ER and class diagrams reach the 20 KB limit first. It all runs offline: nothing is installed or sent anywhere.
 - Bookmarks: the star at the top right of the pane (or `b`) adds or removes the current file; filled means bookmarked. Hover the bookmark icon at the top left to see the list (the entry under the pointer goes bold); click one to open it. A click on the icon (or `l`) keeps the list open. Bookmarks are kept across sessions; `/view --bookmark` toggles the current file too.
-- Keys, while the pane has the keyboard (click an empty part of it; Esc goes back to the prompt): `f` full window, `o` outline, `/` find, `n`/`p` next/previous match, `.` next file in the folder, `,` previous, `-` up to the folder, `h` hidden files in a tree, `b` bookmark, `l` bookmark list, `1`-`9` open a bookmark, `q` close, `?` show the keys. The arrows, PageUp/PageDown and Home/End scroll; Tab walks the table cells (and, with Click to copy on, the paragraphs, list items and quotes) and Enter copies the one it is on. Letters typed at the prompt stay in the prompt.
+- Keys, while the pane has the keyboard (click an empty part of it; Esc goes back to the prompt): `f` full window, `o` outline, `/` find, `n`/`p` next/previous match, `.` next file in the folder, `,` previous, `-` up to the folder, `h` hidden files in a tree, `<` and `>` move the columns of a CSV table, `b` bookmark, `l` bookmark list, `1`-`9` open a bookmark, `q` close, `?` show the keys. The arrows, PageUp/PageDown and Home/End scroll; Tab walks the table cells (and, with Click to copy on, the paragraphs, list items and quotes) and Enter copies the one it is on. Letters typed at the prompt stay in the prompt.
 - `/view --close` closes the pane; `/view` with no path reopens the last file.
 - Paths under your home folder are shown from `~` (copying one still copies it whole).
 - Paths may be relative to the session's folder, start with `~`, be written as an `@path` mention, or be quoted (`/view "My Notes/plan.md"`) when they hold spaces.
@@ -124,7 +140,7 @@ claude plugin install file-viewer --marketplace cam4phor/cat-is-cooked
 
 - The pane docks beside the chat in Claude Code's fullscreen layout, in a terminal at least **110 columns** wide. In the classic layout it shows inline above the prompt, and `/view` tells you to run `/tui fullscreen` (Claude Code relaunches in the fullscreen layout and keeps the conversation; `/tui default` switches back). In a narrower terminal `/view` says to widen it.
 - If nothing appears, another pane (for example the diff viewer) may be in the same spot. Close it.
-- A file longer than about 93 KB shows its last 93 KB (whole lines), with a note saying so, so a growing log stays readable. Files of any size open.
+- A file longer than about 93 KB shows its last 93 KB (whole lines), with a note saying so, so a growing log stays readable. Files of any size open. A CSV or TSV table is the exception: it shows the first 2 MB.
 
 ## Develop
 

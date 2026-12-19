@@ -2,6 +2,21 @@
 
 What each version of `file-viewer` added. After an update, the first session shows a one-line note of what is new; `/view --help` lists everything.
 
+## 0.13.0 (2026-12-13)
+- `.csv` and `.tsv` files open as a table, where they used to open as plain text. Scroll the rows with the wheel, the arrows, PageUp/PageDown and Home/End: the header stays put, and the footer says which rows you see and how many there are. `r` shows the plain file.
+- `<` and `>` move the columns by one while the first column stays put. `‹ cols 2–5 of 11 ›` shows when the columns don't all fit, and its arrows can be clicked.
+- Cells are cut at 32 columns on screen. A cut cell ends in `…`, and a click on it copies all of its text. Line breaks in a cell show as `⏎`, and numbers align right.
+- Column widths come from the header, the first 200 rows and the last 200, so a longer cell in between can be cut sooner than at 32. So can the first column and the one at the right edge.
+- The separator is found from the header row: a comma, a semicolon or a tab (always a tab in a `.tsv` file). A column the header doesn't name is called `(col 4)`, after its place.
+- If a quote is never closed, the pane says on which line it opens and shows the plain text.
+- `/` counts the matching cells, and `n` and `p` step through them, also in columns off screen and in the hidden part of a cut cell.
+- `/view sales.csv:40` opens at the row that holds line 40 of the file and marks it `▶` in the left margin.
+- It is read only: you can't edit, sort or filter. The first row is always taken as the header.
+- A quote counts only at the very start of a cell, so a cell written with a space before its quote (`1, "a, b"`) is split at the comma inside.
+- In a very large window with very many columns the cells can't be clicked; make the pane smaller to copy one.
+- Of a file over 2 MB only the first 2 MB are read, and the footer says so. A line past that part opens the last row that was read, with a toast.
+- Outside the terminal the header scrolls away with the rows, and rows come 200 at a time with a button for more. Only the first few hundred rows can be drawn there (about 570 with 5 columns, 290 with 10); the last line says so, and the terminal shows them all. Only the terminal has been tried live: VS Code, the desktop app and the phone app have not.
+
 ## 0.12.0 (2026-12-13)
 - `/view <folder>` (or `/view .`) shows a folder as a tree you can browse. Click a row, or move between rows with Tab and press Enter: a folder opens or closes, a file opens in the pane. Folders come first, then files, in natural order (`file2` before `file10`). Clicking a row gives the pane the keyboard, so the keys work straight away; Esc goes back to the prompt.
 - It is for browsing only: you can't create, rename, move or delete anything from it.
