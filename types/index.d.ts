@@ -1,4 +1,8 @@
-export type Viewed = { path: string; mtimeMs: number }
+// kind: 'dir' for a folder, shown as a tree; absent for a file or a page of the viewer's own.
+export type Viewed = { path: string; mtimeMs: number; kind?: 'dir' }
+// The folder trees, by root: what is expanded, how many more pages of entries each folder
+// shows, and the highlighted entry. Raw absolute paths; `last` is the root shown last.
+export type Trees = { showHidden: boolean; last: string; roots: Record<string, { open: string[]; more: Record<string, number>; at: string }> }
 // rawFor: the diagram file a line jump or find shows as code, that file only ('' for none).
 export type Overlays = { list: boolean; help: boolean; raw: boolean; outline: boolean; rawFor: string }
 export type Touched = { path: string; isWrite: boolean }
@@ -31,6 +35,8 @@ declare module 'claude-code' {
       goto: Shaped<Goto>
       instructions: Shaped<Instruction[]>
       histTick: Shaped<number>
+      trees: Shaped<Trees>
+      treeTick: Shaped<number>
     }
   }
 }

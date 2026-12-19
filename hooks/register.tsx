@@ -1,13 +1,14 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren, RenderSurface } from 'claude-code'
 
-import type { Viewed, Touched, Finder, Seen, ReplyAt, Goto, Instruction } from '../types'
+import type { Viewed, Touched, Finder, Seen, ReplyAt, Goto, Instruction, Trees } from '../types'
 import { SESSIONS, isSessionId, metaFrom, sessionRows, sessionsBanner, DEFAULT_PERIOD, type SessionMeta } from './sessions'
 import { CACHE_CHARS, drawMermaid, isCached, setCacheLimit, kindOf, mermaidKey, isMermaidPath, type Drawn } from './mermaid'
+import { buildTree, firstMatch, isUnder, joinPath, moreText, nameOnDisk, parentOf, prepare, reachable, REFUSED, sizeText, SLOW, stepFile, treeIndent, type Entry, type Listing, type Row, type TreeState } from './tree'
 import { parseLines, walkBack, historyMarkdown, compactHeading, dayOf, hhmm, type Turn, type Lineage } from './transcript'
 
 const PANE = 'file-viewer'
-const viewed = atom({ plugin: 'file-viewer', key: 'viewed' } as const, { path: '', mtimeMs: 0 }, {
+const viewed = atom({ plugin: 'file-viewer', key: 'viewed' } as const, { path: '', mtimeMs: 0 } as Viewed, {
   shape: 'viewed-1',
 })
 
@@ -28,6 +29,27 @@ export const clean = (text: string) => text
   .replace(/\u001b[@-Z\\-_]?/g, '')
   .replace(/\r\n?/g, '\n')
   .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '\ufffd')
+
+// Cleaned text on one line: `clean` keeps line breaks and tabs, which a file name can hold.
+const oneLine = (text: string) => text.replace(/[\n\t\u2028\u2029]/g, ' ')
+
+// The columns a character takes in a terminal, about: none for a combining mark, two for
+// East Asian text and pictures.
+const cellsOf = (ch: string) =>
+  /^[\p{M}\u200b-\u200d]/u.test(ch) ? 0
+  : /^[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6\u{1f000}-\u{3fffd}]/u.test(ch) ? 2 : 1
+
+// A name cut at the end to `width` columns (and characters, which a drawing is limited in).
+export const cutCells = (text: string, width: number): string => {
+  let cells = 0, end = 0, kept = 0
+  for (const ch of text) {
+    cells += cellsOf(ch)
+    end += ch.length
+    if (cells > width || end > width) return `${text.slice(0, kept)}…`
+    if (cells < width && end < width) kept = end
+  }
+  return text
+}
 
 // A path under the home folder written from "~", for showing: shorter, and a screenshot
 // or a stream doesn't carry the user's name. Copying a path still copies it whole.
@@ -824,14 +846,21 @@ const trail = atom({ plugin: 'file-viewer', key: 'trail' } as const, { back: [] 
 })
 const TRAIL_LENGTH = 50
 
+// The folder trees. Their state lasts the session; what the folders hold is only in `listings`.
+const trees = atom({ plugin: 'file-viewer', key: 'trees' } as const, { showHidden: false, last: '', roots: {} } as Trees, { shape: 'trees-1' })
+const TREES_KEPT = 20
+const NEW_TREE: TreeState = { open: [], more: {}, at: '' }
+// Bumped when a folder's listing lands, so the tree draws again.
+const treeTick = atom({ plugin: 'file-viewer', key: 'treeTick' } as const, 0, { shape: 'treeTick-1' })
+
 // A path cut from the left to `width`, so the file name stays.
 export const cutLeft = (text: string, width: number) =>
   text.length <= width ? text : `…${text.slice(text.length - width + 1)}`
 
 // This build's version (bump it with .claude-plugin/plugin.json's; checked at release), and
 // the one-line note the first session after an update shows.
-export const VERSION = '0.11.0'
-export const WHATS_NEW = 'Mermaid diagrams draw in the pane (◇ diagram / ‹› code), in Markdown and .mmd files'
+export const VERSION = '0.12.0'
+export const WHATS_NEW = '/view a folder for its tree; . and , step through its files, - goes back up'
 const SEEN_VERSION_KEY = 'seenVersion'
 
 // Everything the viewer does, for /view --help: the pane's own list, without its emphasis.
@@ -839,6 +868,7 @@ const helpText = () => [
   `Version ${VERSION}. /view <path> shows a file beside the chat.`,
   '',
   '/view <path>[:line|#heading]  open a file (at a line or heading)',
+  '/view <folder>                browse a folder as a tree',
   '/view                         reopen the last file',
   '/view --reply                 Claude\'s latest reply in the pane',
   '/view --memory                the instruction files this session loaded',
@@ -855,6 +885,7 @@ const helpText = () => [
 ].join('\n')
 
 const KEYS = [
+  '- folders: `/view <folder>` shows a tree (click or Enter opens); **.** next file, **,** previous, **-** up to the tree, **h** hidden files, **/** filter by name',
   '- **❝** shows Claude\'s latest reply here (‹ › for earlier ones, ⧉ md copies it as Markdown); it also opens by itself when Claude asks you a question',
   '- a click on a paragraph, list item or quote copies it as plain text (code blocks, tables and headings keep their own buttons); turn **Click to copy** off in the plugin\'s settings and the **⧉ text** buttons come back (a section or a reply as plain text)',
   '- Mermaid: ◇ diagram / ‹› code under each diagram; .mmd files draw, r shows the code',
@@ -891,7 +922,7 @@ export const bookmarkLabels = (paths: string[], width: number): string[] =>
     while (depth < parts.length && paths.some(o => o !== p && tailOf(o, depth) === tailOf(p, depth))) depth++
     const name = parts[parts.length - 1] ?? p
     // Two folders up or more: the folder that tells them apart, then the name.
-    const label = depth <= 2 ? tailOf(p, depth) : `${parts[parts.length - depth]}/…/${name}`
+    const label = depth <= 2 ? tailOf(p, depth) || p : `${parts[parts.length - depth]}/…/${name}`
     return label.length <= width ? label : `…${label.slice(label.length - width + 1)}`
   })
 
@@ -933,62 +964,400 @@ async function markSeen($: EngineInterface, path: string, always: boolean): Prom
   }
 }
 
-// Point the pane at a file: undefined once shown, else why not.
-async function show($: EngineInterface, path: string): Promise<string | undefined> {
+// Each thing asked to be shown takes the next number, and only the newest lands: an older one
+// whose disk was slower must not replace it. `landing` ends when the one now landing has landed,
+// so that two never mix their updates.
+let requests = 0
+let landing: Promise<unknown> | undefined
+let landingFor = 0
+// How long a folder may take to list, and one thing may hold back the next.
+const LIST_MS = 5000
+
+// What `work` gives, or undefined once it has taken LIST_MS.
+const inTime = <T,>($: EngineInterface, work: Promise<T>): Promise<T | undefined> =>
+  Promise.race([work, $.clock.sleep(LIST_MS).then(() => undefined, () => work)])
+
+// How the pane is opened beside its title: asking for the keyboard, or filling the window
+// (an open that does not say so takes a full pane back to the side).
+type Seat = { focus?: true; placement?: 'full' }
+const openPane = ($: EngineInterface, path: string, seat: Seat = {}) => $.ui.open({ id: PANE, title: titleOf(path), ...seat })
+
+// Point the pane at a file or folder: undefined once shown (or once something newer was asked
+// for), else why not. `request`: its number, where the caller took one. `isListed`: a folder was
+// just listed for it, so a listing that failed is not tried again.
+async function show($: EngineInterface, path: string, request = ++requests, isListed = false): Promise<string | undefined> {
   let mtimeMs = 0
+  let isDir = false
   if (!isPage(path)) try {
     const st = await $.fs.stat(path)
-    if (st.kind !== 'file') return `Not a file: ${showPath(path)}`
+    if (st.kind !== 'file' && st.kind !== 'dir') return request === requests ? `Not a file: ${showPath(path)}` : undefined
     mtimeMs = st.mtimeMs
+    isDir = st.kind === 'dir'
   } catch {
-    return `File not found: ${showPath(path)}`
+    return request === requests ? `File not found: ${showPath(path)}` : undefined
   }
-  const { path: before } = await read($, viewed)
-  opened++
-  if (before && before !== path) {
-    await update($, trail, t => ({ back: [...t.back, before].slice(-TRAIL_LENGTH), forward: [] }))
-  }
-  await update($, viewed, (): Viewed => ({ path, mtimeMs }))
-  await update($, goto, (): Goto => ({ path: '', line: -1 }))
-  await scopeRaw($, path)
-  await markSeen($, path, false)
+  if (isDir && !isListed) forgetFailed(path)
+  await land($, request, path, mtimeMs, isDir, async (before, isMine) => {
+    await addToTrail($, before, path, isMine)
+    await forgetLine($, isMine)
+  })
   return undefined
 }
 
+// What a landing writes. A write can stall until the landing has lost its turn and go through
+// then, so each looks at `isMine` as it is made, not before.
+type IsMine = () => boolean
+async function addToTrail($: EngineInterface, before: string, path: string, isMine: IsMine): Promise<void> {
+  if (before && before !== path) await update($, trail, t => (isMine() ? { back: [...t.back, before].slice(-TRAIL_LENGTH), forward: [] } : t))
+}
+const forgetLine = ($: EngineInterface, isMine: IsMine) => update($, goto, (g): Goto => (isMine() ? { path: '', line: -1 } : g))
+
+// Put a file or folder on screen, unless something newer was asked for: what `show` and `step`
+// share once they know what it is. `moveTrail` gets the path on screen until now, and whether
+// the turn is still its own. Whether it landed.
+async function land($: EngineInterface, request: number, path: string, mtimeMs: number, isDir: boolean, moveTrail: (before: string, isMine: IsMine) => Promise<void>): Promise<boolean> {
+  const earlier = landing
+  // One whose state calls don't answer holds the next back for LIST_MS, then has lost its turn.
+  const isMine: IsMine = () => landingFor === request
+  const turn = (async () => {
+    if (earlier) await inTime($, earlier)
+    if (request !== requests) return false
+    landingFor = request
+    const before = await read($, viewed)
+    if (!isMine()) return false
+    opened++
+    await moveTrail(before.path, isMine)
+    // Find looks through a file's text, or filters one tree's names: only from file to file
+    // does it stay.
+    if (isMine() && (before.kind === 'dir' || isDir)) await update($, finder, (f): Finder => (isMine() ? { isOpen: false, query: '', at: 0 } : f))
+    if (isMine() && isDir) await editTree($, path, t => t, true, isMine)
+    await update($, viewed, (v): Viewed => (isMine() ? { path, mtimeMs, ...(isDir ? { kind: 'dir' as const } : {}) } : v))
+    if (!isMine()) return false
+    await scopeRaw($, path, isDir, isMine)
+    return true
+  })()
+  const ended = turn.then(() => {}, () => {}).then(() => { if (landing === ended) landing = undefined })
+  landing = ended
+  const isLanded = await turn
+  if (isLanded && !isDir) await markSeen($, path, false)
+  return isLanded
+}
+
+// Whether a path is what the pane shows: an opening may have been overtaken by a newer one.
+const isOnScreen = async ($: EngineInterface, path: string) => (await read($, viewed)).path === path
+
 // Code forced for another diagram file is not this one's. With find open, a diagram file
 // opens at its code, as if find had been opened there.
-async function scopeRaw($: EngineInterface, path: string): Promise<void> {
-  const rawFor = isMermaidPath(path) && !isPage(path) && (await read($, finder)).isOpen ? path : ''
-  await update($, overlays, o => (o.rawFor === rawFor ? o : { ...o, rawFor }))
+async function scopeRaw($: EngineInterface, path: string, isDir: boolean, isMine: IsMine): Promise<void> {
+  const rawFor = !isDir && isMermaidPath(path) && !isPage(path) && (await read($, finder)).isOpen ? path : ''
+  await update($, overlays, o => (!isMine() || o.rawFor === rawFor ? o : { ...o, rawFor }))
+}
+
+// The keys that move on from what is on screen ([ ] . , -) take turns, so each starts from
+// where the one before it led. Such a press takes its request number with `claim`, only once it
+// knows where it goes: one that leads nowhere stops no opening on its way. Once anything else
+// was asked for after the press, `isNewest` is false and `claim` gives undefined.
+// `number`: the newest request when the first of these was pressed, then the last one claimed.
+type Moves = { number: number; turn?: object; done?: Promise<void> }
+let moves: Moves = { number: -1 }
+type MoveTurn = { isNewest: () => boolean; claim: () => number | undefined }
+async function move($: EngineInterface, work: (turn: MoveTurn) => Promise<void>): Promise<void> {
+  const run: Moves = moves.number === requests ? moves : { number: requests }
+  moves = run
+  const earlier = run.done
+  const working = (async () => {
+    if (earlier) await inTime($, earlier)
+    const mine = run.turn = {}
+    const isNewest = () => run.turn === mine && run.number === requests
+    await work({ isNewest, claim: () => (isNewest() ? (run.number = ++requests) : undefined) })
+  })()
+  const done: Promise<void> = working.then(() => {}, () => {}).then(() => { if (run.done === done) run.done = undefined })
+  run.done = done
+  await working
 }
 
 // One step back or forward. A file that has gone since is dropped and the next one tried.
-async function step($: EngineInterface, way: 'back' | 'forward'): Promise<void> {
+// `fromTop` false (❝): no scroll is asked for, as in 0.11.0.
+export const step = ($: EngineInterface, way: 'back' | 'forward', seat: Seat = {}, fromTop = true): Promise<void> => move($, async ({ claim }) => {
   const other = way === 'back' ? 'forward' : 'back'
   const now = await read($, trail)
   const left = [...now[way]]
+  const gone = new Set<string>()
   const { path: current } = await read($, viewed)
   while (left.length > 0) {
     const target = left.pop()!
     if (target === current) continue
     let mtimeMs = 0
+    let isDir = false
     if (!isPage(target)) try {
       const st = await $.fs.stat(target)
-      if (st.kind !== 'file') continue
+      if (st.kind !== 'file' && st.kind !== 'dir') continue
       mtimeMs = st.mtimeMs
+      isDir = st.kind === 'dir'
     } catch {
+      gone.add(target)
       continue
     }
+    const request = claim()
+    if (request === undefined) return
     const kept = current ? [...now[other], current] : now[other]
-    await update($, trail, t => ({ ...t, [way]: left, [other]: kept }))
-    opened++
-    await update($, viewed, (): Viewed => ({ path: target, mtimeMs }))
-    await scopeRaw($, target)
-    await markSeen($, target, false)
-    await $.ui.open({ id: PANE, title: titleOf(target) })
+    if (isDir) forgetFailed(target)
+    const isLanded = await land($, request, target, mtimeMs, isDir, async (before, isMine) => {
+      // An opening that was on its way landed meanwhile: the trail is not the one read above.
+      if (before !== current) await addToTrail($, before, target, isMine)
+      else await update($, trail, t => (isMine() ? { ...t, [way]: left, [other]: kept } : t))
+    })
+    if (!isLanded || landingFor !== request) return
+    await openPane($, target, seat)
+    if (!fromTop || isPage(target)) return
+    if (!isDir) return toTop($, request)
+    const row = rowAt(target, (await read($, trees)).roots[target])
+    if (row) scrollTo($, { key: `t:${row}` }, 'center', request).catch(() => {})
+    else treeToTop($, request)
     return
   }
-  await update($, trail, t => ({ ...t, [way]: left }))
+  // Nowhere to go: what is gone leaves the trail.
+  if (gone.size > 0) await update($, trail, t => ({ ...t, [way]: t[way].filter(p => !gone.has(p)) }))
+})
+
+// The next file of the folder the file on screen is in, or the one before. The trail stays as it
+// is, so ← still leads to where the stepping started.
+export const stepInFolder = ($: EngineInterface, way: 1 | -1, seat: Seat = {}): Promise<void> => move($, async ({ isNewest, claim }) => {
+  const { path, kind } = await read($, viewed)
+  if (!path || kind === 'dir' || isPage(path)) return
+  const say = (text: string) => { if (isNewest()) $.ui.toast(text) }
+  const dir = parentOf(path)
+  const { status, entries } = await listFolder($, dir)
+  if (status !== 'ok') return say(status === 'slow' ? SLOW : REFUSED)
+  const { showHidden } = await read($, trees)
+  let name: string | undefined = nameOnDisk(entries, nameOf(path))
+  while ((name = stepFile(entries, name, way, { showHidden, skip: n => BINARY_EXT.test(n) })) !== undefined) {
+    const target = joinPath(dir, name)
+    const st = await inTime($, $.fs.stat(target).catch(() => null))
+    if (st === undefined) return say(`couldn't open ${titleOf(target)} (took too long)`)
+    // Gone since it was listed: the one after it.
+    if (st?.kind !== 'file') continue
+    const request = claim()
+    if (request === undefined) return
+    const isLanded = await land($, request, target, st.mtimeMs, false, async (before, isMine) => {
+      // An opening that was on its way landed meanwhile: ← leads back to it.
+      if (before !== path) await addToTrail($, before, target, isMine)
+      await forgetLine($, isMine)
+      const { last } = await read($, trees)
+      if (last && isUnder(target, last)) await editTree($, last, t => ({ ...t, at: target }), false, isMine)
+    })
+    if (!isLanded || landingFor !== request) return
+    await openPane($, target, seat)
+    toTop($, request)
+    return
+  }
+  say(way === 1 ? 'Last file in this folder' : 'First file in this folder')
+})
+
+// Up from a file to its tree: the one shown last when the file is in it, else its folder's.
+// Up from a tree to the folder above, with the tree open inside it as it was.
+export async function goUp($: EngineInterface, seat: Seat = {}): Promise<void> {
+  let from: { path: string; request: number } | undefined
+  await move($, async ({ isNewest, claim }) => {
+    const { path, kind } = await read($, viewed)
+    if (!path || isPage(path)) return
+    const say = (text: string) => { if (isNewest()) $.ui.toast(text) }
+    if (path === '/') return say('Already at the top')
+    const { last } = await read($, trees)
+    const root = kind !== 'dir' && last && isUnder(path, last) ? last : parentOf(path)
+    const isThere = await inTime($, $.fs.stat(root).then(st => st.kind === 'dir', () => false))
+    if (!isThere) return say(isThere === undefined ? SLOW : `Folder not found: ${showPath(root)}`)
+    const request = claim()
+    if (request === undefined) return
+    if (kind === 'dir') {
+      const { open, more } = (await read($, trees)).roots[path] ?? NEW_TREE
+      await editTree($, root, t => ({ ...t, open: [...new Set([...t.open, path, ...open])], more: { ...t.more, ...more } }), false, () => request === requests)
+    }
+    const failed = await showFolder($, root, path, request)
+    if (failed) $.ui.toast(failed)
+    // Not shown, or something else was opened while its folders were listed.
+    if (landingFor !== request) return
+    await openPane($, root, seat)
+    // The row as the tree has it: the folder may spell the name otherwise.
+    from = { path: (await read($, trees)).roots[root]?.at ?? path, request }
+  })
+  // After its turn, so that a scroll that has to wait holds up no press.
+  if (from) await scrollTo($, { key: `t:${from.path}` }, 'center', from.request)
+}
+
+// What the folders hold, as last listed, oldest first. A drawing only reads it: listing
+// happens outside one, and each listing that lands asks for another drawing.
+type Held = Listing & { call: number }
+const listings = new Map<string, Held>()
+const LISTINGS_KEPT = 500
+// Links looked up, and folders looked at or listed, at a time.
+const AT_ONCE = 32
+// The listings under way, so two askers share one; `listCalls` tells an older answer from a newer.
+const listingNow = new Map<string, Promise<Listing>>()
+let listCalls = 0
+// When a drawing asked the clock for a folder's listing. As with a diagram's tick, one older
+// than TICK_STALE_MS that has not started is taken as lost: the next drawing asks again, or
+// the timer lists it, since nothing may draw an idle pane.
+const askedAt = new Map<string, number>()
+
+// `fn` over the items, `width` of them at a time.
+async function inTurns<T>(items: T[], width: number, fn: (item: T) => Promise<void>): Promise<void> {
+  let next = 0
+  await Promise.all(Array.from({ length: Math.min(width, items.length) }, async () => {
+    while (next < items.length) await fn(items[next++]!)
+  }))
+}
+
+// A path's last name as it is on disk (`baseName` is for drawing).
+const nameOf = (path: string) => path.slice(path.lastIndexOf('/') + 1)
+
+// A listing that failed is let go, so opening the folder again tries again.
+const forgetFailed = (dir: string) => { if (listings.get(dir)?.status !== 'ok') listings.delete(dir) }
+
+// The root and the folders expanded in its tree: those every folder above is expanded too.
+const expandedIn = (root: string, state: TreeState | undefined): string[] => {
+  const open = new Set(state?.open)
+  const isDrawn = (dir: string): boolean => dir === root || (isUnder(dir, root) && open.has(dir) && isDrawn(parentOf(dir)))
+  return [root, ...[...open].filter(dir => dir !== root && isDrawn(dir))]
+}
+
+// The highlighted entry of a tree, where its row is drawn: not in a folder closed since.
+const rowAt = (root: string, state: TreeState | undefined): string | undefined =>
+  state && isUnder(state.at, root) && expandedIn(root, state).includes(parentOf(state.at)) ? state.at : undefined
+
+// Change one tree's state. It becomes the newest; the oldest past TREES_KEPT go.
+async function editTree($: EngineInterface, root: string, change: (state: TreeState) => TreeState, isShown = false, isMine: IsMine = () => true): Promise<void> {
+  await update($, trees, t => {
+    if (!isMine()) return t
+    const { [root]: was = NEW_TREE, ...others } = t.roots
+    const roots = Object.fromEntries([...Object.entries(others), [root, change(was)] as const].slice(-TREES_KEPT))
+    return { ...t, ...(isShown ? { last: root } : {}), roots }
+  })
+}
+
+// List a folder, whatever the cache holds: at most LIST_MS, links looked up within it. Never
+// throws: a folder that can't be listed says why in its status.
+export async function listFolder($: EngineInterface, dir: string): Promise<Listing> {
+  const running = listingNow.get(dir)
+  if (running) return running
+  const work = listOnce($, dir).finally(() => { listingNow.delete(dir) })
+  listingNow.set(dir, work)
+  return work
+}
+
+async function listOnce($: EngineInterface, dir: string): Promise<Listing> {
+  const call = ++listCalls
+  let mtimeMs = 0
+  let found: Entry[] | undefined
+  const listed = (async (): Promise<Listing> => {
+    try {
+      // Its time first: a change while it is being listed then shows as a newer time.
+      mtimeMs = (await $.fs.stat(dir)).mtimeMs
+      const entries = (await $.fs.list(dir)).map(({ name, kind, size, isLink }): Entry => ({ name, kind, size, isLink }))
+      found = entries
+      await inTurns(entries.filter(e => e.isLink), AT_ONCE, async e => {
+        const st = await $.fs.stat(joinPath(dir, e.name), { resolve: true }).catch(() => undefined)
+        // A link that leads nowhere answers `other`, as one to a device does, but has no real path.
+        e.kind = !st || (st.kind === 'other' && st.realPath === undefined) ? 'broken' : st.kind
+        e.size = st?.kind === 'file' ? st.size : 0
+      })
+      return { status: 'ok', entries, mtimeMs }
+    } catch {
+      return { status: 'refused', entries: [], mtimeMs }
+    }
+  })()
+  const answer = await inTime($, listed)
+  if (answer) return keepListing($, dir, call, answer)
+  // Too long. An answer that comes later still lands; until then, what there is: the entries
+  // without what some link leads to, or the rows from before, or that it took too long.
+  void listed.then(late => keepListing($, dir, call, late))
+  const before = listings.get(dir)
+  return keepListing($, dir, call, found ? { status: 'ok', entries: found.map(e => ({ ...e })), mtimeMs }
+    : before?.status === 'ok' ? { ...before, mtimeMs: mtimeMs || before.mtimeMs }
+    : { status: 'slow', entries: [], mtimeMs })
+}
+
+// Put a listing in the cache and draw again, unless a newer one is there already.
+async function keepListing($: EngineInterface, dir: string, call: number, listing: Listing): Promise<Listing> {
+  const held = listings.get(dir)
+  if (held && held.call > call && held.status !== 'slow') return held
+  // Sorted here, once: a drawing then costs about the rows it draws, not the folder's size.
+  prepare(listing.entries)
+  listings.delete(dir)
+  listings.set(dir, { ...listing, call })
+  try {
+    if (listings.size > LISTINGS_KEPT) {
+      const { path } = await read($, viewed)
+      const onScreen = new Set(expandedIn(path, (await read($, trees)).roots[path]))
+      for (const old of [...listings.keys()]) {
+        if (listings.size <= LISTINGS_KEPT) break
+        if (old !== dir && !onScreen.has(old)) listings.delete(old)
+      }
+    }
+    await update($, treeTick, n => n + 1)
+  } catch { /* the session is going: nothing to draw */ }
+  return listing
+}
+
+// Whether nobody is getting this folder's listing: none under way, none asked for lately.
+const isUnasked = (dir: string) => !listingNow.has(dir) && Date.now() - (askedAt.get(dir) ?? 0) > TICK_STALE_MS
+
+// From a drawing: have these folders listed right after it, each asked for once until it lands.
+function askListings($: EngineInterface, dirs: string[]): void {
+  const wanted = dirs.filter(isUnasked)
+  if (wanted.length === 0) return
+  for (const dir of wanted) askedAt.set(dir, Date.now())
+  $.clock.after(0, () => {
+    void inTurns(wanted, AT_ONCE, async dir => {
+      askedAt.delete(dir)
+      if (!listings.has(dir)) await listFolder($, dir)
+    })
+  })
+}
+
+// List again the folders on screen whose modified time changed, and any whose first listing was
+// asked for and lost. One whose last look has not come back is not looked at again.
+const lookingAt = new Set<string>()
+async function refreshTree($: EngineInterface, root: string): Promise<void> {
+  const dirs = expandedIn(root, (await read($, trees)).roots[root])
+    .filter(dir => (listings.has(dir) ? !lookingAt.has(dir) : isUnasked(dir)))
+  for (const dir of dirs) if (listings.has(dir)) lookingAt.add(dir)
+  await inTurns(dirs, AT_ONCE, async dir => {
+    if (!listings.has(dir)) {
+      lookingAt.delete(dir)
+      askedAt.delete(dir)
+      await listFolder($, dir)
+      return
+    }
+    const mtimeMs = await $.fs.stat(dir).then(st => st.mtimeMs, () => undefined)
+    lookingAt.delete(dir)
+    const held = listings.get(dir)
+    // Gone: listed once more, to say so.
+    if (held && (mtimeMs === undefined ? held.status === 'ok' : mtimeMs !== held.mtimeMs)) await listFolder($, dir)
+  })
+}
+
+// Show a folder's tree, with `at` (a path under it) highlighted and the folders above `at`
+// expanded. Those folders are listed first, so its row is there to scroll to. Undefined when
+// shown, or when the person opened something else meanwhile; else why not. `request`: its number,
+// where the caller took one.
+export async function showFolder($: EngineInterface, root: string, at?: string, request = ++requests): Promise<string | undefined> {
+  const above: string[] = []
+  if (at !== undefined && isUnder(at, root)) for (let p = parentOf(at); p !== root; p = parentOf(p)) above.unshift(p)
+  if (at !== undefined) await editTree($, root, t => ({ ...t, at, open: [...new Set([...t.open, ...above])] }), false, () => request === requests)
+  const steps = [root, ...above, ...(at !== undefined && isUnder(at, root) ? [at] : [])]
+  const needed = [root, ...above].filter((dir, k) => {
+    const held = listings.get(dir)
+    const next = steps[k + 1]
+    // A cached listing without the next step down is from before that was made.
+    return held?.status !== 'ok' || (next !== undefined && !held.entries.some(e => e.name === nameOf(next)))
+  })
+  await Promise.all(needed.map(dir => listFolder($, dir)))
+  if (at !== undefined && isUnder(at, root)) {
+    const row = joinPath(parentOf(at), nameOnDisk(listings.get(parentOf(at))?.entries ?? [], nameOf(at)))
+    if (row !== at) await editTree($, root, t => ({ ...t, at: row }), false, () => request === requests)
+  }
+  return request === requests ? show($, root, request, true) : undefined
 }
 
 // The store is one file that every session shares, so it is the truth; `$.state` is only
@@ -1077,16 +1446,26 @@ const titleOf = (path: string) => (path === REPLY ? "Claude's reply" : path === 
   : path === HISTORY ? 'This session'
   : path === SESSIONS ? 'Sessions'
   : path.startsWith(SESSION_PREFIX) ? clean(readers.get(path)?.title ?? path.slice(SESSION_PREFIX.length))
+  : path === homeDir ? '~'
   : baseName(path))
 
-// Bring an element of the pane into view. It may only appear with the redraw an update
-// just asked for, so a refusal is tried again a few times.
-async function scrollTo($: EngineInterface, key: string, block: 'start' | 'center'): Promise<void> {
-  for (let tries = 0; tries < 8; tries++) {
-    const moved = await $.ui.scroll({ to: { key }, in: PANE, block }).catch(() => ({ deny: 'failed' }))
+// Bring an element of the pane, or its top, into view. It may only appear with the redraw an
+// update just asked for, so a refusal is tried again a few times. `request`: the landing this is
+// for; once another has started, that page's scroll is not this one's to move.
+async function scrollTo($: EngineInterface, to: 'start' | { key: string }, block: 'start' | 'center', request = landingFor): Promise<void> {
+  for (let tries = 0; tries < 8 && landingFor === request; tries++) {
+    const moved = await $.ui.scroll({ to, in: PANE, block }).catch(() => ({ deny: 'failed' }))
     if (!('deny' in moved) || moved.deny === undefined) return
     await $.clock.sleep(80).catch(() => undefined)
   }
+}
+// The pane keeps its scroll position from one file to the next: a file just opened starts at
+// its top. Not waited for, so that the next press is not held up.
+const toTop = ($: EngineInterface, request: number): void => { scrollTo($, 'start', 'start', request).catch(() => {}) }
+// So does a tree with no row to show. Asked for once: a pane always has a top, unlike a row
+// still to be drawn, so a refusal means the person has scrolled since, or sees no pane.
+const treeToTop = ($: EngineInterface, request: number): void => {
+  if (landingFor === request) $.ui.scroll({ to: 'start', in: PANE, block: 'start' }).catch(() => {})
 }
 
 // The replies, read once per finished turn.
@@ -1110,12 +1489,22 @@ async function openReply($: EngineInterface, uuid: string, focus = false): Promi
 }
 
 // Open a file at a line or heading: the line is marked and brought into view.
-// `isOpening` false where the caller opens the pane itself.
-async function openAt($: EngineInterface, path: string, where: { line?: number; anchor?: string }, isOpening = true): Promise<string | undefined> {
+// `seat` false where the caller opens the pane itself. `fromTop`: without a line or heading, a
+// file is scrolled to its top.
+export async function openAt($: EngineInterface, path: string, where: { line?: number; anchor?: string }, seat: Seat | false = {}, fromTop = false): Promise<string | undefined> {
   await update($, overlays, o => ({ ...o, list: false }))
-  const failed = await show($, path)
+  const request = ++requests
+  const failed = await show($, path, request)
   if (failed) return failed
-  if (isOpening) await $.ui.open({ id: PANE, title: titleOf(path) })
+  // Overtaken by a newer opening, which has the pane now.
+  if (!(await isOnScreen($, path))) return undefined
+  if (seat) await openPane($, path, seat)
+  // A folder has no lines or headings to land on: its tree starts at its top.
+  if ((await read($, viewed)).kind === 'dir') {
+    treeToTop($, request)
+    return undefined
+  }
+  if (fromTop && where.line === undefined && !where.anchor) toTop($, request)
   const bodyOf = () => (isHistoryPage(path) ? Promise.resolve(pageBody(path)) : readBody($, path).then(r => r.body, () => ''))
   let line = where.line !== undefined ? where.line - 1 : undefined
   if (line === undefined && where.anchor) {
@@ -1129,7 +1518,7 @@ async function openAt($: EngineInterface, path: string, where: { line?: number; 
   const { raw } = await read($, overlays)
   const body = await bodyOf()
   const formatted = (isPage(path) || isMarkdownPath(path)) && !raw
-  await scrollTo($, `${formatted ? 'b' : 'r'}${blockIndex(formatted ? segments(body) : undefined, line)}`, 'center')
+  await scrollTo($, { key: `${formatted ? 'b' : 'r'}${blockIndex(formatted ? segments(body) : undefined, line)}` }, 'center', request)
   return undefined
 }
 
@@ -1571,8 +1960,8 @@ const groupLabels = (paths: string[]): string[] => {
   })
 }
 
-async function openInPane($: EngineInterface, path: string, where: { line?: number; anchor?: string } = {}): Promise<void> {
-  const failed = await openAt($, path, where)
+async function openInPane($: EngineInterface, path: string, where: { line?: number; anchor?: string } = {}, seat: Seat = {}, fromTop = false): Promise<void> {
+  const failed = await openAt($, path, where, seat, fromTop)
   if (failed) $.ui.toast(failed)
 }
 
@@ -1713,8 +2102,8 @@ export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'view',
-      description: 'Show a file in the side pane: /view path/to/file.md (relative, ~ or absolute)',
-      argumentHint: '<path>[:line|#heading] | --help | --reply | --history | --sessions | --memory | --full | --follow | --questions | --bookmark | --close',
+      description: 'Show a file or a folder in the side pane: /view path/to/file.md or /view . (relative, ~ or absolute)',
+      argumentHint: '<path|folder>[:line|#heading] | --help | --reply | --history | --sessions | --memory | --full | --follow | --questions | --bookmark | --close',
     })
     // Once per new version: a line on what it added (or, on a first install, how to start).
     if (e.isInteractive) {
@@ -1733,10 +2122,15 @@ export const register: Register = (on, options) => {
     homeDir = (await $.env.get('HOME').catch(() => undefined)) ?? undefined
     await loadBookmarks($)
     // Refresh the pane when the viewed file changes on disk.
+    let folderTicks = 0
     $.clock.every(1500, async () => {
       await loadBookmarks($)   // another session may have changed them
       const now = await read($, viewed)
       if (!now.path) return
+      // A tree: every second tick, its expanded folders. Only that lists; the look below
+      // at the root's own time redraws at most.
+      folderTicks = now.kind === 'dir' ? folderTicks + 1 : 0
+      if (folderTicks > 0 && folderTicks % 2 === 0) void refreshTree($, now.path).catch(() => {})
       if (isHistoryPage(now.path)) {
         const r = readers.get(now.path)
         const own = r?.files[0]
@@ -1828,10 +2222,17 @@ export const register: Register = (on, options) => {
     if (where.path !== path && !(await exists(path)) && (await exists(where.path))) path = where.path
     else { where.line = undefined; where.anchor = undefined }
     await loadBookmarks($)
-    const failed = await show($, path)
+    const request = ++requests
+    const failed = await show($, path, request)
     if (failed) return { text: failed }
+    if (!(await isOnScreen($, path))) return { text: `Something else was opened before ${showPath(path)} could be shown.` }
+    // A folder has no lines or headings.
+    const isFolder = (await read($, viewed)).kind === 'dir'
+    if (isFolder) { where.line = undefined; where.anchor = undefined }
     const opened = await $.ui.open({ id: PANE, title: titleOf(path) })
-    if (where.line !== undefined || where.anchor) {
+    // Its tree starts at its top. With no path typed it is the one on screen, and stays put.
+    if (isFolder && asked) treeToTop($, request)
+    if ((where.line !== undefined || where.anchor) && (await isOnScreen($, path))) {
       const missed = await openAt($, path, where, false)
       if (missed) return { text: missed }
     }
@@ -1844,7 +2245,8 @@ export const register: Register = (on, options) => {
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Markdown, Button, Input, Code } = $.ui.resolve(e)
-    const { path } = await read($, viewed)
+    const { path, kind } = await read($, viewed)
+    const isDir = kind === 'dir'
     if (!path) return <Text dimColor>Nothing to show. Type /view path/to/file</Text>
 
     const columns = (e.props as { bodyColumns?: number }).bodyColumns ?? e.viewport?.columns ?? 80
@@ -1860,37 +2262,39 @@ export const register: Register = (on, options) => {
     const isHistory = isHistoryPage(path)
     const reader = isHistory ? readers.get(path) : undefined
     if (isHistory) await read($, histTick)
-    const isMarkdown = isPage(path) || isMarkdownPath(path)
+    const isMarkdown = !isDir && (isPage(path) || isMarkdownPath(path))
     // Raw: the switch, or this diagram file opened at its code by a line jump or find.
     const isRaw = pinned.raw || pinned.rawFor === path
     const isFormatted = isMarkdown && !isRaw
     // A .mmd / .mermaid file is one diagram: it has the raw / formatted switch, but is not Markdown
     // (no outline, no cards, no change marks).
-    const isDiagramFile = !isPage(path) && isMermaidPath(path)
+    const isDiagramFile = !isDir && !isPage(path) && isMermaidPath(path)
     const showsDiagram = isDiagramFile && !isRaw
     // VS Code and the phone draw a Button card as its label alone, which would hide the text:
     // there prose stays Markdown, and the ⧉ text buttons stay.
     const isClickCopy = isClickToCopy && (e.surface === 'terminal' || e.surface === 'desktop')
-    const copyPath = (surface: RenderSurface) => copyText($, path, surface, `Copied the path: ${baseName(path)}`)
+    const copyPath = (surface: RenderSurface) => copyText($, path, surface, `Copied the path: ${isDir ? titleOf(path) : baseName(path)}`)
     const toggleRaw = () => update($, overlays, o => (o.raw || o.rawFor === path ? { ...o, raw: false, rawFor: '' } : { ...o, raw: true }))
     const toggleList = () => update($, overlays, o => ({ ...o, list: !o.list }))
     const toggleHelp = () => update($, overlays, o => ({ ...o, help: !o.help }))
     const toggleOutline = () => (isFormatted ? update($, overlays, o => ({ ...o, outline: !o.outline })) : undefined)
     const toggleMark = () => (isPage(path) ? undefined : toggleBookmark($, path))
-    const jump = (key: string, block: 'start' | 'center') => scrollTo($, key, block)
+    const jump = (key: string, block: 'start' | 'center') => scrollTo($, { key }, block)
+    const isFull = (e.props as { placement?: string }).placement === 'full'
+    // What the tree and the keys through it open stays in the seat the pane has.
+    const seat: Seat = isFull ? { placement: 'full' } : {}
     // ❝ shows Claude's latest reply, and from there goes back to the file before.
-    const toggleReply = () => (isReply ? step($, 'back') : openReply($, ''))
+    const toggleReply = () => (isReply ? step($, 'back', seat, false) : openReply($, ''))
     // A click on ⌕ leaves the keyboard with the prompt: ask for it, then put it in the field.
     const openFind = async () => {
       // Find marks lines, which a diagram has none of: show the code.
       if (isDiagramFile) await update($, overlays, o => ({ ...o, rawFor: path }))
       await update($, finder, f => ({ ...f, isOpen: true }))
-      await $.ui.open({ id: PANE, title: titleOf(path), focus: true }).catch(() => undefined)
+      await openPane($, path, { ...seat, focus: true }).catch(() => undefined)
       const moved = await $.ui.focus({ requestId: PANE, key: 'find-input' }).catch(() => ({ deny: 'failed' }))
       if ('deny' in moved && moved.deny !== undefined) $.ui.toast('Click the find field to type in it')
     }
     // f: the whole window for reading, and back. Esc leaves it too.
-    const isFull = (e.props as { placement?: string }).placement === 'full'
     const toggleFull = () => $.ui.open({ id: PANE, title: titleOf(path), ...(isFull ? {} : { placement: 'full' as const, focus: true as const }) })
     const toggleFind = () => (find.isOpen ? update($, finder, f => ({ ...f, isOpen: false })) : openFind())
     // Text for the prompt box, at the cursor, for the person to finish and send.
@@ -1914,8 +2318,8 @@ export const register: Register = (on, options) => {
     const replyText = replies[replyIndex]?.text ?? ''
     const toReply = (k: number) => { const r = replies[k]; return r ? update($, replyAt, () => ({ uuid: k === replies.length - 1 ? '' : r.uuid })) : undefined }
     const steps = await read($, trail)
-    const goBack = () => step($, 'back')
-    const goForward = () => step($, 'forward')
+    const goBack = () => step($, 'back', seat)
+    const goForward = () => step($, 'forward', seat)
     // The buttons have the first row to themselves; the path gets the whole of the second.
     const header = (
       <Box flexDirection="column">
@@ -1967,19 +2371,21 @@ export const register: Register = (on, options) => {
         </Box>
       ) : (
       <Box key="path" flexDirection="row" justifyContent="space-between" paddingX={1}>
-        <Button key="copy-path" plain dimColor label={cutLeft(showPath(path), columns - 26)} onPress={press => copyPath(press.surface)} />
-        <Box flexDirection="row" columnGap={2}>
-          <Button key="ask-file" plain dimColor label="@ ask" onPress={() => ask(`${path} `)} />
-          {(isMarkdown || isDiagramFile) && <Button key="raw" plain dimColor label={isRaw ? 'formatted' : 'raw'} onPress={toggleRaw} />}
-        </Box>
+        <Button key="copy-path" plain dimColor label={isDir ? cutLeft(oneLine(showPath(path)).replace(/\/?$/, '/'), columns - 4) : cutLeft(showPath(path), columns - 26)} onPress={press => copyPath(press.surface)} />
+        {!isDir && (
+          <Box flexDirection="row" columnGap={2}>
+            <Button key="ask-file" plain dimColor label="@ ask" onPress={() => ask(`${path} `)} />
+            {(isMarkdown || isDiagramFile) && <Button key="raw" plain dimColor label={isRaw ? 'formatted' : 'raw'} onPress={toggleRaw} />}
+          </Box>
+        )}
       </Box>
       )}
       </Box>
     )
-    const labels = bookmarkLabels(marks, 40).map((l, k) => (k < 9 ? l : `   ${l}`))
+    const labels = bookmarkLabels(marks, 40).map((l, k) => (marks[k] === homeDir ? '~' : l)).map((l, k) => (k < 9 ? l : `   ${l}`))
     // The list is drawn over the document, and only the cells it writes cover what is
     // under it: so every row is padded with spaces to one width, instead of Box padding.
-    const EMPTY = 'No bookmarks yet: ☆ or b adds this file.'
+    const EMPTY = `No bookmarks yet: ☆ or b adds this ${isDir ? 'folder' : 'file'}.`
     // Below the bookmarks, what Claude touched, the changed ones marked.
     const names = bookmarkLabels(touched.map(f => f.path), 38)
     const touchedLabels = touched.map((f, k) => `${f.isWrite ? '✎ ' : '  '}${names[k] ?? baseName(f.path)}`)
@@ -2019,12 +2425,148 @@ export const register: Register = (on, options) => {
       ? <Box borderStyle="round" borderDimColor paddingX={1} marginTop={1}><Markdown key="help-list" text={KEYS} /></Box>
       : null
 
+    // The bar for a file's text and for a tree's names. `arrows`: the buttons between matches.
+    const drawFind = (placeholder: string, count: string, submitLabel: string, onSubmit: (text: string) => void, arrows: RenderChildren = null) => find.isOpen ? (
+      <Box key="findbar" flexDirection="row" marginTop={1} paddingX={1}>
+        <Box flexGrow={1}>
+          <Input key="find-input" label="find" placeholder={placeholder} value={find.query}
+            autoFocus submitLabel={submitLabel}
+            onInput={v => { void update($, finder, f => ({ ...f, query: v, at: -1 })) }}
+            onSubmit={onSubmit} />
+        </Box>
+        <Text dimColor>{` ${count} `}</Text>
+        {arrows}
+        <Button key="find-close" plain dimColor label=" ✕ " onPress={toggleFind} />
+      </Box>
+    ) : null
+
+    // The keys, on hidden twins of the controls: a Button drawn with a hotkey shows it
+    // ("b: ☆"), which crowds the top row. These work on files and folders alike.
+    // `moveKeys` are all that a page with nothing to read has.
+    const moveKeys = [
+      <Button key="key-back" plain hotkey="[" label="back" onPress={goBack} />,
+      <Button key="key-forward" plain hotkey="]" label="forward" onPress={goForward} />,
+      !isPage(path) && <Button key="key-up" plain hotkey="-" label="up to the folder" onPress={() => goUp($, seat)} />,
+      !isPage(path) && !isDir && <Button key="key-next-file" plain hotkey="." label="next file" onPress={() => stepInFolder($, 1, seat)} />,
+      !isPage(path) && !isDir && <Button key="key-prev-file" plain hotkey="," label="previous file" onPress={() => stepInFolder($, -1, seat)} />,
+      <Button key="close" plain hotkey="q" label="close" onPress={() => $.ui.close({ id: PANE })} />,
+    ]
+    const sharedKeys = [
+      <Button key="key-bookmark" plain hotkey="b" label="bookmark" onPress={toggleMark} />,
+      <Button key="key-bookmarks" plain hotkey="l" label="bookmarks" onPress={toggleList} />,
+      <Button key="key-help" plain hotkey="?" label="keys" onPress={toggleHelp} />,
+      <Button key="key-copy-path" plain hotkey="c" label="copy path" onPress={press => copyPath(press.surface)} />,
+      <Button key="key-find" plain hotkey="/" label="find" onPress={openFind} />,
+      <Button key="key-full" plain hotkey="f" label="full window" onPress={toggleFull} />,
+      ...moveKeys,
+    ]
+
+    // A folder: its tree, drawn from the listings there are. What is missing is asked for
+    // and lands in a later drawing.
+    const treePage = async () => {
+      await read($, treeTick)
+      const { showHidden, roots } = await read($, trees)
+      const state = roots[path] ?? NEW_TREE
+      const width = Math.max(20, columns - 4)
+      // A folder not listed yet, or that can't be, says so: there is nothing to filter.
+      const query = find.isOpen && listings.get(path)?.status === 'ok' ? find.query : ''
+      const isFiltered = query.trim() !== ''
+      const treeFor = (query: string) => buildTree(path, state, listings, { showHidden, query, width })
+      const tree = treeFor(query)
+      askListings($, [...new Set(tree.rows.filter(r => r.type === 'note').map(r => r.path))].filter(dir => !listings.has(dir)))
+      const searched = reachable(path, state.open, listings, showHidden)
+      const changeTree = (change: (state: TreeState) => TreeState) => editTree($, path, change)
+      // A click leaves the keyboard with the prompt: ask for it, so that the keys work next.
+      // `key`: the row to put the ring on.
+      const takeKeys = async (key?: string) => {
+        if (!(await isOnScreen($, path))) return
+        await openPane($, path, { ...seat, focus: true }).catch(() => undefined)
+        if (key) await $.ui.focus({ requestId: PANE, key }).catch(() => undefined)
+      }
+      const toggle = async (dir: string) => {
+        forgetFailed(dir)
+        // The filter opens and closes the folders it looks through by itself. A click on
+        // another one has it looked through too.
+        if (isFiltered) {
+          if (!searched.has(dir)) {
+            await changeTree(t => ({ ...t, open: [...new Set([...t.open, dir])] }))
+            if (!listings.has(dir)) void listFolder($, dir)
+          }
+        } else await changeTree(t => ({ ...t, open: t.open.includes(dir) ? t.open.filter(p => p !== dir) : [...t.open, dir] }))
+        await takeKeys(`t:${dir}`)
+      }
+      const openFile = async (file: string) => {
+        await changeTree(t => ({ ...t, at: file }))
+        await openInPane($, file, {}, { ...seat, focus: true }, true)
+        // It could not be opened: the tree is still here.
+        await takeKeys()
+      }
+      const openMatch = (text: string) => {
+        const file = firstMatch(treeFor(text), text)
+        // Enter empties the field on screen: with no file to open, the filter goes with it.
+        const done = file ? openFile(file) : update($, finder, f => ({ ...f, query: '', at: -1 }))
+        Promise.resolve(done).catch(() => {})
+      }
+      const touchedPaths = new Set(touched.map(f => f.path))
+      // No keys on the Boxes: theirs count towards the drawing's characters (a Button's do not).
+      const drawRow = (row: Row) => {
+        const indent = ' '.repeat(treeIndent(row.depth, width))
+        if (row.type === 'note') return <Text dimColor wrap="truncate-end">{indent + row.text}</Text>
+        if (row.type === 'more') {
+          // The ring stays off this button: it moves 300 rows down, and the page would follow.
+          const addPage = async () => {
+            await changeTree(t => ({ ...t, more: { ...t.more, [row.path]: (t.more[row.path] ?? 0) + 1 } }))
+            await takeKeys()
+          }
+          return <Button key={`more:${row.path}`} plain dimColor label={indent + moreText(row.left)} onPress={addPage} />
+        }
+        const tail = row.type === 'dead' ? (row.why ? ` ${row.why}` : '')
+          : row.type === 'file' ? sizeText(row.size)
+          : row.count === undefined ? '' : ` ${row.count}`
+        const mark = row.type === 'dir' ? (row.isOpen ? '▾ ' : '▸ ') : touchedPaths.has(row.path) ? '✎ ' : '  '
+        const end = `${row.type === 'dir' ? '/' : ''}${row.type !== 'dead' && row.isLink ? ' ↪' : ''}`
+        const name = cutCells(oneLine(clean(row.name)), Math.max(4, width - indent.length - mark.length - end.length - tail.length))
+        const label = indent + mark + name + end
+        if (row.type === 'dead') return <Text dimColor wrap="truncate-end">{label + tail}</Text>
+        const press = () => (row.type === 'dir' ? toggle(row.path) : openFile(row.path))
+        return (
+          <Box flexDirection="row" justifyContent="space-between">
+            {row.path === state.at
+              // The one row drawn twice, as its label and in bold: VS Code and the phone draw the label.
+              ? <Button key={`t:${row.path}`} plain label={label} onPress={press}><Text bold>{label}</Text></Button>
+              : <Button key={`t:${row.path}`} plain label={label} onPress={press} />}
+            {tail && <Text dimColor>{tail}</Text>}
+          </Box>
+        )
+      }
+      return (
+        <Box flexDirection="column">
+          {header}
+          {help}
+          {drawFind('name in this folder', `searching ${searched.size} listed folders`, 'open', openMatch)}
+          <Box key="doc" overflowY="scroll" flexDirection="column" flexGrow={1} paddingX={1} marginTop={1}>
+            {isFiltered && tree.rows.length === 0 ? <Text dimColor>no names match</Text> : tree.rows.map(drawRow)}
+          </Box>
+          <Box key="footer" flexDirection="column">
+            <Text dimColor>{`${tree.folders} folders · ${tree.files} files shown${isFiltered ? '' : ` · ${tree.hidden} hidden`}`}</Text>
+          </Box>
+          <Box display="none">
+            {sharedKeys}
+            <Button key="key-hidden" plain hotkey="h" label="hidden entries" onPress={() => update($, trees, t => ({ ...t, showHidden: !t.showHidden }))} />
+          </Box>
+          {list}
+        </Box>
+      )
+    }
+    if (isDir) return treePage()
+
     const binary = <Text dimColor>{showPath(path)}: a binary file (an image, archive or the like); the pane shows text only.</Text>
     const bare = (content: RenderChildren) => (
       <Box flexDirection="column">
         {header}
         {help}
         <Box key="doc" overflowY="scroll" flexDirection="column" flexGrow={1} paddingX={1} marginTop={1}>{content}</Box>
+        {!isPage(path) && <Box display="none">{moveKeys}</Box>}
         {list}
       </Box>
     )
@@ -2105,20 +2647,10 @@ export const register: Register = (on, options) => {
     // How far back a history page has read, since find sees only that.
     const loadedBack = reader?.loadedAt
       ? `loaded back to ${dayOf(new Date(reader.loadedAt))} ${hhmm(new Date(reader.loadedAt))}` : ''
-    const findBar = find.isOpen ? (
-      <Box key="findbar" flexDirection="row" marginTop={1} paddingX={1}>
-        <Box flexGrow={1}>
-          <Input key="find-input" label="find" placeholder="text in this file" value={find.query}
-            autoFocus submitLabel="next"
-            onInput={v => { void update($, finder, f => ({ ...f, query: v, at: -1 })) }}
-            onSubmit={() => { void moveFind(1) }} />
-        </Box>
-        <Text dimColor>{` ${[count, loadedBack].filter(Boolean).join(' · ')} `}</Text>
-        <Button key="find-prev" plain label=" ↑ " onPress={() => moveFind(-1)} />
-        <Button key="find-next" plain label=" ↓ " onPress={() => moveFind(1)} />
-        <Button key="find-close" plain dimColor label=" ✕ " onPress={toggleFind} />
-      </Box>
-    ) : null
+    const findBar = drawFind('text in this file', [count, loadedBack].filter(Boolean).join(' · '), 'next', () => { void moveFind(1) }, [
+      <Button key="find-prev" plain label=" ↑ " onPress={() => moveFind(-1)} />,
+      <Button key="find-next" plain label=" ↓ " onPress={() => moveFind(1)} />,
+    ])
     const hitMark = (line: number) => {
       const [before, match, after] = around(lineAt(lines, line), find.query, columns - 22)
       return (
@@ -2129,23 +2661,14 @@ export const register: Register = (on, options) => {
       )
     }
 
-    // The keys, on hidden twins of the controls: a Button drawn with a hotkey shows it
-    // ("b: ☆"), which crowds the top row.
+    // The keys only a file or a page of text has.
     const keyOnly = (
       <Box display="none">
-        <Button key="key-bookmark" plain hotkey="b" label="bookmark" onPress={toggleMark} />
-        <Button key="key-bookmarks" plain hotkey="l" label="bookmarks" onPress={toggleList} />
-        <Button key="key-help" plain hotkey="?" label="keys" onPress={toggleHelp} />
-        <Button key="key-copy-path" plain hotkey="c" label="copy path" onPress={press => copyPath(press.surface)} />
+        {sharedKeys}
         <Button key="key-raw" plain hotkey="r" label="raw" onPress={toggleRaw} />
-        <Button key="key-back" plain hotkey="[" label="back" onPress={goBack} />
-        <Button key="key-forward" plain hotkey="]" label="forward" onPress={goForward} />
         <Button key="key-outline" plain hotkey="o" label="outline" onPress={toggleOutline} />
-        <Button key="key-find" plain hotkey="/" label="find" onPress={openFind} />
         <Button key="key-find-next" plain hotkey="n" label="next match" onPress={() => moveFind(1)} />
         <Button key="key-find-prev" plain hotkey="p" label="previous match" onPress={() => moveFind(-1)} />
-        <Button key="key-full" plain hotkey="f" label="full window" onPress={toggleFull} />
-        <Button key="close" plain hotkey="q" label="close" onPress={() => $.ui.close({ id: PANE })} />
       </Box>
     )
 
@@ -2648,7 +3171,7 @@ export const register: Register = (on, options) => {
         }
         const target = resolvePath(decoded(file), base, homeDir)
         if (BINARY_EXT.test(target)) continue
-        if (!(await $.fs.stat(target).then(st => st.kind === 'file', () => false))) {
+        if (!(await $.fs.stat(target).then(st => st.kind === 'file' || st.kind === 'dir', () => false))) {
           row.push({ label: `✗ ${link.label} (missing)`, key: `link:${n}:${k}`, go: () => $.ui.toast(`Not found: ${showPath(target)}`) })
           continue
         }
