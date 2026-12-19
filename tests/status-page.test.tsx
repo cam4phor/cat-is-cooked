@@ -9,7 +9,7 @@ const PANE = {
 const typed = { origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 } } as const
 
 const seat = (on: On) => {
-  const s = { hints: [] as (string | undefined)[], filled: [] as string[], copied: [] as string[], tools: [] as Any[], kept: [] as Any[], git: [] as Any[], filters: '', clock: undefined as Any }
+  const s = { hints: [] as (string | undefined)[], filled: [] as string[], copied: [] as string[], tools: [] as Any[], kept: [] as Any[], git: [] as Any[], filters: '', clock: undefined as Any, onPrompt: undefined as Any }
   on('command.register', () => ({ value: { command: 'view' } }))
   on('tool.register', (_, e: Any) => { s.tools.push(e); return { value: { tool: 'mcp__file-viewer__status' } } } )
   on('ui.open', () => ({ value: { isPlaced: true } }))
@@ -24,7 +24,7 @@ const seat = (on: On) => {
   on('fs.read', () => ({ value: 'text' }))
   on('tool.call', { tool: 'Write' }, () => ({ result: {} }) as Any)
   on('tool.call', { tool: 'Bash' }, () => ({ result: {} }) as Any)
-  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('prompt.submit', async (_, e) => { await s.onPrompt?.(); return { text: e.text } })
   on('turn.start', (_, e: Any) => ({ turnId: e.turnId }))
   on('turn.complete', (_, e: Any) => ({ text: e.answer }))
   on('state.set', (_, e: Any, next: Any) => { if (e.key === 'status') s.kept.push(e.lasts); return next(e) })
@@ -34,7 +34,7 @@ const seat = (on: On) => {
     if (dir.startsWith('/tmp')) return { value: { exitCode: 128, stdout: '', stderr: '' } } as Any
     const out = e.argv.includes('config') ? `local\0core.bare\0${s.filters}`
       : e.argv.includes('rev-parse') ? `${dir.split('/').slice(0, 3).join('/')}\n`
-      : e.argv.includes('symbolic-ref') ? 'feat/x\n' : ' M a.ts\n'
+      : e.argv.includes('symbolic-ref') ? 'refs/heads/feat/x\n' : ' M a.ts\n'
     return { value: { exitCode: 0, stdout: out, stderr: '', isStdoutTruncated: false } } as Any
   })
   s.clock = mock.clock(on)
@@ -167,7 +167,7 @@ test('a repository that brings a filter along is shown without a count', async (
   await $.command.run({ command: 'view', args: '--status', ...typed })
   await s.clock.advance(1500)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' } as Any)
-  expect((await ui.find({ key: 'repo0:open' }))?.props.label).toBe('app · feat/x')
+  expect((await ui.find({ key: 'repo0:open' }))?.props.label).toBe('app · feat/x · changes not counted')
   expect(s.git.some((e: Any) => e.argv.includes('status'))).toBe(false)
   await ui.unmount()
 })
@@ -212,7 +212,7 @@ test('✕ ends a bar, and what was under way goes with the next message', async 
 })
 
 test('a message typed while Claude works leaves what is under way', async ($, on) => {
-  seat(on)
+  const s = seat(on)
   await start($)
   const end = await turn($, 'Done.')
   await report($, { now: 'Running the tests' })
@@ -221,8 +221,9 @@ test('a message typed while Claude works leaves what is under way', async ($, on
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' } as Any)
   expect((await ui.find({ key: 'footer' }))?.text).toContain('Running the tests')
   await end()
+  // As in the engine, the turn has started by the time the message is in.
+  s.onPrompt = () => $.turn.start({ text: 'next', turnId: 't2' })
   await $.prompt.submit({ text: 'next', origin: { kind: 'composer' } } as Any)
-  await $.turn.start({ text: 'next', turnId: 't2' })
   expect((await ui.find({ key: 'footer' }))?.text).toContain('now: working')
   await ui.unmount()
 })

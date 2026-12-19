@@ -1014,7 +1014,7 @@ async function lookAtRepos($: EngineInterface): Promise<void> {
         for (const [dir, known] of gitRoots) if (known === root) gitRoots.delete(dir)
         return undefined
       }
-      const branch = (await git(root, ['symbolic-ref', '--short', '-q', 'HEAD']))?.trim() || 'no branch'
+      const branch = (await git(root, ['symbolic-ref', '-q', 'HEAD']))?.trim().replace(/^refs\/heads\//, '') || 'no branch'
       const list = await git(root, ['config', '--list', '--show-scope', '--name-only', '-z'])
       const filters = list === undefined ? undefined : ownFilters(list)
       if (filters === undefined) return { root, branch }
@@ -2927,11 +2927,12 @@ export const register: Register = (on, options) => {
   })
   // The person wrote back, so a question that the viewer listed by itself is answered.
   on('prompt.submit', async ($, e, next) => {
+    // Typed while Claude works, it waits its turn, and what is under way goes on. Asked before the
+    // message goes in, as that starts a turn.
+    const isBusy = await read($, isWorking).catch(() => false)
     const done = await next(e)
     const isPerson = !e.isMeta && (e.origin === undefined || ['composer', 'bridge', 'sdk', 'unclassified'].includes(e.origin.kind))
     if (isPerson && done.drop === undefined) {
-      // Typed while Claude works, it waits its turn, and what is under way goes on.
-      const isBusy = await read($, isWorking).catch(() => false)
       await editStatus($, was => { const page = settleAsked(was); return page.progress || isBusy ? page : clearBar(page) }).catch(() => {})
     }
     return done
@@ -3730,7 +3731,7 @@ export const register: Register = (on, options) => {
             <Text> </Text>
             <Text bold color="suggestion">WHERE THINGS ARE</Text>
             {!hasWhere && <Text dimColor> Nothing yet.</Text>}
-            {repos.map((r, k) => row(`repo${k}`, k ? '' : 'Code', `${oneLine(clean(baseName(r.root)))} · ${oneLine(clean(r.branch))}${r.changed ? ` · ${r.changed} not committed` : ''}`, () => open(r.root)))}
+            {repos.map((r, k) => row(`repo${k}`, k ? '' : 'Code', `${oneLine(clean(baseName(r.root)))} · ${oneLine(clean(r.branch))}${r.changed === undefined ? ' · changes not counted' : r.changed ? ` · ${r.changed} not committed` : ''}`, () => open(r.root)))}
             {page.places.map((p, k) => row(`place${k}`, p.label, isWeb(p.target) ? p.target.replace(/^https?:\/\//i, '') : cutLeft(oneLine(showPath(p.target)), Math.max(8, width - LABEL - 2)), press => goPlace(p.target, press.surface)))}
             {files('docs', 'Docs', page.written.filter(isMarkdownPath))}
             {files('changed', 'Files', page.written.filter(p => !isMarkdownPath(p)))}

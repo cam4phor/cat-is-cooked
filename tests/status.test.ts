@@ -40,7 +40,7 @@ test('a line the person took down does not come back', () => {
   const again = report({ sticky: ['goal:  SHIP it', 'New'], needs: ['Merge?', 'Push?'] }, page)
   expect(again.page.sticky).toEqual(['New'])
   expect(again.page.needs).toEqual([{ text: 'Push?' }])
-  expect(again.notes.join(' ')).toContain('took down')
+  expect(again.notes).toEqual(['The person took down, so left out: Merge?. List it again only if you ask it anew', 'The person took down, so left out: goal: SHIP it'])
   // A question is left out once, and Claude is told how to ask it anew; a sticky line for good.
   const later = report({ sticky: ['Goal: ship it'], needs: [{ text: 'Merge?' }] }, again.page)
   expect([later.page.needs, later.page.sticky]).toEqual([[{ text: 'Merge?' }], []])
@@ -83,6 +83,8 @@ test('the question a reply ends with', () => {
     ['Merge it now? CI is green.', 'Merge it now?'],
     ['OK to publish 0.15.0? The tag is ready.', 'OK to publish 0.15.0?'],
     ['What should I do next? Both are ready.', 'What should I do next?'],
+    ['Are we good to merge? CI is green.', 'Are we good to merge?'],
+    ['Is it OK if I push? CI is green.', 'Is it OK if I push?'],
     ['All pass.\n\n| check | ok? |\n| - | - |\n| a | yes |', undefined],
     ['- fixed a\n- fixed b', undefined],
   ]

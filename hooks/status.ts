@@ -71,13 +71,15 @@ export function applyReport(page: StatusPage, input: unknown, time = 0): { page:
     if (lines.length > STICKY) notes.push(`Only ${STICKY} lines can be sticky. Left out: ${lines.slice(STICKY).join(' | ')}`)
   }
   if (Array.isArray(input.needs)) {
+    const before = takenDown.length
     next.needs = unique(input.needs.map((n): Need => {
       const text = statusLine(isRecord(n) ? n.text : n)
       return isRecord(n) && n.sticky === true ? { text, isSticky: true } : { text }
     }), page.settled).slice(0, NEEDS)
     // Left out once, and Claude is told: from then on, the same words are a new question.
     next.settled = []
-    if (takenDown.length) notes.push(`The person took down, so left out: ${takenDown.splice(0).join(' | ')}. List it again only if you ask it anew`)
+    const asked = takenDown.splice(before)
+    if (asked.length) notes.push(`The person took down, so left out: ${asked.join(' | ')}. List it again only if you ask it anew`)
   }
   if (Array.isArray(input.where)) {
     const odd: string[] = []
@@ -186,7 +188,7 @@ export function askedIn(reply: string): string[] {
   // With more said after it, it may be Claude's own: "Why did it fail? The cache was stale." asks
   // nobody, nor does one within quotes. One of that kind counts if it speaks to the person.
   const isOwn = (s: string) => /^(why|how|what|who|where|when|is|are|was|were|does|did|has|have)\b/i.test(s)
-    && !/\b(you|your)\b|\b(should|shall|can|may) (I|we)\b/i.test(s)
+    && !/\b(you|your)\b|\b(should|shall|can|may|are) (I|we)\b|\b(ok|okay)\b/i.test(s)
   const ask = sentences.filter((s, k) => (k === sentences.length - 1 ? /\?["')\]]?$/.test(s) : /\?[)\]]?$/.test(s) && !isOwn(s))).pop()
   const line = ask ? statusLine(ask) : ''
   return line ? [line] : []
