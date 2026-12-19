@@ -777,7 +777,7 @@ const hotkeys = async (ui: Any): Promise<string[]> => (await ui.findAll({ type: 
 const pathOn = async (ui: Any) => (await ui.find({ key: 'copy-path' }))?.props.label
 const type = ($: Any, text: string, kind?: 'change') => $.ui.input({ plugin: 'file-viewer', key: 'find-input', text, ...(kind ? { kind } : {}) })
 const view = ($: Any, args: string) => $.command.run({ command: 'view', args, ...typed })
-const ABC = (): Disk => ({ '/w': null, '/w/a.md': 'text of a', '/w/b.png': 'png', '/w/c.md': 'text of c', '/w/.env': 'A=1', '/w/sub': null })
+const ABC = (): Disk => ({ '/w': null, '/w/a.md': 'text of a', '/w/b.zip': 'zip', '/w/c.md': 'text of c', '/w/.env': 'A=1', '/w/sub': null })
 
 test('. and , step through the files of a folder, past what cannot be shown, and stop at its ends', async ($, on) => {
   const s = seat(on, ABC())
@@ -836,7 +836,7 @@ test('a step leaves the trail alone, and the tree follows it', async ($, on) => 
   await key(ui, '.')
   expect(await pathOn(ui)).toBe('/w/c.md')
   await key(ui, '[')
-  expect(await rows(ui)).toEqual(['▸ sub/', '  a.md', '  b.png', '  c.md'])
+  expect(await rows(ui)).toEqual(['▸ sub/', '  a.md', '  b.zip', '  c.md'])
   expect([await isBold(ui, /c\.md/), await isBold(ui, /a\.md/)]).toEqual([true, false])
   await key(ui, ']')
   expect(await pathOn(ui)).toBe('/w/c.md')
@@ -960,14 +960,14 @@ test('two quick presses of - go up two folders', async ($, on) => {
 test('from a binary file and from a deleted one, the keys still lead on', async ($, on) => {
   const disk = ABC()
   const s = seat(on, disk)
-  const ui = await open($, s, '/w/b.png')
+  const ui = await open($, s, '/w/b.zip')
   expect((await hotkeys(ui)).sort()).toEqual([',', '-', '.', '[', ']', 'q'])
   await key(ui, '.')
   expect(await pathOn(ui)).toBe('/w/c.md')
   await key(ui, ',')
-  await view($, '/w/b.png')
+  await view($, '/w/b.zip')
   await up(ui, s)
-  expect([await pathOn(ui), await isBold(ui, /b\.png/)]).toEqual(['/w/', true])
+  expect([await pathOn(ui), await isBold(ui, /b\.zip/)]).toEqual(['/w/', true])
   for (const [press, shown] of [['.', '/w/c.md'], [',', '/w/a.md'], ['-', '/w/']] as const) {
     disk['/w/b.md'] = 'text of b'
     await view($, '/w/b.md')
@@ -1099,7 +1099,7 @@ test('the new keys typed into the find field only change its text', async ($, on
   }
   await ui.press({ key: 'find-close' })
   await key(ui, '[')
-  expect(await rows(ui)).toEqual(['▸ sub/', '  a.md', '  b.png', '  c.md'])
+  expect(await rows(ui)).toEqual(['▸ sub/', '  a.md', '  b.zip', '  c.md'])
   // The kit has no keyboard to give: openFind says to click the field, and nothing else is said.
   expect(s.toasts.filter(t => !t.startsWith('Click the find field'))).toEqual([])
   await ui.unmount()

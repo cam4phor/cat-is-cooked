@@ -504,7 +504,7 @@ test('an empty file, a header alone, a binary file and a missing one each say so
   expect([(await foot(ui)).length, await hasTall(ui), (await ui.find({ key: 'footer' })).props.marginTop]).toEqual([1, false, undefined])
   expect((await foot(ui))[0]).toMatch(/^10 B · modified /)
   await view($, '/w/bin.csv')
-  expect((await body(ui)).join('')).toBe('/w/bin.csv: a binary file (an image, archive or the like); the pane shows text only.')
+  expect((await body(ui)).join('')).toBe('/w/bin.csv: a binary file (an archive, a video or the like); the pane shows text only.')
   await view($, '/w/gone.csv')
   expect((await body(ui))[0]).toBe('  1 │   2')
   delete s.disk['/w/gone.csv']

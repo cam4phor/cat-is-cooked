@@ -1,4 +1,4 @@
-import { blockText, inlineRuns, proseBlocks, groupTargets, openHistory, anchorLine, calloutOf, memoryPage, tilde, VERSION, around, asText, blockIndex, groupReplies, linksIn, slug, splitTarget, targetsIn, changesSince, columnWidths, cutLeft, findLines, formatSize, formatTime, resolvePath, sectionEnd, segments, shortTokens } from '../hooks/register'
+import { blockText, inlineRuns, proseBlocks, groupTargets, openHistory, anchorLine, calloutOf, memoryPage, tilde, VERSION, around, asText, blockIndex, groupReplies, linksIn, slug, splitTarget, targetsIn, changesSince, columnWidths, cutLeft, findLines, formatSize, formatTime, resolvePath, sectionEnd, segments, shortTokens, isInBookmarkList } from '../hooks/register'
 import { expect, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 import { drawMermaid, isCached, setCacheLimit } from '../hooks/mermaid'
@@ -110,7 +110,7 @@ test('an unknown --option is named, not looked for as a file', async ($, on) => 
   expect(statted.filter(p => p.endsWith('--histroy'))).toEqual([])
 })
 
-test('an image or binary file shows a message, not its bytes', async ($, on) => {
+test('a binary file shows a message, not its bytes', async ($, on) => {
   const reads: string[] = []
   on('command.register', () => ({ value: { command: 'view' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
@@ -118,7 +118,7 @@ test('an image or binary file shows a message, not its bytes', async ($, on) => 
   on('fs.stat', () => ({ value: { kind: 'file', size: 10, mtimeMs: 1, isLink: false } }))
   on('fs.read', (_, e) => { reads.push(e.path); return { value: 'ELF\u0000\u0001\u0002' } })
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  for (const path of ['/x/shot.png', '/x/tool']) {
+  for (const path of ['/x/app.zip', '/x/tool']) {
     await $.command.run({ command: 'view', args: path, ...typed })
     const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
     expect((await ui.find({ type: 'Text', text: /binary file/ }))?.text).toContain(path)
@@ -544,7 +544,41 @@ test('headings are coloured by level, and a # inside a code fence is not a headi
   }
 })
 
-test('bookmarks: a star toggles the current file, a hover-revealed list opens one', async ($, on) => {
+test('the bookmark list opens and closes with its button, or a move to anything else', async ($, on) => {
+  on('store.get', (_, e) => ({ value: e.key === 'bookmarks' ? ['/x/b.md'] : undefined }))
+  seat(on, { '/x/a.md': '# A file', '/x/b.md': '# B' })
+  on('ui.copy', () => ({ value: { isCopied: true } }))
+  on('ui.toast', () => ({ value: undefined }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const shown = async () => (await ui.find({ key: 'bm-list' }))?.props.display
+  // Shut, and no hover reveals it: a hover kept it open after the second click.
+  expect(await shown()).toBe('none')
+  expect((await ui.find({ key: 'bm-list' }))?.props.hover).toBeUndefined()
+  await ui.press({ key: 'bookmarks' })
+  expect(await shown()).toBe('flex')
+  await ui.press({ key: 'bookmarks' })
+  expect(await shown()).toBe('none')
+  // The person's move to anything else closes it (a hook the kit can't raise: checked live);
+  // these are the list's own elements, which don't.
+  // A copy (a click on text is one) closes it too.
+  await ui.press({ key: 'bookmarks' })
+  expect(await shown()).toBe('flex')
+  await ui.press({ key: 'copy-path' })
+  expect(await shown()).toBe('none')
+  // So does any other button of the top row, as it does its own work.
+  await ui.press({ key: 'bookmarks' })
+  await ui.press({ key: 'help' })
+  expect(await shown()).toBe('none')
+  expect(await ui.find({ key: 'help-list' })).toBeDefined()
+  await ui.press({ key: 'help' })
+  for (const el of ['bookmarks', 'key-bookmarks', 'bookmark', 'key-bookmark', 'bm:/x/b.md', 'recent:/x/c.md']) expect(isInBookmarkList(el)).toBe(true)
+  for (const el of ['find', 'back', 'outline', 'blk:3:0', undefined]) expect(isInBookmarkList(el)).toBe(false)
+  await ui.unmount()
+})
+
+test('bookmarks: a star toggles the current file, the list opens one', async ($, on) => {
   // What an earlier session saved, and what this one saves.
   const saved: unknown[] = []
   let kept: unknown = ['/x/docs/plan.md', '/y/docs/plan.md']
@@ -555,13 +589,9 @@ test('bookmarks: a star toggles the current file, a hover-revealed list opens on
   await $.command.run({ command: 'view', args: '/x/a.md', ...typed })
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
-    // The list is hidden until the bookmark icon's hover group lights it.
-    const icon = await ui.find({ key: 'bm-icon' })
-    const list = await ui.find({ key: 'bm-list' })
-    expect(list?.props.display).toBe('none')
-    // The hover reveal itself is the surface's (it does not reach the drawing a test reads),
-    // so it is checked in a real terminal; here the icon and the hidden list are both drawn.
-    expect(icon).toBeDefined()
+    // The list is drawn shut until the bookmark button opens it.
+    expect((await ui.find({ key: 'bm-icon' }))).toBeDefined()
+    expect((await ui.find({ key: 'bm-list' }))?.props.display).toBe('none')
     // Same file names in two folders read apart by their folder; each entry bolds on hover.
     const first = await ui.find({ key: 'bm:/x/docs/plan.md' })
     expect(String(first?.props.label).trimEnd()).toBe('x/…/plan.md')
@@ -1188,12 +1218,13 @@ test('/view --help lists everything; an update shows its note once', async ($, o
   expect(help).toContain('⧉ text buttons come back')
   expect(help).toContain('Tab walks the table cells and the click-to-copy blocks, Enter copies the one it is on')
   expect(help).toContain('Mermaid: ◇ diagram / ‹› code under each diagram; .mmd files draw, r shows the code')
-  expect(help).toContain('Version 0.13.0')
+  expect(help).toContain('Version 0.14.0')
   expect(help).toContain('/view <folder>')
   expect(help).toContain('previous')
   expect(help).toContain('CSV and TSV files open as a table: scroll the rows, < and > move the columns, click a cell to copy all of it; r shows the plain file')
-  expect(VERSION).toBe('0.13.0')
-  expect(toasts[0]).toContain('CSV and TSV files open as a table: the header stays put, < and > move the columns, click a cell to copy it')
+  expect(help).toContain('pictures: /view photo.jpg shows it fitted to the pane; local pictures in a Markdown file show in place, with the alt text or the file\'s name under them')
+  expect(VERSION).toBe('0.14.0')
+  expect(toasts[0]).toContain('pictures show in the pane: open a picture file, or a Markdown file with local pictures')
 })
 
 test('paths under the home folder show from ~', () => {
