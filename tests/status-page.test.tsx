@@ -9,7 +9,7 @@ const PANE = {
 const typed = { origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 } } as const
 
 const seat = (on: On) => {
-  const s = { hints: [] as (string | undefined)[], filled: [] as string[], copied: [] as string[], tools: [] as Any[], kept: [] as Any[] }
+  const s = { hints: [] as (string | undefined)[], filled: [] as string[], copied: [] as string[], tools: [] as Any[], kept: [] as Any[], git: [] as Any[], holdGit: undefined as Promise<void> | undefined, filters: '' }
   on('command.register', () => ({ value: { command: 'view' } }))
   on('tool.register', (_, e: Any) => { s.tools.push(e); return { value: { tool: 'mcp__file-viewer__status' } } } )
   on('ui.open', () => ({ value: { isPlaced: true } }))
@@ -20,6 +20,7 @@ const seat = (on: On) => {
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.cwd', () => ({ value: '/w/app' }))
   on('fs.stat', () => ({ value: { kind: 'file', size: 10, mtimeMs: 1, isLink: false } }))
+  on('fs.exists', () => ({ value: false }))
   on('fs.read', () => ({ value: 'text' }))
   on('tool.call', { tool: 'Write' }, () => ({ result: {} }) as Any)
   on('tool.call', { tool: 'Bash' }, () => ({ result: {} }) as Any)
@@ -27,8 +28,13 @@ const seat = (on: On) => {
   on('turn.start', (_, e: Any) => ({ turnId: e.turnId }))
   on('turn.complete', (_, e: Any) => ({ text: e.answer }))
   on('state.set', (_, e: Any, next: Any) => { if (e.key === 'status') s.kept.push(e.lasts); return next(e) })
-  on('process.run', (_, e: Any) => {
-    const out = e.argv.includes('rev-parse') ? '/w/app\n' : '## feat/x...origin/feat/x\n M a.ts\n'
+  on('process.run', async (_, e: Any) => {
+    s.git.push(e)
+    await s.holdGit
+    const dir = e.argv[e.argv.indexOf('-C') + 1]
+    if (dir.startsWith('/tmp')) return { value: { exitCode: 128, stdout: '', stderr: '' } } as Any
+    if (e.argv.includes('config')) return { value: { exitCode: s.filters ? 0 : 1, stdout: s.filters, stderr: '' } } as Any
+    const out = e.argv.includes('rev-parse') ? `${dir.split('/').slice(0, 3).join('/')}\n` : '## feat/x...origin/feat/x\n M a.ts\n'
     return { value: { exitCode: 0, stdout: out, stderr: '' } } as Any
   })
   return s
@@ -48,6 +54,7 @@ test('the page draws what Claude reported: sticky lines above the part that scro
   expect(s.tools.map(t => [t.name, t.isDeferred])).toEqual([['status', false]])
   await report($, { sticky: ['Goal: ship it'], needs: ['Pick A or B?', { text: 'Merge it?', sticky: true }], where: [{ label: 'PR', target: 'https://x.test/17' }], progress: { done: 1, total: 4 } })
   await $.command.run({ command: 'view', args: '--status', ...typed })
+  await settle()
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface } as Any)
     const sticky = await ui.find({ key: 'sticky' }), doc = await ui.find({ key: 'doc' })
@@ -134,4 +141,64 @@ test('a helper of Claude\'s cannot write the page', async ($, on) => {
   const said = await $.tool.call({ tool: 'mcp__file-viewer__status', needs: ['Mine?'], agentId: 'a1' } as Any)
   expect(JSON.stringify(said)).toContain('Only the main conversation')
   expect(s.hints.at(-1)).toBeUndefined()
+})
+
+const settle = () => new Promise(r => (globalThis as Any).setTimeout(() => r(undefined), 30))
+
+test('git is run so that a repository cannot name a program for it', async ($, on) => {
+  const s = seat(on)
+  s.filters = 'filter.a=b.clean\0filter.a=b.required\0filter.lfs.process\0'
+  await start($)
+  await $.command.run({ command: 'view', args: '--status', ...typed })
+  await settle()
+  for (const { argv, init } of s.git.map((e: Any) => ({ argv: e.argv, init: e.init ?? e }) as Any)) {
+    expect(argv.slice(0, 6)).toEqual(['git', '--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null'])
+    expect([init.env.GIT_ALLOW_PROTOCOL, init.env.GIT_NO_LAZY_FETCH]).toEqual(['none', '1'])
+  }
+  const looked = s.git.find(e => e.argv.includes('status')), env = (looked.init ?? looked).env
+  expect(looked.argv).toContain('--ignore-submodules=dirty')
+  const set = Array.from({ length: Number(env.GIT_CONFIG_COUNT) }, (_, k) => [env[`GIT_CONFIG_KEY_${k}`], env[`GIT_CONFIG_VALUE_${k}`]])
+  for (const f of ['filter.a=b', 'filter.lfs']) for (const [k, v] of [['clean', ''], ['process', ''], ['required', 'false']]) expect(set).toContainEqual([`${f}.${k}`, v])
+})
+
+test('the page opens before git answers, and the session\'s own repository stays on it', async ($, on) => {
+  const s = seat(on)
+  let go = () => {}
+  s.holdGit = new Promise(r => { go = () => r(undefined) })
+  await start($)
+  await $.tool.call({ tool: 'Bash', command: 'cd /tmp && ls' } as Any)
+  for (const d of ['/w/b', '/w/c', '/w/d', '/w/e']) await $.tool.call({ tool: 'Bash', command: `cd ${d} && ls` } as Any)
+  await $.command.run({ command: 'view', args: '--status', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' } as Any)
+  expect((await ui.find({ key: 'doc' }))?.text).toContain('NEEDS YOU (0)')
+  go()
+  await settle()
+  const labels = []
+  for (let k = 0; k < 5; k++) labels.push((await ui.find({ key: `repo${k}:open` }))?.props.label.split(' ')[0])
+  expect(labels).toEqual(['e', 'd', 'c', 'app', undefined])
+  await ui.unmount()
+})
+
+test('✕ ends a bar, and what was under way goes with the next message', async ($, on) => {
+  const s = seat(on)
+  await start($)
+  await report($, { progress: { done: 3, total: 6 }, now: 'Fixing tests' })
+  await $.command.run({ command: 'view', args: '--status', ...typed })
+  await $.prompt.submit({ text: 'and?', origin: { kind: 'composer' } } as Any)
+  expect(s.hints.at(-1)).toContain('Fixing tests')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' } as Any)
+  await ui.press({ key: 'progress:done' })
+  expect(s.hints.at(-1)).toBeUndefined()
+  expect(await ui.find({ key: 'sticky' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('files in a worktree count, as its project\'s', async ($, on) => {
+  seat(on)
+  await start($)
+  for (const f of ['/w/app/.claude/worktrees/x/a.ts', '/w/app/.claude/worktrees/x/.claude/note.ts']) await $.tool.call({ tool: 'Write', file_path: f, content: '' } as Any)
+  await $.command.run({ command: 'view', args: '--status', ...typed })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' } as Any)
+  expect((await ui.find({ key: 'changed-fold:open' }))?.props.label).toBe('1 file ▸')
+  await ui.unmount()
 })

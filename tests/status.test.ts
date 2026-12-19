@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { EMPTY_STATUS, addAsked, applyReport, askedIn, clearDone, foldersIn, isAsked, noteWork, progressText, repoFrom, reportLine, reportText, settleAsked, splitStatus, statusHint, takeDown } from '../hooks/status'
+import { EMPTY_STATUS, addAsked, applyReport, askedIn, clearBar, clearDone, foldersIn, isAsked, noteWork, progressText, repoFrom, reportLine, reportText, settleAsked, splitStatus, statusHint, takeDown } from '../hooks/status'
 
 const report = (input: unknown, page = EMPTY_STATUS) => applyReport(page, input)
 
@@ -35,12 +35,25 @@ test('three lines are sticky at most, the questions among them counted, and the 
 
 test('a line the person took down does not come back', () => {
   let page = report({ sticky: ['Goal: ship it'], needs: ['Merge?'] }).page
-  page = takeDown(takeDown(page, 'Goal: ship it'), 'Merge?')
+  page = takeDown(takeDown(page, 'Goal: ship it', false), 'Merge?', true)
   expect([page.sticky, page.needs]).toEqual([[], []])
   const again = report({ sticky: ['goal:  SHIP it', 'New'], needs: ['Merge?', 'Push?'] }, page)
   expect(again.page.sticky).toEqual(['New'])
   expect(again.page.needs).toEqual([{ text: 'Push?' }])
   expect(again.notes.join(' ')).toContain('took down')
+  // A question that Claude left out, as it was told to, may be asked again; a sticky line may not.
+  const later = report({ sticky: ['Goal: ship it'], needs: [{ text: 'Merge?' }] }, report({ needs: ['Push?'] }, again.page).page)
+  expect([later.page.needs, later.page.sticky]).toEqual([[{ text: 'Merge?' }], []])
+})
+
+test('lines that differ in a sign are two lines', () => {
+  expect(report({ needs: ['Use C++?', 'Use C?', 'Use C#?', 'use c++'] }).page.needs.map(n => n.text)).toEqual(['Use C++?', 'Use C?', 'Use C#?'])
+})
+
+test('a place may name a line; what is left out is said', () => {
+  const { page, notes } = report({ where: [{ label: 'A', target: 'README.md:40' }, { label: 'B', target: 'src/a.ts:7' }, { label: 'C', target: 'javascript:1' }, { label: 'D', target: 'localhost:3000' }] })
+  expect(page.places.map(p => p.target)).toEqual(['README.md:40', 'src/a.ts:7'])
+  expect(notes.join(' ')).toContain('javascript:1 | localhost:3000')
 })
 
 test('a place is a web address or a path; anything else is left out', () => {
@@ -58,8 +71,33 @@ test('the question a reply ends with', () => {
     ['Run this:\n\n```\nls a?\n```', undefined],
     ['Want the fix?\n\nresult: fixed it', 'Want the fix?'],
     ['', undefined],
+    ['Want me to run this?\n\n```\nls\n```', 'Want me to run this?'],
+    ['Ready. Merge it?\n\n---', 'Ready. Merge it?'.slice(7)],
+    ['マージしますか？', 'マージしますか?'],
+    ['Want me to merge it? If so, I also tag it.', 'Want me to merge it?'],
+    ['Which one fits you?\n\n| a | b? |\n| - | - |\n| 1 | 2 |', 'Which one fits you?'],
+    ['Which one?\n- A\n- B', 'Which one?'],
+    ['Why did it fail? The cache was stale. Fixed now.', undefined],
+    ['You asked "does it retry?" It does.', undefined],
+    ['All pass.\n\n| check | ok? |\n| - | - |\n| a | yes |', undefined],
+    ['- fixed a\n- fixed b', undefined],
   ]
-  for (const [reply, ask] of asks) expect([reply, askedIn(reply)]).toEqual([reply, ask])
+  for (const [reply, ask] of asks) expect([reply, askedIn(reply)]).toEqual([reply, ask === undefined ? [] : [ask]])
+})
+
+test('a closing list of questions is several', () => {
+  const two = ['Merge PR 17?', 'Publish 0.15.0?']
+  expect(askedIn('Two things need you:\n\n1. Merge PR 17?\n2. Publish **0.15.0**?')).toEqual(two)
+  expect(askedIn('Two things need you:\n\n1. Merge PR 17?\n\n2. Publish 0.15.0?')).toEqual(two)
+  expect(askedIn('Two things need you:\n1. Merge PR 17?\n2. Publish 0.15.0?')).toEqual(two)
+  expect(addAsked(EMPTY_STATUS, 'So:\n\n- Merge PR 17?\n- Publish 0.15.0?', false).needs).toEqual(two.map(text => ({ text, isAuto: true })))
+})
+
+test('other questions are not taken for one on the list', () => {
+  for (const [listed, ask] of [['Should I merge PR 12?', 'Should I merge PR 17?'], ['Do you want me to push the branch?', 'Do you want me to delete the old backups?'], ['Do you want dark mode?', 'Do you want me to commit this?'], ['Approve the plan?', 'Commit this?']])
+    expect([ask, isAsked(ask!, [{ text: listed! }])]).toEqual([ask, false])
+  for (const [listed, ask] of [['Merge PR #17?', 'Want me to merge PR 17?'], ['Commit this', 'Should I commit it?']])
+    expect([ask, isAsked(ask!, [{ text: listed! }])]).toEqual([ask, true])
 })
 
 test('an unlisted question is added word for word, and goes with the next message', () => {
@@ -73,8 +111,8 @@ test('an unlisted question is added word for word, and goes with the next messag
   expect(isAsked('Which colour do you want?', listed.needs)).toBe(false)
   // Claude listing the needs itself takes the place of the viewer's guess.
   expect(report({ needs: ['Merge?'] }, page).page.needs).toEqual([{ text: 'Merge?' }])
-  // Not one the person took down.
-  expect(addAsked(takeDown(page, 'Want me to merge it?'), 'Want me to merge it?', false).needs).toEqual([])
+  // Taken down, and asked again by a later reply: it is asked again.
+  expect(addAsked(takeDown(page, 'Want me to merge it?', true), 'Want me to merge it?', false).needs.length).toBe(1)
 })
 
 test('the folders a command works in', () => {
@@ -88,7 +126,7 @@ test('files and folders Claude works in: newest first, once each, and bounded', 
   expect(page.written).toEqual(['/a/1.md', '/a/2.ts'])
   expect(page.dirs).toEqual(['/a'])
   for (let k = 0; k < 60; k++) page = noteWork(page, { file: `/d${k}/f.ts` })
-  expect([page.written.length, page.dirs.length]).toEqual([30, 8])
+  expect([page.written.length, page.dirs.length]).toEqual([30, 24])
   expect(noteWork(page, { dirs: ['/d59'] })).toBe(page)
 })
 
@@ -102,26 +140,30 @@ test('the line under the prompt, and what Claude reads back', () => {
   expect(statusHint(EMPTY_STATUS)).toBeUndefined()
   const { page, notes } = report({ needs: ['A?', 'B?'], sticky: ['Goal'] })
   expect(statusHint(page)).toBe('● 2 need you · /view --status')
-  expect(statusHint(takeDown(page, 'A?'))).toBe('● 1 needs you · /view --status')
+  expect(statusHint(takeDown(page, 'A?', true))).toBe('● 1 needs you · /view --status')
   expect(reportText(page, notes)).toContain('A?')
 })
 
 test('the progress bar: real steps, with a clock that starts over with other work', () => {
   const at = (done: number, total: number, page = EMPTY_STATUS, time = 0) => applyReport(page, { progress: { done, total }, now: 'Testing' }, time).page
   const one = at(1, 8, EMPTY_STATUS, 1000)
-  expect(one.progress).toEqual({ done: 1, total: 8, since: 1000 })
-  expect(at(5, 8, one, 9000).progress).toEqual({ done: 5, total: 8, since: 1000 })
-  expect(at(0, 3, one, 9000).progress).toEqual({ done: 0, total: 3, since: 9000 })
+  expect(one.progress).toEqual({ done: 1, total: 8, since: 1000, at: 1000 })
+  expect(at(5, 8, one, 9000).progress).toEqual({ done: 5, total: 8, since: 1000, at: 9000 })
+  expect(at(0, 3, one, 9000).progress).toEqual({ done: 0, total: 3, since: 9000, at: 9000 })
   expect(at(12, 8, one).progress?.done).toBe(8)
   expect(at(0, 0, one).progress).toBeNull()
   expect(clearDone(at(8, 8, one)).progress).toBeNull()
   expect(clearDone(one)).toBe(one)
-  const text = (done: number, total: number, minutes = 0) => progressText({ done, total, since: 0 }, 10, minutes * 60000)
+  expect([clearDone(at(8, 8, one)).now, clearBar(one).now, clearBar(one).progress]).toEqual(['', '', null])
+  expect(clearBar(EMPTY_STATUS)).toBe(EMPTY_STATUS)
+  const text = (done: number, total: number, minutes = 0) => progressText({ done, total, since: 0, at: Math.max(0, minutes - 5) * 60000 }, 10, minutes * 60000)
   expect(text(5, 10)).toBe('▰▰▰▰▰▱▱▱▱▱ 5 of 10')
   // Never full before the end, nor empty after the first step.
   expect(text(999, 1000)).toBe('▰▰▰▰▰▰▰▰▰▱ 999 of 1000')
   expect(text(1, 1000)).toBe('▰▱▱▱▱▱▱▱▱▱ 1 of 1000')
   expect(text(2, 2, 75)).toBe('▰▰▰▰▰▰▰▰▰▰ 2 of 2 · 1 h 15 min')
+  // An hour without a report is said: the work may have stopped.
+  expect(progressText({ done: 3, total: 6, since: 0, at: 0 }, 6, 15 * 3600000)).toBe('▰▰▰▱▱▱ 3 of 6 · last step 15 h ago')
   expect(statusHint(at(5, 10), 4 * 60000)).toBe('▰▰▰▰▰▱▱▱▱▱ 5 of 10 · 4 min · Testing')
 })
 

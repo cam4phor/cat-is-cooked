@@ -21,14 +21,14 @@ now: waiting for you
 
 ## Why
 
-You already use the viewer to keep track of Claude. Chat scrolls away, so Claude writes long files to hold the state. This page holds it instead.
+Chat scrolls away, so Claude writes long files to hold the state. This page holds it instead.
 
 ## How you use it
 
 - Open it with `/view --status`, or press `s` in the pane.
 - A line under the prompt says `● 2 need you`, so you know without opening it.
 - `answer` puts the question in your prompt. You type the reply.
-- `✓` clears an item.
+- `✓` clears an item. Claude can list it again only after leaving it out once, so a new question in the same words still shows.
 - Click a file or folder to open it here. Click a web link to copy it.
 
 ## Sticky lines
@@ -44,7 +44,8 @@ You already use the viewer to keep track of Claude. Chat scrolls away, so Claude
 - `▰▰▰▱▱▱ 3 of 6 · 4 min`, at the top of the page and under the prompt.
 - Claude updates it as each step lands, instead of writing "still waiting" messages. The clock runs by itself.
 - It counts real steps. It never guesses a percentage or the time left.
-- A full bar goes when the turn ends. One that isn't full stays, as work may go on in the background.
+- A full bar goes when the turn ends. One that isn't full stays, as work may go on in the background. `✕` takes it away.
+- After an hour without a report, it says how long ago the last step was.
 
 ## Who fills it in
 
@@ -56,7 +57,7 @@ You already use the viewer to keep track of Claude. Chat scrolls away, so Claude
 | Where: PRs and other links | Claude, with the same tool |
 | Now, progress | Claude, with the same tool |
 
-**If Claude forgets:** when a reply ends with a question Claude didn't list, the viewer lists that question word for word. It goes away when you send your next message. This replaces the reminder I suggested earlier: it is instant and uses no AI.
+**If Claude forgets:** when a reply ends with a question Claude didn't list, the viewer lists that question word for word. It goes away when you send your next message. This is instant and uses no AI.
 
 ## Rules
 
@@ -65,6 +66,7 @@ You already use the viewer to keep track of Claude. Chat scrolls away, so Claude
 - Claude clears an item once your answer has settled it.
 - Only the main Claude can add items, not its helpers.
 - The viewer never goes online for this page.
+- Git runs with a repository's own filters, hooks and monitors turned off: a folder Claude visits may not be one you trust.
 - The tool never asks you for permission. It can only change this page.
 - Cost: the tool's description, about 350 tokens, plus a short call when something changes.
 
@@ -74,20 +76,20 @@ All chats on one page, history of finished items, notifications, and the long-do
 
 ## Ways considered
 
-- **A. Claude reports with a tool (you picked this).** Exact wording. Claude can forget, so the viewer fills the gap.
+- **A. Claude reports with a tool (chosen).** Exact wording. Claude can forget, so the viewer fills the gap.
 - **B. A small AI model reads every reply.** Never forgets. Costs on every reply and can misread.
 - **C. Pop-up questions only.** Free. Misses questions asked in normal text.
 
-## My calls, tell me if any is wrong
+## Smaller decisions
 
 - No new button in the top row: the key, the command and the line under the prompt are enough.
 - The page never opens by itself.
-- It ships as 0.15.0, after the four open PRs.
+- It ships as 0.15.0.
 
 ## Done when
 
 1. Sticky lines stay in view while a long page scrolls.
 2. Claude asks something, and it shows on the page and in the line under the prompt.
 3. An unlisted question at the end of a reply shows up too.
-4. `answer`, `✓`, `✕` and every row under "Where" work with a click, in a real background session like yours.
+4. `answer`, `✓`, `✕` and every row under "Where" work with a click, in a background session too.
 5. The list is still there after a restart.

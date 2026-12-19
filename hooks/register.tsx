@@ -6,7 +6,7 @@ import { SESSIONS, isSessionId, metaFrom, sessionRows, sessionsBanner, DEFAULT_P
 import { CACHE_CHARS, drawMermaid, isCached, setCacheLimit, kindOf, mermaidKey, isMermaidPath, type Drawn } from './mermaid'
 import { buildTree, firstMatch, isUnder, joinPath, moreText, nameOnDisk, parentOf, prepare, reachable, REFUSED, sizeText, SLOW, stepFile, treeIndent, type Entry, type Listing, type Row, type TreeState } from './tree'
 import { clean, cutCells, oneLine } from './text'
-import { EMPTY_STATUS, STATUS, STATUS_SPEC, addAsked, applyReport, clearDone, foldersIn, isWeb, noteWork, progressText, repoFrom, reportLine, reportText, settleAsked, splitStatus, statusHint, takeDown } from './status'
+import { EMPTY_STATUS, STATUS, STATUS_SPEC, addAsked, applyReport, clearBar, clearDone, foldersIn, isWeb, noteWork, progressText, repoFrom, reportLine, reportText, settleAsked, splitStatus, statusHint, takeDown } from './status'
 import { fitCells, formatName, isPicturePath, localTarget, pictureLine, pngInfo, sipsSize, turned, type Size } from './pictures'
 import { cellText, columnsOf, delimiterOf, findCells, lastFirst, layout, padCell, parseTable, rowAtLine, type Column, type Hit, type Parsed, type Slot, type Table } from './csv'
 import { parseLines, walkBack, historyMarkdown, compactHeading, dayOf, hhmm, type Turn, type Lineage } from './transcript'
@@ -949,7 +949,7 @@ const pictureWorker = atom({ plugin: 'file-viewer', key: 'pictureWorker' } as co
 
 // The status page, kept with the conversation; the repositories it names, as git last told; which of
 // its file lists are open; and whether Claude is in a turn.
-const status = atom({ plugin: 'file-viewer', key: 'status' } as const, EMPTY_STATUS, { shape: 'status-1' })
+const status = atom({ plugin: 'file-viewer', key: 'status' } as const, EMPTY_STATUS, { shape: 'status-2' })
 const statusRepos = atom({ plugin: 'file-viewer', key: 'statusRepos' } as const, [] as Repo[], { shape: 'statusRepos-1' })
 const statusOpen = atom({ plugin: 'file-viewer', key: 'statusOpen' } as const, [] as string[], { shape: 'statusOpen-1' })
 const isWorking = atom({ plugin: 'file-viewer', key: 'isWorking' } as const, false, { shape: 'isWorking-1' })
@@ -968,30 +968,75 @@ async function editStatus($: EngineInterface, change: (page: StatusPage) => Stat
   return page
 }
 let lastHint: string | undefined
+// Without the tool (off in the plugin's settings) nothing would ever end the line.
+let hasHint = true
+const hintOf = (page: StatusPage) => (hasHint ? statusHint(page, Date.now()) : undefined)
 const showHint = ($: EngineInterface, page: StatusPage) => {
-  lastHint = statusHint(page, Date.now())
+  lastHint = hintOf(page)
   try { $.ui.status(lastHint) } catch { /* a surface without one */ }
 }
 
-// The repositories Claude works in, newest first. Git only reads here: no lock, no helper program.
+// The repositories Claude works in, newest first, the session's own always among them.
+// A repository's own settings can name programs for git to run, and the folder may be one that
+// nobody vouched for. So: no lock, no monitor, no hooks, nothing fetched, no look inside submodules,
+// and its filters (`filter.<name>.clean` and `.process`) are blanked by name.
 const REPOS = 4
+const FILTERS = 50
+const GIT_ENV = { GIT_ALLOW_PROTOCOL: 'none', GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0' }
+const GIT = ['git', '--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null']
+const gitRoots = new Map<string, string>()
+// Set where a look is wanted but nobody should wait for it; the session's tick sees to it.
+let isLookDue = false
+let lookingSince = 0
 async function lookAtRepos($: EngineInterface): Promise<void> {
-  const { dirs } = await read($, status)
-  const places = dirs.length ? dirs : [await $.session.cwd()]
-  const git = async (dir: string, ...args: string[]) => {
-    const ran = await $.process.run(['git', '--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', dir, ...args], { timeoutMs: 3000 })
-    if (ran.exitCode !== 0) throw new Error('not a repository')
-    return ran.stdout
+  // One at a time, so that an older answer can't land last. One that a replaced drawing lost times out.
+  if (Date.now() - lookingSince < 15000) return
+  const started = lookingSince = Date.now()
+  isLookDue = false
+  try {
+    const { dirs } = await read($, status)
+    const cwd = await $.session.cwd()
+    const git = async (dir: string, args: string[], env: Record<string, string> = {}) => {
+      const ran = await $.process.run([...GIT, '-C', dir, ...args], { timeoutMs: 3000, env: { ...GIT_ENV, ...env } })
+      if (ran.exitCode !== 0) throw new Error('git said no')
+      return ran.stdout
+    }
+    const rootOf = async (dir: string) => {
+      const known = gitRoots.get(dir)
+      if (known !== undefined) return known
+      const root = await git(dir.replace(/^~(?=\/)/, homeDir ?? '~'), ['rev-parse', '--show-toplevel']).then(out => out.replace(/\n$/, ''), () => '')
+      if (root) gitRoots.set(dir, root)
+      return root
+    }
+    const look = async (root: string): Promise<Repo | undefined> => {
+      try {
+        const names = (await git(root, ['config', '--null', '--name-only', '--get-regexp', '^filter\\.']).catch(() => '')).split('\0').filter(Boolean)
+        const filters = [...new Set(names.map(n => n.replace(/\.[^.]*$/, '')))]
+        if (filters.length > FILTERS) return undefined
+        // By the environment, which takes a name as it is; `-c` would cut one that holds a "=".
+        const blanks = filters.flatMap(f => [[`${f}.clean`, ''], [`${f}.process`, ''], [`${f}.required`, 'false']] as const)
+        const env: Record<string, string> = { GIT_CONFIG_COUNT: String(blanks.length) }
+        blanks.forEach(([key, value], k) => { env[`GIT_CONFIG_KEY_${k}`] = key; env[`GIT_CONFIG_VALUE_${k}`] = value })
+        return repoFrom(root, await git(root, ['status', '--porcelain', '--branch', '--ignore-submodules=dirty', '--no-renames'], env))
+      } catch {
+        return undefined
+      }
+    }
+    const [own = '', ...roots] = await Promise.all([cwd, ...dirs].map(rootOf))
+    const all = [...new Set([...roots, own].filter(Boolean))]
+    const shown = all.slice(0, REPOS)
+    if (own && !shown.includes(own)) shown[REPOS - 1] = own
+    const found = (await Promise.all(shown.map(look))).filter((r): r is Repo => r !== undefined)
+    if (JSON.stringify(found) !== JSON.stringify(await read($, statusRepos))) await update($, statusRepos, () => found)
+  } finally {
+    if (lookingSince === started) lookingSince = 0
   }
-  const roots = await Promise.all(places.map(dir => git(dir.replace(/^~(?=\/)/, homeDir ?? '~'), 'rev-parse', '--show-toplevel').then(out => out.replace(/\n$/, ''), () => '')))
-  const repos = await Promise.all([...new Set(roots.filter(Boolean))].slice(0, REPOS)
-    .map(root => git(root, 'status', '--porcelain', '--branch').then(out => repoFrom(root, out), () => undefined)))
-  const found = repos.filter((r): r is Repo => r !== undefined)
-  if (JSON.stringify(found) !== JSON.stringify(await read($, statusRepos))) await update($, statusRepos, () => found)
 }
+// The page first, then the look at its repositories: git may take its time.
 const openStatus = async ($: EngineInterface): Promise<void> => {
-  await lookAtRepos($).catch(() => {})
+  isLookDue = true
   await openPage($, STATUS)
+  void lookAtRepos($).catch(() => { isLookDue = true })
 }
 
 // Where the table on screen stands: set back to its start whenever a page lands.
@@ -2785,7 +2830,11 @@ async function openPage($: EngineInterface, page: string): Promise<void> {
 
 // Files under Claude's own folder (memory notes, job scratch) never open by themselves;
 // its plans do.
-const isOwnFile = (path: string) => /\/\.claude\//.test(path) && !/\/\.claude\/plans\//.test(path)
+// A worktree in there is a project like any other.
+const isOwnFile = (path: string) => {
+  const within = path.replace(/^.*\/\.claude\/worktrees\/[^/]+(?=\/)/, '')
+  return /\/\.claude\//.test(within) && !/\/\.claude\/plans\//.test(within)
+}
 
 const noteWritten = ($: EngineInterface, file: string) =>
   (isOwnFile(file) ? Promise.resolve() : editStatus($, page => noteWork(page, { file })).then(() => undefined))
@@ -2837,12 +2886,17 @@ export const register: Register = (on, options) => {
   // Note what Claude reads and changes. The call itself is passed on untouched.
   // The status page (off in the plugin's settings): Claude fills it with a tool of its own.
   const hasStatusTool = options.statusTool !== false
+  hasHint = hasStatusTool
   on('tool.call', { tool: /^mcp__file-viewer__status$/ }, async ($, e) => {
     if (e.agentId !== undefined) return { deny: 'Only the main conversation writes the status page. Put it in your report.' }
     const input = e as unknown as Record<string, unknown>
     if (Array.isArray(input.needs) && input.needs.length > 0) didListNeeds = true
+    // A path is meant from where Claude is now, not from where it is at a later click.
+    const cwd = await $.session.cwd().catch(() => undefined)
+    const sent = cwd === undefined || !Array.isArray(input.where) ? input : { ...input, where: input.where.map(p =>
+      (p && typeof p.target === 'string' && p.target.trim() && !/^[a-z][a-z0-9+.-]*:(?!\d+$)/i.test(p.target.trim()) ? { ...p, target: resolvePath(p.target, cwd, homeDir) } : p)) }
     let notes: string[] = []
-    const page = await editStatus($, was => { const done = applyReport(was, input, Date.now()); notes = done.notes; return done.page })
+    const page = await editStatus($, was => { const done = applyReport(was, sent, Date.now()); notes = done.notes; return done.page })
     return { result: reportText(page, notes) }
   })
   // A report is for the page: in the chat it is one dim line, and ctrl+o shows it whole. A failed one shows.
@@ -2874,7 +2928,7 @@ export const register: Register = (on, options) => {
   on('prompt.submit', async ($, e, next) => {
     const done = await next(e)
     const isPerson = !e.isMeta && (e.origin === undefined || ['composer', 'bridge', 'sdk', 'unclassified'].includes(e.origin.kind))
-    if (isPerson && done.drop === undefined) await editStatus($, settleAsked).catch(() => {})
+    if (isPerson && done.drop === undefined) await editStatus($, was => { const page = settleAsked(was); return page.progress ? page : clearBar(page) }).catch(() => {})
     return done
   })
 
@@ -2995,9 +3049,10 @@ export const register: Register = (on, options) => {
     if (e.agentId === undefined) {
       await update($, replyTick, n => n + 1).catch(() => {})
       await update($, isWorking, () => false).catch(() => {})
-      if (hasStatusTool && e.reason === 'answer') await editStatus($, page => addAsked(page, done.text, didListNeeds)).catch(() => {})
+      if (hasStatusTool && e.reason === 'answer') await editStatus($, page => addAsked(page, e.answer, didListNeeds)).catch(() => {})
       if (e.reason === 'answer') await editStatus($, clearDone).catch(() => {})
-      if ((await read($, viewed)).path === STATUS) await lookAtRepos($).catch(() => {})
+      // Not waited for: the session's next tick looks, if the page is on screen.
+      isLookDue = true
     }
     return done
   })
@@ -3056,13 +3111,13 @@ export const register: Register = (on, options) => {
       const now = await read($, viewed)
       // The bar's clock, and a page that the engine changed: /clear starts an empty one, a rewind an older.
       const page = await read($, status)
-      if (statusHint(page, Date.now()) !== lastHint) {
+      if (hintOf(page) !== lastHint) {
         showHint($, page)
         if (page.progress) await update($, statusMinute, () => Math.floor(Date.now() / 60000))
       }
       if (!now.path) return
       if (now.path === STATUS) {
-        if (!isPaneClosed && ++statusTicks % 6 === 0) void lookAtRepos($).catch(() => {})
+        if (!isPaneClosed && (++statusTicks % 6 === 0 || isLookDue)) void lookAtRepos($).catch(() => {})
         return
       }
       void refreshPictures($, now.path).catch(() => {})
@@ -3599,7 +3654,7 @@ export const register: Register = (on, options) => {
       await read($, statusMinute)
       const { top, rest } = splitStatus(page)
       const width = Math.max(20, columns - 2)
-      const down = (text: string) => editStatus($, was => takeDown(was, text))
+      const down = (text: string, isNeed: boolean) => editStatus($, was => takeDown(was, text, isNeed))
       // A long line wraps beside its buttons, which keep their place at the right.
       const drawLine = (id: string, mark: string, text: string, isNeed: boolean) => (
         <Box key={id} flexDirection="row" columnGap={2}>
@@ -3608,7 +3663,7 @@ export const register: Register = (on, options) => {
             <Box flexShrink={1}><Text bold={isNeed} wrap="wrap">{text}</Text></Box>
           </Box>
           {isNeed && <Box flexShrink={0}><Button key={`${id}:answer`} plain dimColor hover={{ bold: true }} label="answer" onPress={() => ask(`About "${text}": `)} /></Box>}
-          <Box flexShrink={0}><Button key={`${id}:done`} plain dimColor hover={{ bold: true }} label={isNeed ? ' ✓ ' : ' ✕ '} onPress={() => down(text)} /></Box>
+          <Box flexShrink={0}><Button key={`${id}:done`} plain dimColor hover={{ bold: true }} label={isNeed ? ' ✓ ' : ' ✕ '} onPress={() => down(text, isNeed)} /></Box>
         </Box>
       )
       const fold = (name: string) => update($, statusOpen, open => (open.includes(name) ? open.filter(n => n !== name) : [...open, name]))
@@ -3623,7 +3678,11 @@ export const register: Register = (on, options) => {
       const goPlace = async (target: string, surface: RenderSurface) => {
         if (isWeb(target)) return copyText($, target, surface, 'Copied the link')
         const cwd = isRelative(target) ? await $.session.cwd() : '/'
-        return openInPane($, resolvePath(target, cwd, homeDir), {}, seat)
+        const whole = resolvePath(target, cwd, homeDir)
+        // A name may end like a line number.
+        if (await $.fs.exists(whole).catch(() => false)) return openInPane($, whole, {}, seat)
+        const { path, ...where } = splitTarget(target)
+        return openInPane($, resolvePath(path, cwd, homeDir), where, seat)
       }
       const files = (id: string, label: string, paths: string[]) => {
         if (!paths.length) return null
@@ -3647,7 +3706,12 @@ export const register: Register = (on, options) => {
           {help}
           {(top.length > 0 || page.progress) && (
             <Box key="sticky" flexDirection="column" paddingX={1} marginTop={1}>
-              {page.progress && <Text key="progress" color="success" wrap="truncate-end">{progressText(page.progress, Math.max(8, Math.min(40, width - 24)), Date.now())}</Text>}
+              {page.progress && (
+                <Box flexDirection="row" columnGap={2}>
+                  <Box flexGrow={1} flexShrink={1}><Text key="progress" color="success" wrap="truncate-end">{progressText(page.progress, Math.max(8, Math.min(40, width - 34)), Date.now())}</Text></Box>
+                  <Box flexShrink={0}><Button key="progress:done" plain dimColor hover={{ bold: true }} label=" ✕ " onPress={() => editStatus($, clearBar)} /></Box>
+                </Box>
+              )}
               {top.map((l, k) => drawLine(`top${k}`, l.isNeed ? '● ' : '📌 ', l.text, l.isNeed))}
               <Text dimColor>{'─'.repeat(width)}</Text>
             </Box>

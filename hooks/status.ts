@@ -4,7 +4,7 @@ import type { Need, Place, Progress, Repo, StatusPage } from '../types'
 import { clean, oneLine } from './text'
 
 export const STATUS = 'claude:status'
-export const EMPTY_STATUS: StatusPage = { sticky: [], needs: [], places: [], now: '', progress: null, dropped: [], written: [], dirs: [] }
+export const EMPTY_STATUS: StatusPage = { sticky: [], needs: [], places: [], now: '', progress: null, dropped: [], settled: [], written: [], dirs: [] }
 
 const LINE = 120
 const STICKY = 3
@@ -12,7 +12,7 @@ const NEEDS = 20
 const PLACES = 8
 const DROPPED = 50
 const WRITTEN = 30
-const DIRS = 8
+const DIRS = 24
 
 // What Claude reads of the tool in every request, so it is short.
 export const STATUS_SPEC = {
@@ -43,8 +43,9 @@ const cut = (text: string, most: number) => {
 export const statusLine = (text: unknown, most = LINE): string =>
   typeof text === 'string' ? cut(oneLine(clean(text)).replace(/\s+/g, ' ').trim(), most) : ''
 
-// Two lines are the same when their words are.
-const sameAs = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim() || text
+// Two lines are the same when their words are. "C", "C++" and "C#" are three words.
+const sameAs = (text: string) =>
+  text.toLowerCase().replace(/[^\p{L}\p{N}+#]+/gu, ' ').replace(/(^|\s)[+#]+/g, '$1').trim() || text
 const isIn = (text: string, list: readonly string[]) => list.some(t => sameAs(t) === sameAs(text))
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
@@ -55,17 +56,17 @@ export function applyReport(page: StatusPage, input: unknown, time = 0): { page:
   if (!isRecord(input)) return { page, notes }
   const next = { ...page }
   const takenDown: string[] = []
-  const unique = <T extends { text: string }>(items: T[]): T[] => {
+  const unique = <T extends { text: string }>(items: T[], gone: readonly string[]): T[] => {
     const kept: T[] = []
     for (const item of items) {
       if (!item.text || isIn(item.text, kept.map(k => k.text))) continue
-      if (isIn(item.text, page.dropped)) takenDown.push(item.text)
+      if (isIn(item.text, gone)) takenDown.push(item.text)
       else kept.push(item)
     }
     return kept
   }
   if (Array.isArray(input.sticky)) {
-    const lines = unique(input.sticky.map(text => ({ text: statusLine(text) }))).map(l => l.text)
+    const lines = unique(input.sticky.map(text => ({ text: statusLine(text) })), page.dropped).map(l => l.text)
     next.sticky = lines.slice(0, STICKY)
     if (lines.length > STICKY) notes.push(`Only ${STICKY} lines can be sticky. Left out: ${lines.slice(STICKY).join(' | ')}`)
   }
@@ -73,19 +74,27 @@ export function applyReport(page: StatusPage, input: unknown, time = 0): { page:
     next.needs = unique(input.needs.map((n): Need => {
       const text = statusLine(isRecord(n) ? n.text : n)
       return isRecord(n) && n.sticky === true ? { text, isSticky: true } : { text }
-    })).slice(0, NEEDS)
+    }), page.settled).slice(0, NEEDS)
+    // One that Claude leaves out is settled for it too: listed again later, it is asked anew.
+    next.settled = page.settled.filter(t => isIn(t, takenDown))
   }
   if (Array.isArray(input.where)) {
+    const odd: string[] = []
     next.places = input.where.flatMap((p): Place[] => {
       const target = isRecord(p) && typeof p.target === 'string' ? oneLine(clean(p.target)).trim().slice(0, 500) : ''
-      if (!target || (/^[a-z][a-z0-9+.-]*:/i.test(target) && !isWeb(target))) return []
+      // "a.md:40" is a file at a line, "javascript:…" an address of another kind.
+      if (!target || (/^[a-z][a-z0-9+.-]*:/i.test(target) && !isWeb(target) && !/^[^:/]*\.[^:/]*:\d+$/.test(target))) {
+        if (target) odd.push(target)
+        return []
+      }
       const label = statusLine((p as Record<string, unknown>).label, 40)
       return [{ label: label || target.replace(/\/+$/, '').split('/').pop() || target, target }]
     }).slice(0, PLACES)
+    if (odd.length) notes.push(`Not a web address or a path, so left out: ${odd.map(t => cut(t, 60)).join(' | ')}`)
   }
   if (typeof input.now === 'string') next.now = statusLine(input.now)
   if (isRecord(input.progress)) next.progress = progressOf(page.progress, input.progress, time)
-  // A question is worth more than a line: it keeps its place first.
+  // The lines take their room first. A question without any still shows, in the list.
   const asks = next.needs.filter(n => n.isSticky)
   const room = STICKY - next.sticky.length
   if (asks.length > room) {
@@ -105,18 +114,25 @@ function progressOf(was: Progress | null, sent: Record<string, unknown>, time: n
   if (total === undefined || done === undefined) return was
   if (total === 0) return null
   const isSame = was !== null && was.total === total && done >= was.done
-  return { done: Math.min(done, total), total, since: isSame ? was.since : time }
+  return { done: Math.min(done, total), total, since: isSame ? was.since : time, at: time }
 }
 export const isDone = (p: Progress | null) => p !== null && p.done >= p.total
-// The work is over, so its full bar goes. One that isn't full stays: the work may go on in the background.
-export const clearDone = (page: StatusPage): StatusPage => (isDone(page.progress) ? { ...page, progress: null } : page)
+// The work is over, so its full bar goes, and what was under way with it. A bar that isn't full
+// stays: the work may go on in the background.
+export const clearDone = (page: StatusPage): StatusPage => (isDone(page.progress) ? clearBar(page) : page)
+export const clearBar = (page: StatusPage): StatusPage => (page.progress || page.now ? { ...page, progress: null, now: '' } : page)
 
-// "▰▰▰▱▱▱ 3 of 6 · 4 min". Full only when all is done, and never empty once a step is.
+const span = (minutes: number) => (minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h${minutes % 60 ? ` ${minutes % 60} min` : ''}`)
+const QUIET = 60
+
+// "▰▰▰▱▱▱ 3 of 6 · 4 min". Full only when all is done, and never empty once a step is. After an hour
+// without a report it says so, as the work may have stopped.
 export function progressText(p: Progress, width: number, time: number): string {
   const raw = Math.round((p.done / p.total) * width)
   const full = p.done >= p.total ? width : p.done === 0 ? 0 : Math.min(width - 1, Math.max(1, raw))
-  const minutes = Math.max(0, Math.floor((time - p.since) / 60000))
-  const took = minutes < 1 ? '' : minutes < 60 ? ` · ${minutes} min` : ` · ${Math.floor(minutes / 60)} h ${minutes % 60} min`
+  const since = (from: number) => Math.max(0, Math.floor((time - from) / 60000))
+  const quiet = since(p.at), minutes = since(p.since)
+  const took = quiet >= QUIET ? ` · last step ${span(quiet)} ago` : minutes < 1 ? '' : ` · ${span(minutes)}`
   return `${'▰'.repeat(full)}${'▱'.repeat(width - full)} ${p.done} of ${p.total}${took}`
 }
 
@@ -128,42 +144,75 @@ export const splitStatus = (page: StatusPage): { top: { text: string; isNeed: bo
   rest: page.needs.filter(n => !n.isSticky),
 })
 
-// The person is done with a line: it goes, and is not put back.
-export const takeDown = (page: StatusPage, text: string): StatusPage => ({
-  ...page,
-  sticky: page.sticky.filter(t => t !== text),
-  needs: page.needs.filter(n => n.text !== text),
-  dropped: [text, ...page.dropped.filter(t => t !== text)].slice(0, DROPPED),
-})
-
-// The question that a reply ends with: in its last paragraph, or in the one above a closing list of choices.
-export function askedIn(reply: string): string | undefined {
-  const blocks = clean(reply).replace(/^(`{3,}|~{3,})[\s\S]*?^\1[^\n]*$/gm, '\u0000').split(/\n\s*\n/)
-    .map(b => b.trim()).filter(b => b && !/^(result|failed):/i.test(b))
-  let last = blocks.pop() ?? ''
-  if (last.split('\n').every(l => /^\s*([-*+]|\d+[.)])\s|^\s{2,}/.test(l))) last = blocks.pop() ?? ''
-  const text = oneLine(last).replace(/^\s*needs input:\s*/i, '').replace(/\*\*|__|`/g, '').replace(/\[([^\]]*)\]\([^)\s]*\)/g, '$1')
-  // A sentence ends at a mark with a space after it: "0.15.0" and "a.md" go on.
-  const ask = text.split(/(?<=[.!?]["')\]]?)\s+/).filter(s => /\?["')\]]?$/.test(s)).pop()
-  return ask ? statusLine(ask) || undefined : undefined
+// The person is done with a line. A sticky line is not put back. A question is out until Claude has
+// left it out of a report as well: the same words later are a new question.
+export const takeDown = (page: StatusPage, text: string, isNeed: boolean): StatusPage => {
+  const gone = (list: readonly string[]) => [text, ...list.filter(t => t !== text)].slice(0, DROPPED)
+  return isNeed
+    ? { ...page, needs: page.needs.filter(n => n.text !== text), settled: gone(page.settled) }
+    : { ...page, sticky: page.sticky.filter(t => t !== text), dropped: gone(page.dropped) }
 }
 
-// Whether a question is on the list already, in much the same words.
+// The questions that a reply ends with: in its last paragraph, in a closing list of them, or in the
+// paragraph above a closing list of choices, a table or a code block.
+export function askedIn(reply: string): string[] {
+  const blocks = clean(reply).replace(/？/g, '? ').replace(/^(`{3,}|~{3,})[\s\S]*?^\1[^\n]*$/gm, '\n\n\u0000\n\n').split(/\n\s*\n/)
+    .map(b => b.trim()).filter(b => b && !/^(result|failed):/i.test(b))
+  const plain = (text: string) => oneLine(text).replace(/\*\*|__|`/g, '').replace(/\[([^\]]*)\]\([^)\s]*\)/g, '$1').replace(/\s+/g, ' ').trim()
+  const isItem = (l: string) => /^\s*([-*+]|\d+[.)])\s/.test(l)
+  // Steps over what can follow a question without being one: code, a rule, a table, a quote.
+  const isAside = (b: string) => b === '\u0000' || /^([-*_])(\s*\1){2,}$/.test(b) || b.split('\n').every(l => /^\s*[|>]/.test(l))
+  let last = blocks.pop() ?? ''
+  while (last && isAside(last)) last = blocks.pop() ?? ''
+  // A list: its items, with those of the blocks above that go on with it.
+  const items: string[] = []
+  while (last && last.split('\n').every(l => isItem(l) || /^\s{2,}/.test(l)) && isItem(last)) {
+    items.unshift(...last.split(/\n(?=\s*(?:[-*+]|\d+[.)])\s)/).map(l => plain(l.replace(/^\s*([-*+]|\d+[.)])\s+/, ''))))
+    last = blocks.pop() ?? ''
+  }
+  const listed = items.filter(t => /\?$/.test(t))
+  if (listed.length) return listed.slice(-LISTED).map(t => statusLine(t))
+  // A lead-in and its list without a blank line between.
+  const lines = last.split('\n'), first = lines.findIndex(isItem)
+  if (first > 0 && lines.slice(first).every(l => isItem(l) || /^\s{2,}/.test(l))) {
+    const own = lines.slice(first).filter(isItem).map(l => plain(l.replace(/^\s*([-*+]|\d+[.)])\s+/, ''))).filter(t => /\?$/.test(t))
+    if (own.length) return own.slice(-LISTED).map(t => statusLine(t))
+    last = lines.slice(0, first).join('\n')
+  }
+  // A sentence ends at a mark with a space after it: "0.15.0" and "a.md" go on.
+  const sentences = plain(last).replace(/^needs input:\s*/i, '').split(/(?<=[.!?]["')\]]?)\s+/)
+  // With more said after it, it is one for the person only if it speaks of them or of Claude:
+  // "Why did it fail? The cache was stale." asks nobody. One within quotes is somebody else's.
+  const ask = sentences.filter((s, k) => (k === sentences.length - 1 ? /\?["')\]]?$/.test(s) : /\?[)\]]?$/.test(s) && /\b(you|your|I|me|we|us)\b/i.test(s))).pop()
+  const line = ask ? statusLine(ask) : ''
+  return line ? [line] : []
+}
+const LISTED = 5
+
+// Words that say that something is asked, not what.
+const ASKING = new Set(('a an the this that these those it its is are be do does did to of on in into for with and or so now then please ok okay '
+  + 'i me my we us our you your want wants would like should shall could can may will let need needs know tell think if').split(' '))
+// Whether a question is on the list already, in much the same words. Unsure, no: one too many on the
+// list is better than one that is missing.
 export function isAsked(ask: string, needs: readonly Need[]): boolean {
-  const words = (t: string) => new Set(sameAs(t).split(' ').filter(w => w.length > 2 || /\d/.test(w)))
+  const words = (t: string) => new Set(sameAs(t).split(' ').filter(w => w && !ASKING.has(w)))
   const asked = words(ask)
+  const numbers = (of: Set<string>) => [...of].filter(w => /\d/.test(w)).sort().join(' ')
   return needs.some(n => {
+    if (sameAs(n.text) === sameAs(ask)) return true
     const listed = words(n.text)
     const shared = [...listed].filter(w => asked.has(w)).length
-    return sameAs(n.text) === sameAs(ask) || (shared >= 2 && shared * 2 >= Math.min(listed.size, asked.size))
+    const least = Math.min(listed.size, asked.size)
+    return least > 0 && numbers(listed) === numbers(asked) && shared * 3 >= least * 2 && (shared >= 2 || listed.size === asked.size)
   })
 }
 
-// The question a finished reply ends with, when Claude didn't list it. `didList`: it listed some in this turn.
+// The questions a finished reply ends with, when Claude didn't list any. `didList`: it listed some in this turn.
 export function addAsked(page: StatusPage, reply: string, didList: boolean): StatusPage {
-  const ask = didList ? undefined : askedIn(reply)
-  if (!ask || isAsked(ask, page.needs) || isIn(ask, page.dropped)) return page
-  return { ...page, needs: [...page.needs, { text: ask, isAuto: true as const }].slice(-NEEDS) }
+  if (didList) return page
+  const needs = [...page.needs]
+  for (const text of askedIn(reply)) if (!isAsked(text, needs)) needs.push({ text, isAuto: true })
+  return needs.length === page.needs.length ? page : { ...page, needs: needs.slice(-NEEDS) }
 }
 // The person wrote back: the questions that the viewer added by itself go.
 export const settleAsked = (page: StatusPage): StatusPage =>
@@ -171,7 +220,7 @@ export const settleAsked = (page: StatusPage): StatusPage =>
 
 // The folders a shell command goes to, as far as its text says.
 export const foldersIn = (command: string): string[] =>
-  [...command.matchAll(/(?:^|[\n;&|(])\s*(?:cd|git\s+-C)\s+(?:"([^"$`\n]+)"|'([^'\n]+)'|([^\s;&|()"'$`]+))(?=\s|[;&|)]|$)/g)]
+  [...command.matchAll(/(?:^|[\n;&|(])[ \t]*(?:cd|git[ \t]+-C)[ \t]+(?:"([^"$`\n]+)"|'([^'\n]+)'|([^\s;&|()"'$`]+))(?=\s|[;&|)]|$)/g)]
     .map(m => m[1] ?? m[2] ?? m[3] ?? '').filter(p => /^(\/|~\/)/.test(p))
 
 // Where Claude works, newest first: a file it wrote, or folders its commands went to.
